@@ -218,7 +218,7 @@ func (d deployment) prepareTargetNode(dir string, old selection, prior serviceSt
 	return n, removed, nil
 }
 
-func (d deployment) resolveEndpoint(old selection, prior serviceState, owned int, n *node, r *request) (selection, *sniReport, error) {
+func (d deployment) resolveEndpoint(old selection, prior serviceState, owned int, current node, n *node, r *request) (selection, *sniReport, error) {
 	check := func(ctx context.Context, name string) error {
 		if name == n.Host {
 			return errors.New("目标站点与节点地址相同，请选择独立的回落站点")
@@ -255,6 +255,16 @@ func (d deployment) resolveEndpoint(old selection, prior serviceState, owned int
 	if !r.rollback {
 		if err = n.configureHy2(*r); err != nil {
 			return selection{}, nil, err
+		}
+		if current.UUID != "" && !current.needsLinkIdentities() && n.needsLinkIdentities() {
+			// Carry over only routes that still use the same VLESS credential.
+			// An existing suffix keeps prepareLinks from replacing a derived UUID.
+			n.Links = make(map[string]linkIdentity)
+			for _, p := range current.paths() {
+				if current.routeKey(p.name) == n.routeKey(p.name) {
+					n.Links[linkKey(vless, p.name)] = linkIdentity{Suffix: current.routeSuffix(p.name)}
+				}
+			}
 		}
 		if err = n.prepareLinks(*r); err != nil {
 			return selection{}, nil, err
@@ -351,7 +361,7 @@ func (d deployment) up(r request) (node, error) {
 	if prior.active && d.service.owns(prior.pid, old.Port) {
 		owned, runningPID = old.Port, prior.pid
 	}
-	s, report, e := d.resolveEndpoint(old, prior, owned, &n, &r)
+	s, report, e := d.resolveEndpoint(old, prior, owned, current, &n, &r)
 	if e != nil {
 		return empty, e
 	}

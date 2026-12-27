@@ -96,7 +96,15 @@ func TestMeshEndToEndMultiNodeOrchestrationAndSubStore(t *testing.T) {
 	defer mockSubStore.Close()
 
 	// 2. Initialize control plane node (HK01, --role entry).
-	cpRT, _, _ := newMockMeshRuntime(t, "203.0.113.10", "HK")
+	cpRT, _, _ := newMockMeshRuntime(t, "203.0.113.10", "HK-control")
+	beforeInit, err := load(cpRT.statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	standalone, err := readNode(filepath.Dir(cpRT.statePath), beforeInit.Revision)
+	if err != nil || standalone.routeDisplayName(directRoute) != "xrayctl-HK01Vdirect-"+standalone.routeSuffix(directRoute) {
+		t.Fatal("unexpected standalone direct name", err)
+	}
 
 	cpRT.subClient = &mesh.SubStoreClient{HTTPClient: mockSubStore.Client()}
 
@@ -229,8 +237,8 @@ subscriptions:
 	subMu.Lock()
 	directContent := fmt.Sprint(subDB["direct-nodes"]["content"])
 	subMu.Unlock()
-	if !strings.Contains(directContent, "xrayctl-HK01Vdirect-") {
-		t.Fatalf("single-node control plane failed to publish direct-nodes to Sub-Store: %q", directContent)
+	if !strings.Contains(directContent, standalone.routeDisplayName(directRoute)) || !strings.Contains(directContent, standalone.UUID) {
+		t.Fatal("mesh initialization changed the direct link name or UUID in Sub-Store")
 	}
 
 	// Read-only sub test passes and preserves process pipeline.

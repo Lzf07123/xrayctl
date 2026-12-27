@@ -205,6 +205,8 @@ func TestProxyRevisionCompatibility(t *testing.T) {
 	// A v1.5 revision with VLESS and Hy2 upstreams must omit all new proxy fields
 	// and preserve its exact revision ID byte for byte.
 	n := testNode(t)
+	n.UnifiedNames = false
+	n.InOutLabels, n.DirectUsesTag, n.NameSuffix = true, true, true
 	n.UUID = "00000000-0000-4000-8000-000000000010"
 	n.ShortID = "0102030405060708"
 	n.Upstreams = []upstream{
@@ -758,10 +760,15 @@ func TestProxyDeploymentLifecycle(t *testing.T) {
 	// Enabling Hy2 on the same node must assign S and P protocol codes to SOCKS and HTTP exits.
 	rHy2 := request{options: options{path: r.path}, hy2: true}
 	mixed := deployForTest(t, d, rHy2)
-	if !strings.HasPrefix(mixed.linkName(vless, "US-S"), "HKVtoUSS-") ||
-		!strings.HasPrefix(mixed.linkName(vless, "JP-H"), "HKVtoJPP-") ||
-		!strings.HasPrefix(mixed.linkName(hy2, "US-S"), "HKHtoUSS-") ||
-		!strings.HasPrefix(mixed.linkName(hy2, "SG-HS"), "HKHtoSGP-") {
+	for _, up := range updated.Upstreams {
+		if mixed.entry(up.Name).UUID != updated.entry(up.Name).UUID || mixed.routeDisplayName(up.Name) != updated.routeDisplayName(up.Name) {
+			t.Fatal("enabling Hy2 changed an existing VLESS relay link", up.Name)
+		}
+	}
+	if !strings.HasPrefix(mixed.linkName(vless, "US-S"), "xrayctl-HK01VtoUS01S-") ||
+		!strings.HasPrefix(mixed.linkName(vless, "JP-H"), "xrayctl-HK01VtoJP01P-") ||
+		!strings.HasPrefix(mixed.linkName(hy2, "US-S"), "xrayctl-HK01HtoUS01S-") ||
+		!strings.HasPrefix(mixed.linkName(hy2, "SG-HS"), "xrayctl-HK01HtoSG01P-") {
 		t.Fatalf("unexpected Hy2-mode proxy link names: %s, %s, %s, %s",
 			mixed.linkName(vless, "US-S"), mixed.linkName(vless, "JP-H"),
 			mixed.linkName(hy2, "US-S"), mixed.linkName(hy2, "SG-HS"))

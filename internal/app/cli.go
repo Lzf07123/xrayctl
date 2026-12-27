@@ -22,7 +22,7 @@ import (
 	"xrayctl/internal/probe"
 )
 
-const cliVersion = "v1.8.2"
+const cliVersion = "v1.8.3"
 
 // Release builds set both values with -X, including when -buildvcs=false.
 var buildNumber = "dev"
@@ -55,7 +55,7 @@ func writeVersion(out io.Writer, jsonOutput bool) error {
 const help = "xrayctl " + cliVersion + " · RHEL 系 VLESS + REALITY + Vision 与可选 Hysteria2\n" +
 	"  up [--host 节点地址] --sni-file domains.txt   按需启动 firewalld，部署节点并生成链接（省略 --host 自动探测公网 IPv4）\n" +
 	"  up [--host 节点地址] --auto-sni               从授权资产优选，提交前验证本机 REALITY 连接（省略 --host 自动探测公网 IPv4）\n" +
-	"  up --tag 标签                                 追加入口标签，直出时出口沿用该标签，传空字符串清空\n" +
+	"  up --tag 标签                                 追加入口标签，支持 CN、CN02 或 CN-control，传空字符串清空\n" +
 	"  up --allow-direct | --no-direct               中转时启用或停用本机直出线路\n" +
 	"  up --hy2 [--hy2-port same|端口] | --no-hy2   启用或关闭应急 UDP 入口，省略保留原设置\n" +
 	"  up --force                                    覆盖与修订不一致的托管 server.json，可用 plan --force 预览\n" +
@@ -220,7 +220,7 @@ func buildCommandFlagSet(action string, opts *cliOptions) (*flag.FlagSet, bool) 
 			fs.StringVar(&r.rotateHy2Password, "rotate-hy2-password", "", "仅更换指定上游或 @direct 的 Hy2 入口密码")
 			fs.BoolVar(&r.force, "force", false, "允许覆盖与当前修订不一致的托管 server.json，覆盖时会重启服务")
 			fs.StringVar(&r.host, "host", "", "客户端使用的服务器 IPv4 或域名，省略时自动探测外部公网 IPv4")
-			fs.Func("tag", "追加入口标签，直出时 in 和 out 共用标签。可重复指定，按顺序去重并用连字符连接，每个最多 128 个字符，传空字符串清空标签", r.setTag)
+			fs.Func("tag", "追加入口标签，支持 CN、CN02 或 CN-control。可重复指定，按顺序去重，每个最多 128 个字符，传空字符串清空标签", r.setTag)
 			fs.BoolVar(&r.allowDirect, "allow-direct", false, "中转时同时提供本机直出链接，省略时保留原设置")
 			fs.BoolVar(&r.noDirect, "no-direct", false, "停用本机直出，至少保留一个上游")
 			fs.BoolVar(&r.autoSNI, "auto-sni", false, "从授权资产优选 SNI，正式部署时验证本机 REALITY 连接")

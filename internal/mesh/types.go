@@ -348,29 +348,61 @@ func NormalizeRegion(raw string) string {
 // ExtractRegionAndTags extracts the first region code (plus optional number
 // hint) from a node's initialization tags and returns remaining auxiliary tags.
 func ExtractRegionAndTags(tags []string) (region string, hintNum int, auxTags []string) {
+	// Prefer existing explicit region tags over ambiguous labels such as tcp-only.
+	regionIdx := -1
 	skipIdx := -1
+	var extra string
+	for i, raw := range tags {
+		if r, n, consumedNext := matchRegionToken(strings.TrimSpace(raw), tags, i); r != "" {
+			region, hintNum, regionIdx = r, n, i
+			if consumedNext {
+				skipIdx = i + 1
+			}
+			break
+		}
+	}
+	if regionIdx == -1 {
+		for i, raw := range tags {
+			if r, n, rest := compoundRegion(strings.TrimSpace(raw)); r != "" {
+				region, hintNum, regionIdx, extra = r, n, i, rest
+				break
+			}
+		}
+	}
 	for i, raw := range tags {
 		if i == skipIdx {
 			continue
 		}
+		if i == regionIdx {
+			raw = extra
+		}
 		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			continue
-		}
-		if region == "" {
-			if r, n, consumedNext := matchRegionToken(trimmed, tags, i); r != "" {
-				region, hintNum = r, n
-				if consumedNext {
-					skipIdx = i + 1
-				}
-				continue
-			}
-		}
-		if !slices.Contains(auxTags, trimmed) {
+		if trimmed != "" && !slices.Contains(auxTags, trimmed) {
 			auxTags = append(auxTags, trimmed)
 		}
 	}
 	return region, hintNum, auxTags
+}
+
+// Recognize CN-control, TW02-H and 香港-2-home while retaining the full
+// auxiliary suffix as one tag. The original CLI tags stay in the revision.
+func compoundRegion(token string) (string, int, string) {
+	const separators = "-_. "
+	i := strings.IndexAny(token, separators)
+	if i <= 0 {
+		return "", 0, ""
+	}
+	r, n, _ := matchRegionToken(token[:i], nil, 0)
+	rest := strings.TrimLeft(token[i:], separators)
+	if r == "" || rest == "" || digitsOnly.MatchString(rest) {
+		return "", 0, ""
+	}
+	if j := strings.IndexAny(rest, separators); n == 0 && j > 0 && digitsOnly.MatchString(rest[:j]) {
+		if seq, err := strconv.Atoi(rest[:j]); err == nil && seq > 0 {
+			n, rest = seq, strings.TrimLeft(rest[j:], separators)
+		}
+	}
+	return r, n, rest
 }
 
 func matchRegionToken(token string, all []string, idx int) (string, int, bool) {

@@ -207,7 +207,7 @@ sudo /usr/local/bin/xrayctl export --format json --output ./client.json
 
 默认只启用 VLESS。已有节点先用 `plan --hy2` 预览，再用 `up --hy2` 启用同一 Xray 进程的 UDP 入口。首次默认跟随 TCP 端口，`--hy2-port same` 恢复跟随，`--hy2-port 8443` 固定 UDP 端口。即使两个端口号相同，数字仍表示固定。以后省略参数保留设置。只开放本机入口所需的安全组和 NAT 映射，上游端口由链接指定。
 
-入口标签用地区代码，例如 `HK` 或 `HK01`。首次启用任一段 Hy2 后，`list` 按两段协议标明日常和应急线路。`HKVtoTWH` 表示 VLESS 连接香港，再经 Hy2 到台湾，`HKHdirect` 表示 Hy2 连接香港后直出。每条链接单独保存四位随机字母数字后缀。以 `TW-V` 和 `TW-H` 两个上游为例，选定出口后只切换发生故障的一段。
+入口标签用地区代码，例如 `HK` 或 `HK01`。首次启用任一段 Hy2 后，`list` 按两段协议标明日常和应急线路。`xrayctl-HK01VtoTW01H-k2N9` 表示 VLESS 连接香港，再经 Hy2 到台湾，`xrayctl-HK01Hdirect-x9P1` 表示 Hy2 连接香港后直出。以 `TW-V` 和 `TW-H` 两个上游为例，选定出口后只切换发生故障的一段。
 
 | 线路 | 导出命令 |
 | --- | --- |
@@ -232,17 +232,17 @@ sudo /usr/local/bin/xrayctl export --format json --output ./client.json
 - SOCKS5 代理链接：`socks5://[user:pass@]host:port`（兼容 `socks://`、`socks5h://` 及 v2rayN `socks://BASE64(user:pass)@host:port`），允许指向 `127.0.0.1` 等本机回环代理（如 WARP），UDP 转发能力标记为 `unverified`；
 - HTTP / HTTPS 代理链接：`http://[user:pass@]host:port`、`https://[user:pass@]host:port[?sni=...&pinSHA256=...]`。HTTPS 代理默认用系统 CA 校验证书，禁止 `insecure=1`，自签证书需提供 `pinSHA256`。HTTP(S) 上游不支持 UDP（`unsupported`）。
 
-公网明文代理（SOCKS5 和 `http://`）在入口到上游段不加密认证信息与目标域名，公网无认证代理需确认上游按来源 IP 授权，`upstream add --dry-run`、`plan` 和正式应用都会对此给出提示。SOCKS5 与 HTTP(S) 出口通过 VLESS 入口接入时属于日常线路，默认导出包含它们；启用过 Hy2 命名后分别使用 `S` 和 `P` 作为出口协议代号（如 `HKVtoUSS`、`HKVtoUSP`）。请确认落地允许来自入口的连接，避免相互转发。
+公网明文代理（SOCKS5 和 `http://`）在入口到上游段不加密认证信息与目标域名，公网无认证代理需确认上游按来源 IP 授权，`upstream add --dry-run`、`plan` 和正式应用都会对此给出提示。SOCKS5 与 HTTP(S) 出口通过 VLESS 入口接入时属于日常线路，默认导出包含它们。出口协议代号分别为 `S` 和 `P`（如 `xrayctl-HK01VtoUS01S-b5D1`、`xrayctl-HK01VtoUS01P-c9F4`）。请确认落地允许来自入口的连接，避免相互转发。
 
 先用 `up` 部署好入口节点（指定 `--host` 和 SNI 来源，`--target` 仍用于入口自身的 REALITY 回落），再用 `upstream add --name 美国 --file /root/us.uri --dry-run` 预览添加上游，确认后去掉 `--dry-run` 执行。多条落地按名称依次添加；`up` 与 `plan` 只负责入口配置，不修改已有上游列表。
 
 **同时保留入口直出**　首次添加上游时加 `--allow-direct`，已有中转可单独运行 `plan --allow-direct` 和 `up --allow-direct`。用 `up --no-direct` 仅停用直出，至少要保留一个上游。两个开关互斥，省略时保持原设置。直出与中转共用入口端口，只有选用直出链接的客户端才从本机出站。
 
-**纯 VLESS 节点的客户端名称**　未启用过 Hy2 的节点保留原格式，显示名为 `xrayctl-in-入口标签-out-出口名称-四位后缀`，不自动包含入口地址。后缀由随机生成的节点身份和线路标识决定，包含英文字母和数字，用于区分同名节点。同一线路重复导出、切换客户端格式或修改入口标签时保留后缀。首次部署前，预览显示“待生成”。
+**客户端链路名称**　单机和集群使用同一格式。以 `--tag CN-control` 为例，首次预览显示 `xrayctl-CN01Vdirect-待生成`，部署后直出名称如 `xrayctl-CN01Vdirect-A7k2`，经 `US01` 中转的名称如 `xrayctl-CN01VtoUS01V-m3Q8`。四位后缀包含字母和数字，同一线路重复导出、切换客户端格式或修改入口标签时保留后缀。
 
-直出时入口和出口共用本机标签，中转时出口使用上游名称。先 `up --tag 香港` 再 `upstream add --name 台湾 --file /root/tw.uri --allow-direct` 时，直出名称如 `xrayctl-in-香港-out-香港-A7k2`，中转名称如 `xrayctl-in-香港-out-台湾-m3Q8`。未设置的标签使用 `default`。直出和中转同时启用且重名时，中转出口加上“中转·”前缀。名为“直出”的上游仍显示为“中转·直出”。
+单机从入口标签和手工上游名称分别提取地区与编号。省略序号默认用 `01`，未识别出地区时用 `ND01`。独立地区标签优先，复合标签 `CN-control` 与分开传入 `--tag CN --tag control` 的地区和辅助标签相同。`tag list` 保留原始写法。入群后以控制机实际分配的节点编号为准，编号已占用时可能与单机显示不同。
 
-从旧修订执行 `export` 或 `--show-uri` 也使用新名称。历史修订的 `uri.txt` 和 `status` 仍反映该修订的原始名称。用 `plan` 预览、`up` 保存新名称，无需重新指定上游。仅改入口标签会保留原凭据，健康服务无需重启。更改上游名称会改变线路身份。
+从旧修订执行 `list`、`export` 或 `--show-uri` 也使用新名称。历史修订的 `uri.txt` 和 `status` 仍反映该修订的原始名称。用 `plan` 预览、`up` 保存新名称，无需重新指定上游。仅改显示名会保留原凭据，健康服务无需重启。更改上游名称会改变线路身份。
 
 - **增删改与保留**　全部上游变更统一由 `upstream add`、`update`、`remove`、`clear` 和 `prune` 完成，执行 `up` 始终保留已有上游列表。名称区分大小写，支持中文、字母、数字和 `_.-`，须以字母或数字开头，最长 64 个字符。
 - **入口凭据**　仅添加普通命名上游时，开启直出可沿用原直连凭据。使用保留名 `default` 的 VLESS 上游会接管原入口凭据，直出改用独立凭据。Hy2 上游使用独立的应急凭据。移除 `default` 并保留其他上游时，继续使用独立直出身份。执行 `upstream clear` 会清空中转并恢复原入口凭据的直连权限。
@@ -263,7 +263,7 @@ sudo /usr/local/bin/xrayctl up --host node.example.com
 sudo /usr/local/bin/xrayctl up --tag "香港" --tag "01"
 ```
 
-- **入口标签** 按顺序用连字符 `-` 分隔。已有标签“香港”且后缀为 `A7k2` 时，执行 `up --tag "01"` 后直出显示为 `xrayctl-in-香港-01-out-香港-01-A7k2`。一次指定 `--tag "香港" --tag "01"` 也能得到相同结果。每个参数是一个完整标签，支持中文和内部空格，最多 128 个字符。去除首尾空白后完全相同的标签只保留第一次出现的位置。
+- **入口标签** 单机使用 `--tag "香港" --tag "02"` 或 `--tag HK02` 时，直出显示为 `xrayctl-HK02Vdirect-A7k2`。辅助标签保存在修订中，不拼入链路名。每个参数支持中文和内部空格，最多 128 个字符。去除首尾空白后完全相同的标签只保留第一次出现的位置。
 - 用 `plan --tag "01"` 预览。省略 `--tag` 保留原标签，`up --tag ""` 清空标签，标签随修订回滚。旧版自定义名称在首次追加时作为第一个标签保留。
 - `export` 和 `--show-uri` 生成的 VLESS 链接会带上显示名。仅改名时无需重启健康服务，也不改变客户端 JSON。已导入的节点可在客户端改名或重新导入链接。
 - 重复执行 `up` 默认复用 UUID、密钥、short ID、端口、SNI、区域和地址。仅更新客户端连接地址时，健康服务不会重启。

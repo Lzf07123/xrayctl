@@ -128,6 +128,8 @@ func buildPublishedRoutes(n node, id mesh.AgentIdentity) []mesh.PublishedRoute {
 	if n.Mesh != nil && n.Mesh.NoProxy {
 		return nil
 	}
+	// Match list/export without rewriting the active revision or its handshake options.
+	n.UnifiedNames = true
 	pub, err := n.publicKey()
 	if err != nil {
 		return nil

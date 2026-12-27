@@ -157,7 +157,7 @@ func compareRevisions(a, b node) (revisionDiff, error) {
 	if a.MLKEMHint != b.MLKEMHint {
 		add("mlkem_hint", a.MLKEMHint, b.MLKEMHint)
 	}
-	if a.RouteLabels != b.RouteLabels || a.InOutLabels != b.InOutLabels || a.NameSuffix != b.NameSuffix ||
+	if a.UnifiedNames != b.UnifiedNames || a.RouteLabels != b.RouteLabels || a.InOutLabels != b.InOutLabels || a.NameSuffix != b.NameSuffix ||
 		(a.Tag == "") != (b.Tag == "") || (a.directMode() == b.directMode() && a.DirectUsesTag != b.DirectUsesTag) {
 		names := func(n node) []string {
 			routes := n.routeSummary()
@@ -170,7 +170,9 @@ func compareRevisions(a, b node) (revisionDiff, error) {
 			}
 			return labels
 		}
-		add("display_names", names(a), names(b))
+		if before, after := names(a), names(b); !slices.Equal(before, after) {
+			add("display_names", before, after)
+		}
 	}
 	if (a.Mesh == nil) != (b.Mesh == nil) || (a.Mesh != nil && b.Mesh != nil && *a.Mesh != *b.Mesh) {
 		meshView := func(m *meshNodeConfig) any {

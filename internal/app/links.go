@@ -6,7 +6,10 @@ import (
 	"errors"
 	"math/big"
 	"regexp"
+	"slices"
 	"strings"
+
+	"xrayctl/internal/mesh"
 )
 
 type linkIdentity struct {
@@ -62,11 +65,23 @@ func randomSuffix() (string, error) {
 	}
 }
 
+// A standalone node has no cluster allocation yet. Use the same first number
+// as mesh init, without reserving a name or changing its tags.
+func localNodeName(tags []string) string {
+	reg, seq, _ := mesh.ExtractRegionAndTags(tags)
+	if reg == "" {
+		reg = "ND"
+	}
+	if seq > mesh.MaxNodeSeq {
+		seq = 1
+	}
+	return mesh.FormatNodeName(reg, seq)
+}
+
 var regionCode = regexp.MustCompile(`^[A-Z]{2,3}[0-9]*$`)
 
-// Existing free-form tags remain usable. A region code or a familiar region
-// label may be followed by a server number and an optional protocol marker.
-func region(label string) string {
+// Keep the exact label rules used by historical Hy2 and Mesh revisions.
+func legacyRegion(label string) string {
 	parts := strings.FieldsFunc(strings.ToUpper(label), func(r rune) bool { return strings.ContainsRune("-_. ", r) })
 	if len(parts) == 0 {
 		return "DEFAULT"
@@ -108,57 +123,59 @@ func (n node) linkBase(protocol, name string) string {
 			return "V"
 		}
 	}
-	// Cluster nodes use Layer 4 unified naming with xrayctl- prefix and Cluster NodeName.
-	if n.Mesh != nil && n.Mesh.NodeName != "" {
-		base := "xrayctl-" + n.Mesh.NodeName + code(protocol)
-		if name == directRoute {
-			return base + "direct"
-		}
-		for _, up := range n.Upstreams {
-			if up.Name == name {
-				exitLabel := up.PeerName
-				if exitLabel == "" {
-					exitLabel = region(name)
-				}
-				return base + "to" + exitLabel + code(up.protocol())
-			}
-		}
-		return ""
+	var entry string
+	switch {
+	case n.UnifiedNames:
+		entry = n.displayName()
+	case n.Mesh != nil && n.Mesh.NodeName != "":
+		entry = "xrayctl-" + n.Mesh.NodeName
+	default:
+		entry = legacyRegion(n.entryLabel())
 	}
-	base := region(n.entryLabel()) + code(protocol)
+	base := entry + code(protocol)
 	if name == directRoute {
 		return base + "direct"
 	}
 	for _, up := range n.Upstreams {
-		if up.Name == name {
-			return base + "to" + region(name) + code(up.protocol())
+		if up.Name != name {
+			continue
 		}
+		var exit string
+		switch {
+		case n.Mesh != nil && n.Mesh.NodeName != "" && up.PeerName != "":
+			exit = up.PeerName
+		case n.UnifiedNames:
+			exit = localNodeName([]string{name})
+		default:
+			exit = legacyRegion(name)
+		}
+		return base + "to" + exit + code(up.protocol())
 	}
 	return ""
 }
 
 func (n node) linkName(protocol, name string) string {
 	suffix := n.Links[linkKey(protocol, name)].Suffix
-	if suffix == "" {
+	if n.UnifiedNames && n.Links == nil && protocol == vless {
+		suffix = n.routeSuffix(name)
+	} else if suffix == "" {
 		suffix = "待生成"
 	}
 	return n.linkBase(protocol, name) + "-" + suffix
 }
 
-// Keep standalone pure VLESS revisions on their original naming scheme.
-// Mesh nodes and Hy2-enabled revisions always persist link identities
-// independently of names and ports.
+// Display names are independent of credential storage. Standalone VLESS
+// routes keep their original derived identities until Mesh or Hy2 is enabled.
+func (n node) needsLinkIdentities() bool {
+	return n.Mesh != nil || n.Links != nil || n.Hy2 != nil ||
+		slices.ContainsFunc(n.Upstreams, func(up upstream) bool { return up.protocol() == hy2 })
+}
+
 func (n *node) prepareLinks(r request) error {
-	paths := n.paths()
-	if n.Mesh == nil && n.Links == nil && n.Hy2 == nil {
-		mixed := false
-		for _, p := range paths {
-			mixed = mixed || p.emergency()
-		}
-		if !mixed {
-			return nil
-		}
+	if !n.needsLinkIdentities() {
+		return nil
 	}
+	paths := n.paths()
 	if len(paths) == 0 && n.Mesh != nil && (n.Mesh.NoProxy || n.Mesh.DenyDirect) {
 		n.Links = nil
 		return nil

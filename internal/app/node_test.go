@@ -59,7 +59,7 @@ func TestLinkAndRevision(t *testing.T) {
 	if u.Scheme != "vless" || u.User.Username() != n.UUID || u.Hostname() != n.Host || u.Port() != "51983" {
 		t.Fatal("authority")
 	}
-	const base = "xrayctl-in-default-out-default"
+	const base = "xrayctl-ND01Vdirect"
 	const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 	const digits = "0123456789"
 	suffix := strings.TrimPrefix(u.Fragment, base+"-")
@@ -91,8 +91,23 @@ func TestLinkAndRevision(t *testing.T) {
 		t.Fatal("untrusted path")
 	}
 	legacy := n
+	legacy.UnifiedNames = false
+	legacy.InOutLabels, legacy.DirectUsesTag, legacy.NameSuffix = true, true, true
+	const oldBase = "xrayctl-in-default-out-default"
+	previousSuffix, err := legacy.render()
+	if err != nil || legacy.routeDisplayName(directRoute) != oldBase+"-"+suffix || bytes.Contains(asJSON(legacy), []byte(`"UnifiedNames"`)) ||
+		!bytes.Equal(previousSuffix.server, b.server) || !bytes.Equal(previousSuffix.client, b.client) ||
+		!bytes.Equal(bytes.Replace(previousSuffix.uri, []byte(oldBase), []byte(base), 1), b.uri) {
+		t.Fatal("old standalone revision must differ only in its link label", err)
+	}
+	if err := storeNode(dir, legacy, previousSuffix); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyRevision(dir, legacy.id(), false); err != nil {
+		t.Fatal("could not verify the previous suffixed revision", err)
+	}
 	legacy.NameSuffix = false
-	if legacy.routeDisplayName(directRoute) != base || bytes.Contains(asJSON(legacy), []byte(`"NameSuffix"`)) {
+	if legacy.routeDisplayName(directRoute) != oldBase || bytes.Contains(asJSON(legacy), []byte(`"NameSuffix"`)) {
 		t.Fatal("unsuffixed revision changed")
 	}
 	diff, err := compareRevisions(legacy, n)

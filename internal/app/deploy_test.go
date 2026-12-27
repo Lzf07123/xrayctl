@@ -174,7 +174,7 @@ func TestDeploymentLifecycle(t *testing.T) {
 	r.dry = true
 	if preview, e := d.up(r); e != nil {
 		t.Fatal(e)
-	} else if preview.UUID != "" || preview.routeDisplayName(directRoute) != "xrayctl-in-default-out-default-待生成" {
+	} else if preview.UUID != "" || preview.routeDisplayName(directRoute) != "xrayctl-ND01Vdirect-待生成" {
 		t.Fatal("first preview must defer the suffix until an identity exists")
 	}
 	files, _ := os.ReadDir(filepath.Dir(r.path))
@@ -199,6 +199,7 @@ func TestDeploymentLifecycle(t *testing.T) {
 	out := filepath.Join(filepath.Dir(r.path), "user.uri")
 	// Roll back to a pre-hint revision and export a usable link without changing it.
 	legacy := first
+	legacy.UnifiedNames = false
 	legacy.InOutLabels = false
 	legacy.DirectUsesTag = false
 	legacy.NameSuffix = false
@@ -221,7 +222,7 @@ func TestDeploymentLifecycle(t *testing.T) {
 	if err != nil || original.Fragment != "xrayctl-"+first.Host {
 		t.Fatal("legacy direct label changed")
 	}
-	original.Fragment = "xrayctl-in-default-out-default-" + first.routeSuffix(directRoute)
+	original.Fragment = "xrayctl-ND01Vdirect-" + first.routeSuffix(directRoute)
 	const hint = "&support-x25519mlkem768=true"
 	if !bytes.HasPrefix(link, []byte("vless://")) || bytes.Contains(link, []byte(first.Private)) ||
 		bytes.Count(link, []byte(hint)) != 1 || string(bytes.Replace(link, []byte(hint), nil, 1)) != original.String()+"\n" {
@@ -315,11 +316,11 @@ func TestRelayLifecycle(t *testing.T) {
 	}
 	r = addReq(defaultRoute, a)
 	p := previewForTest(t, d, r, us)
-	// The default relay takes over the original UUID and the same default label.
-	defaultName := "xrayctl-in-default-out-default-" + first.routeSuffix(directRoute)
-	if !p.Changed || p.ClientChanged || p.Before.Direct != directOriginal || p.After.Direct != directOff ||
+	// The default relay takes over the original UUID and suffix, but changes the path label.
+	suffix := first.routeSuffix(directRoute)
+	if !p.Changed || !p.ClientChanged || p.Before.Direct != directOriginal || p.After.Direct != directOff ||
 		p.Service != "restart" || len(p.After.Upstreams) != 1 || checked != 0 || len(verified) != 0 ||
-		p.Before.DirectDisplayName != defaultName || p.After.Upstreams[0].DisplayName != defaultName {
+		p.Before.DirectDisplayName != "xrayctl-ND01Vdirect-"+suffix || p.After.Upstreams[0].DisplayName != "xrayctl-ND01VtoND01V-"+suffix {
 		t.Fatal("wrong single exit preview")
 	}
 	reachable := d.checkUpstream
@@ -380,7 +381,8 @@ func TestRelayLifecycle(t *testing.T) {
 				t.Fatal("incorrect client export")
 			}
 			if format == "uri" {
-				want := "xrayctl-in-default-out-" + route.Name + "-" + multi.routeSuffix(route.Name)
+				exit := map[string]string{"日本": "JP01", "美国": "US01"}[route.Name]
+				want := "xrayctl-ND01Vto" + exit + "V-" + multi.routeSuffix(route.Name)
 				u, err := url.Parse(strings.TrimSpace(data))
 				if err != nil || u.Query().Get(mlkemParam) != "true" || u.Fragment != want || p.After.Upstreams[i].DisplayName != want || !strings.Contains(status.String(), want) {
 					t.Fatal("relay name differs between preview, status and export")
@@ -688,12 +690,12 @@ func TestDirectAlongsideRelay(t *testing.T) {
 			if tt.upstreamName == "直出" {
 				previousRelayName = "xrayctl-in-香港-01-out-中转·直出"
 			}
-			relayName := previousRelayName
+			exitName := "ND01"
 			if tt.upstreamName == "香港-01" {
-				relayName = "xrayctl-in-香港-01-out-中转·香港-01"
+				exitName = "HK01"
 			}
-			relayName += "-" + relay.routeSuffix(mixed.Upstreams[0].Name)
-			directName := "xrayctl-in-香港-01-out-香港-01-" + mixed.routeSuffix(directRoute)
+			relayName := "xrayctl-HK01Vto" + exitName + "V-" + relay.routeSuffix(mixed.Upstreams[0].Name)
+			directName := "xrayctl-HK01Vdirect-" + mixed.routeSuffix(directRoute)
 			if p.After.Upstreams[0].DisplayName != relayName || p.After.DirectDisplayName != directName || direct.displayName() != directName {
 				t.Fatal("wrong mixed route labels")
 			}
@@ -742,6 +744,7 @@ func TestDirectAlongsideRelay(t *testing.T) {
 			}
 			// Previous naming schemes must still reproduce their original links.
 			legacy := mixed
+			legacy.UnifiedNames = false
 			legacy.DirectUsesTag = false
 			legacy.NameSuffix = false
 			oldBase := "xrayctl-" + base.Host + "-香港-01"
@@ -933,13 +936,13 @@ func TestNodeTagLifecycle(t *testing.T) {
 	d, r, m, f := setup(t)
 	first := deployForTest(t, d, r)
 	const tag = "香港 01 #A + 50% / 🚀"
-	const base = "xrayctl-in-"
+	const fullName = "xrayctl-HK01"
 	r = request{options: options{path: r.path}}
 	if err := r.setTag("  " + tag + "  "); err != nil {
 		t.Fatal(err)
 	}
 	p := previewForTest(t, d, r, first)
-	if p.Before.Tag != base+"default" || p.After.Tag != base+tag || !p.ClientChanged || p.Service != "keep" || len(p.Firewall) != 0 {
+	if p.Before.Tag != "xrayctl-ND01" || p.After.Tag != fullName || !p.ClientChanged || p.Service != "keep" || len(p.Firewall) != 0 {
 		t.Fatal("incorrect tag preview")
 	}
 	tagged := deployForTest(t, d, r)
@@ -957,15 +960,13 @@ func TestNodeTagLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	tags := tag + "-专线-01"
-	fullName := base + tags
-	directName := fullName + "-out-" + tags + "-" + first.routeSuffix(directRoute)
+	directName := fullName + "Vdirect-" + first.routeSuffix(directRoute)
 	p = previewForTest(t, d, r, tagged)
-	if p.Before.Tag != base+tag || p.After.Tag != fullName || p.After.DirectDisplayName != directName || p.Service != "keep" || !p.ClientChanged {
-		t.Fatal("preview did not retain existing tags in order")
+	if p.Before.Tag != fullName || p.After.Tag != fullName || p.After.DirectDisplayName != directName || p.Service != "keep" || p.ClientChanged || !p.Changed {
+		t.Fatal("auxiliary tags should change only the revision")
 	}
 	appended := deployForTest(t, d, r)
-	if appended.displayName() != fullName || appended.id() != p.After.Revision {
+	if appended.displayName() != fullName || appended.id() != p.After.Revision || appended.Tags != tag+"\n专线\n01" {
 		t.Fatal("appended name differs from preview")
 	}
 	if p := previewForTest(t, d, r, appended); p.Changed || p.ClientChanged {
@@ -1019,7 +1020,7 @@ func TestTagEdits(t *testing.T) {
 		t.Fatal("removed the wrong tag")
 	}
 	edit.edit, edit.tags = "tag set", []string{"新 标签", "01", "01"}
-	if p := previewForTest(t, d, edit, base); !p.ClientChanged || p.Service != "keep" || p.After.Tag != "xrayctl-in-新 标签-01" {
+	if p := previewForTest(t, d, edit, base); !p.ClientChanged || p.Service != "keep" || p.After.Tag != "xrayctl-ND01" {
 		t.Fatal("incorrect replacement preview")
 	}
 	set := deployForTest(t, d, edit)
@@ -1180,8 +1181,20 @@ func TestInvalidNodeTags(t *testing.T) {
 	for i := 0; i < 64; i++ {
 		n.appendTags([]string{fmt.Sprintf("%02d%s", i, strings.Repeat("名", 126))})
 	}
-	if _, err := n.render(); err == nil {
+	historical := n
+	historical.UnifiedNames = false
+	historical.InOutLabels, historical.DirectUsesTag, historical.NameSuffix = true, true, true
+	if _, err := historical.render(); err == nil {
 		t.Fatal("encoded link exceeds the revision file size limit")
+	}
+	if b, err := n.render(); err != nil || !bytes.Contains(b.uri, []byte("#xrayctl-ND01Vdirect-")) {
+		t.Fatal("auxiliary tags should not expand the client link", err)
+	}
+	for i := 64; i < 180; i++ {
+		n.appendTags([]string{fmt.Sprintf("%03d%s", i, strings.Repeat("名", 125))})
+	}
+	if _, err := n.render(); err == nil {
+		t.Fatal("oversized node.json was accepted")
 	}
 }
 
@@ -1535,6 +1548,9 @@ func TestHy2Deployment(t *testing.T) {
 		t.Fatal("incorrect initial preview")
 	}
 	same := deployForTest(t, d, r)
+	if same.routeDisplayName(directRoute) != legacy.routeDisplayName(directRoute) || same.entry(directRoute).UUID != legacy.UUID {
+		t.Fatal("enabling Hy2 changed the VLESS direct link")
+	}
 	if same.Hy2.Fixed || same.Hy2.Port != same.Port || same.Hy2.Pin == "" || m.udpPort != same.Port {
 		t.Fatal("missing same-port listener")
 	}
@@ -1550,7 +1566,7 @@ func TestHy2Deployment(t *testing.T) {
 	r.hy2Port = ""
 	r.port = tcpPort(t)
 	p = previewForTest(t, d, r, fixed)
-	if len(p.LinkChanges) != 1 || !strings.Contains(p.LinkChanges[0], "HKVdirect") {
+	if len(p.LinkChanges) != 1 || !strings.Contains(p.LinkChanges[0], "xrayctl-HK01Vdirect-") {
 		t.Fatal("fixed port link changes")
 	}
 	moved := deployForTest(t, d, r)
@@ -1603,7 +1619,7 @@ func TestHy2Deployment(t *testing.T) {
 		t.Fatal(err)
 	}
 	daily, err := readSmall(out)
-	if err != nil || strings.Count(daily, "vless://") != 2 || strings.Contains(daily, "toTWH") || strings.Contains(daily, "hysteria2://") {
+	if err != nil || strings.Count(daily, "vless://") != 2 || strings.Contains(daily, "toTW01H") || strings.Contains(daily, "hysteria2://") {
 		t.Fatal("emergency in default export")
 	}
 	for i, path := range mixed.paths() {
@@ -1620,7 +1636,7 @@ func TestHy2Deployment(t *testing.T) {
 			t.Fatal("entry link did not round trip")
 		}
 		parsed, _ := url.Parse(strings.TrimSpace(data))
-		want := []string{"HKVtoTWH-", "HKVtoTWV-", "HKVdirect-", "HKHtoTWH-", "HKHtoTWV-", "HKHdirect-"}[i]
+		want := "xrayctl-HK01" + []string{"VtoTW01H-", "VtoTW01V-", "Vdirect-", "HtoTW01H-", "HtoTW01V-", "Hdirect-"}[i]
 		suffix := strings.TrimPrefix(parsed.Fragment, want)
 		if len(suffix) != 4 || !strings.ContainsAny(suffix, suffixLetters) || !strings.ContainsAny(suffix, suffixDigits) {
 			t.Fatal("invalid name")
@@ -1632,7 +1648,7 @@ func TestHy2Deployment(t *testing.T) {
 			t.Fatal(err)
 		}
 		data, err := readSmall(file)
-		if err != nil || strings.Contains(data, "toTWH") || strings.Contains(data, "hysteria2") || !strings.Contains(data, "HKVtoTWV") {
+		if err != nil || strings.Contains(data, "toTW01H") || strings.Contains(data, "hysteria2") || !strings.Contains(data, "xrayctl-HK01VtoTW01V-") {
 			t.Fatal("unexpected subscription set", format)
 		}
 		if err := exportProtocol(r.path, format, file+".pinned", "TW-H", hy2); err == nil {
@@ -1648,7 +1664,7 @@ func TestHy2Deployment(t *testing.T) {
 	}
 	r = request{options: options{path: r.path}, rotateHy2Password: "TW-H"}
 	p = previewForTest(t, d, r, mixed)
-	if len(p.LinkChanges) != 1 || !strings.Contains(p.LinkChanges[0], "HKHtoTWH") {
+	if len(p.LinkChanges) != 1 || !strings.Contains(p.LinkChanges[0], "xrayctl-HK01HtoTW01H-") {
 		t.Fatal("password rotation scope")
 	}
 	rotated := deployForTest(t, d, r)
@@ -1682,6 +1698,28 @@ func TestHy2Deployment(t *testing.T) {
 	r = request{options: options{path: r.path}, rollback: true, revision: mixed.id()}
 	if got := deployForTest(t, d, r); got.id() != mixed.id() {
 		t.Fatal("lost Hy2 revision")
+	}
+	// A saved pre-unification Hy2 revision must still verify and roll back
+	// with its old labels. Reapplying changes only the displayed names.
+	historical := mixed
+	historical.UnifiedNames = false
+	historical.InOutLabels, historical.DirectUsesTag, historical.NameSuffix = true, true, true
+	old, err := historical.render()
+	if err != nil || !bytes.Contains(old.uri, []byte("#HKVtoTWV-")) || !strings.HasPrefix(historical.linkName(hy2, "TW-H"), "HKHtoTWH-") {
+		t.Fatal("historical Hy2 rendering changed", err)
+	}
+	if err := storeNode(dir, historical, old); err != nil {
+		t.Fatal(err)
+	}
+	r.revision = historical.id()
+	if got := deployForTest(t, d, r); got.id() != historical.id() {
+		t.Fatal("rollback rewrote historical Hy2 settings")
+	}
+	if got := deployForTest(t, d, request{options: r.options}); got.id() != mixed.id() || !reflect.DeepEqual(got.Links, mixed.Links) {
+		t.Fatal("Hy2 migration changed saved credentials or suffixes")
+	}
+	if err := verifyRevision(dir, historical.id(), false); err != nil {
+		t.Fatal("Hy2 migration modified the original revision", err)
 	}
 	r.revision = legacy.id()
 	if got := deployForTest(t, d, r); got.id() != legacy.id() || m.udpPort != 0 {

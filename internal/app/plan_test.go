@@ -42,11 +42,16 @@ func previewForTest(t *testing.T, d deployment, r request, private node) deploym
 
 func TestPlanReflectsActivationAndRuleOwnership(t *testing.T) {
 	d, r, m, f := setup(t)
+	r.tags = []string{"CN-control"}
 	r.port = tcpPort(t)
 	// An existing permanent rule belongs to someone else.
 	existing := fmt.Sprintf("--zone=public %d/tcp permanent", r.port)
 	f.rules[existing] = true
 	p := previewForTest(t, d, r, node{})
+	if p.After.Tag != "xrayctl-CN01" || p.After.DirectDisplayName != "xrayctl-CN01Vdirect-待生成" ||
+		!strings.Contains(p.text(), "出站 · 直连 · 节点名称 xrayctl-CN01Vdirect-待生成") || strings.Contains(p.text(), "xrayctl-in-") {
+		t.Fatal("composite tag did not yield the unified preview")
+	}
 	if p.Before != nil || p.Service != "start" || !p.Enable || !p.ClientChanged || p.UpgradeCore ||
 		p.After.Version != core.Version || len(p.Firewall) != 1 || p.Firewall[0] != (planRule{"tcp", "add", "runtime", "public", r.port}) {
 		t.Fatal("first install", p)
@@ -55,6 +60,9 @@ func TestPlanReflectsActivationAndRuleOwnership(t *testing.T) {
 		t.Fatal("preview changed host", err)
 	}
 	first := deployForTest(t, d, r)
+	if first.Tags != "CN-control" || first.routeDisplayName(directRoute) != "xrayctl-CN01Vdirect-"+first.routeSuffix(directRoute) {
+		t.Fatal("deployed name differs from the preview or changed the original tag")
+	}
 	if p = previewForTest(t, d, r, first); p.Service != "keep" || p.ClientChanged || p.Enable || len(p.Firewall) != 0 {
 		t.Fatal("repeat", p)
 	}

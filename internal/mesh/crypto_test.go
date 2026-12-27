@@ -226,6 +226,12 @@ func TestRegionExtractionAndNodeNameAllocation(t *testing.T) {
 		aux    []string
 	}{
 		{[]string{"HK"}, "HK", 0, nil},
+		{[]string{"CN-control"}, "CN", 0, []string{"control"}},
+		{[]string{"CN", "control"}, "CN", 0, []string{"control"}},
+		{[]string{"cn03-control", "control"}, "CN", 3, []string{"control"}},
+		{[]string{"CN-2-home-line"}, "CN", 2, []string{"home-line"}},
+		{[]string{"香港_3.专线"}, "HK", 3, []string{"专线"}},
+		{[]string{"tcp-only", "TW02"}, "TW", 2, []string{"tcp-only"}},
 		{[]string{"TW01", "residential"}, "TW", 1, []string{"residential"}},
 		{[]string{"TW-2", "tcp-only"}, "TW", 2, []string{"tcp-only"}},
 		{[]string{"TW", "03", "home"}, "TW", 3, []string{"home"}},

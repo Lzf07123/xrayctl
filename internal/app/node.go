@@ -61,6 +61,7 @@ type node struct {
 	InOutLabels   bool                    `json:",omitempty"`
 	DirectUsesTag bool                    `json:",omitempty"`
 	NameSuffix    bool                    `json:",omitempty"`
+	UnifiedNames  bool                    `json:",omitempty"`
 	Hy2           *hy2Listener            `json:",omitempty"`
 	Links         map[string]linkIdentity `json:",omitempty"`
 	Mesh          *meshNodeConfig         `json:",omitempty"`
@@ -70,9 +71,10 @@ type node struct {
 
 func (n *node) useCurrentLinkFormat() {
 	n.RouteLabels = false
-	n.InOutLabels = true
-	n.DirectUsesTag = len(n.Upstreams) == 0 || n.AllowDirect
-	n.NameSuffix = true
+	n.InOutLabels = false
+	n.DirectUsesTag = false
+	n.NameSuffix = false
+	n.UnifiedNames = true
 	n.MLKEMHint = true
 }
 
@@ -87,6 +89,12 @@ func (n node) entryLabel() string {
 }
 
 func (n node) displayName() string {
+	if n.UnifiedNames {
+		if n.Mesh != nil && n.Mesh.NodeName != "" {
+			return "xrayctl-" + n.Mesh.NodeName
+		}
+		return "xrayctl-" + localNodeName(n.tagList())
+	}
 	if n.InOutLabels {
 		return "xrayctl-in-" + n.entryLabel()
 	}

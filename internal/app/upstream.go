@@ -357,7 +357,7 @@ func (n node) routeSuffix(name string) string {
 }
 
 func (n node) routeDisplayName(name string) string {
-	if n.Links != nil {
+	if n.UnifiedNames || n.Links != nil {
 		return n.linkName(vless, name)
 	}
 	base := n.displayName()
