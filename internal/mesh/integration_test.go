@@ -80,6 +80,8 @@ func TestControlPlaneEndToEndWithUnixIssuerAndLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	cpSrv.Now = nowFn
+	var notifications atomic.Int32
+	cpSrv.OnStateChanged = func(ClusterState, CompiledCluster) { notifications.Add(1) }
 
 	// Register control plane itself as HK01 (entry).
 	cpPub, _, cpKeyPEM, cpNodeID, err := GenerateNodeKeyPair()
@@ -305,7 +307,43 @@ func TestControlPlaneEndToEndWithUnixIssuerAndLease(t *testing.T) {
 	advance(14 * time.Minute)
 	_, _, _ = jp.agent.Step(ctx)
 	_, _, _ = us.agent.Step(ctx)
-	cpSrv.TickLeases(nowFn())
+	before := cpSrv.StateSnapshot()
+	notified := notifications.Load()
+	checkUncommitted := func(changed bool, wantEvent string) {
+		t.Helper()
+		after := cpSrv.StateSnapshot()
+		if changed || notifications.Load() != notified || after.SpecGen != before.SpecGen ||
+			after.Nodes[tw.id].LeaseState != LeaseSuspect || len(cpSrv.CompiledSnapshot().NodeSpecs[cpNodeID].Upstreams) != 3 {
+			t.Fatal("uncommitted lease transition changed cluster state or notified observers")
+		}
+		events, err := cpSrv.Events.Query(EventFilter{Level: "error"})
+		if err != nil || len(events) == 0 || events[len(events)-1].Type != wantEvent {
+			t.Fatalf("expected lease failure event %s, err=%v", wantEvent, err)
+		}
+	}
+	revokedPath := cpSrv.RevokedPath
+	cpSrv.RevokedPath = filepath.Join(meshDir, "missing-crl")
+	checkUncommitted(cpSrv.TickLeases(nowFn()), "ClusterCompileFailed")
+	cpSrv.RevokedPath = revokedPath
+	if os.Geteuid() != 0 {
+		// The existing lock remains usable, but atomic replacement must fail.
+		dir := filepath.Dir(cpSrv.StatePath)
+		if err := os.Chmod(dir, 0500); err != nil {
+			t.Fatal(err)
+		}
+		changed := cpSrv.TickLeases(nowFn())
+		_, _, heartbeatErr := tw.agent.Step(ctx)
+		if err := os.Chmod(dir, 0750); err != nil {
+			t.Fatal(err)
+		}
+		if heartbeatErr == nil {
+			t.Fatal("reported successful heartbeat recovery after a failed write")
+		}
+		checkUncommitted(changed, "ClusterSaveFailed")
+	}
+	if !cpSrv.TickLeases(nowFn()) || notifications.Load() != notified+1 {
+		t.Fatal("lease transition did not commit exactly once after recovery")
+	}
 	if st := cpSrv.StateSnapshot(); st.Nodes[tw.id].LeaseState != LeaseOffline {
 		t.Fatalf("expected TW01 Offline after 16m, got %s", st.Nodes[tw.id].LeaseState)
 	} else if roll := BuildRolloutSummary(cpSrv.CompiledSnapshot(), ManagedRecords(st, nil), nil); roll.OfflineCnt != 1 || roll.Converged {

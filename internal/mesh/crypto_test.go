@@ -117,6 +117,17 @@ func TestCryptoBootstrapCAHashAndMTLS(t *testing.T) {
 	if err != nil || cid != nodeID || role != RoleExit || name != "TW01" || clID != ca.ClusterID {
 		t.Fatalf("ExtractCertIdentity mismatch: %s %s %s %s %v", cid, role, name, clID, err)
 	}
+	id := AgentIdentity{ClientCertPEM: clientCertPEM, PrivateKeyPEM: keyPEM}
+	trust := RootTrust{ClusterID: ca.ClusterID, NodeID: nodeID, NodeName: name, CACertPEM: ca.CertPEM}
+	for _, at := range []time.Time{parsed.NotBefore.Add(-time.Second), parsed.NotAfter} {
+		if _, err := VerifyAgentCertificate(id, trust, at); err == nil {
+			t.Fatal("accepted a client certificate outside its validity period")
+		}
+	}
+	trust.CACertPEM = otherCA.CertPEM
+	if _, err := VerifyAgentCertificate(id, trust, time.Now()); err == nil {
+		t.Fatal("accepted a client certificate signed by an untrusted CA")
+	}
 	mTLS, err := MTLSClientTLSConfig(clientCertPEM, keyPEM, ca.CertPEM)
 	if err != nil {
 		t.Fatal(err)

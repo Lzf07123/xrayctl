@@ -340,6 +340,31 @@ func ExtractCertIdentity(cert *x509.Certificate) (nodeID, role, nodeName, cluste
 	return nodeID, role, nodeName, clusterID, nil
 }
 
+// VerifyAgentCertificate checks the actual mTLS key pair against the local
+// trust anchor. Role changes may precede renewal, so only pin stable identity.
+func VerifyAgentCertificate(id AgentIdentity, trust RootTrust, now time.Time) (time.Time, error) {
+	cfg, err := MTLSClientTLSConfig(id.ClientCertPEM, id.PrivateKeyPEM, trust.CACertPEM)
+	if err != nil {
+		return time.Time{}, errors.New("节点证书、私钥或信任锚无效")
+	}
+	cert, err := x509.ParseCertificate(cfg.Certificates[0].Certificate[0])
+	if err != nil || cert.IsCA || !now.Before(cert.NotAfter) {
+		return time.Time{}, errors.New("节点客户端证书无效或已过期")
+	}
+	if _, err := cert.Verify(x509.VerifyOptions{
+		Roots: cfg.RootCAs, CurrentTime: now, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}); err != nil {
+		return time.Time{}, errors.New("节点证书信任链、用途或有效期校验失败")
+	}
+	pub, ok := cert.PublicKey.(ed25519.PublicKey)
+	nodeID, _, name, clusterID, err := ExtractCertIdentity(cert)
+	if err != nil || !ok || NodeIDFromPublicKey(pub) != trust.NodeID || nodeID != trust.NodeID ||
+		clusterID != trust.ClusterID || (trust.NodeName != "" && name != trust.NodeName) {
+		return time.Time{}, errors.New("节点证书身份与根信任锚不一致")
+	}
+	return cert.NotAfter, nil
+}
+
 // NeedsCertRenewal reports whether the certificate expires within CertRenewWindow.
 func NeedsCertRenewal(certPEM string, now time.Time) (bool, time.Time, error) {
 	cert, err := ParseCertPEM(certPEM)

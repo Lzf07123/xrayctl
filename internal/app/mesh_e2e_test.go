@@ -1296,6 +1296,8 @@ func TestAutoDetectPublicIPv4AndControlPlaneDirectPublicIP(t *testing.T) {
 		t.Fatal(err)
 	}
 	id.ControlPlanes[0].Host = "legacy.example.com"
+	originalPort := id.ControlPlanes[0].Port
+	id.ControlPlanes[0].Port = 12345
 	if err := mesh.SaveAgentIdentity(cpRT.meshDir(), id); err != nil {
 		t.Fatal(err)
 	}
@@ -1313,6 +1315,48 @@ func TestAutoDetectPublicIPv4AndControlPlaneDirectPublicIP(t *testing.T) {
 	}
 	if host2, _, _ := net.SplitHostPort(payload2.Endpoint); host2 != "198.51.100.200" {
 		t.Fatalf("expected token create to upgrade legacy domain endpoint to public IPv4 198.51.100.200, got %q", payload2.Endpoint)
+	}
+	reloaded, err := mesh.NewControlPlaneServer(cpRT.meshDir(), nil)
+	if err != nil {
+		t.Fatalf("migrated control plane could not reload without cluster.yaml: %v", err)
+	}
+	st := reloaded.StateSnapshot()
+	trust, migrated, self, err := loadVerifiedMeshTrustAndSpec(cpRT.meshDir(), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.SpecGen != 1 || trust.AcceptedGen != st.SpecGen || self.DesiredGen != st.SpecGen ||
+		self.DesiredHash != trust.AcceptedHash || self.DesiredHash != st.Nodes[id.NodeID].DesiredSpec.DesiredHash ||
+		!slices.Equal(self.ControlPlanes, st.ControlPlanes) || !slices.Equal(migrated.ControlPlanes, st.ControlPlanes) ||
+		len(st.ControlPlanes) != 1 || st.ControlPlanes[0].Host != "198.51.100.200" || st.ControlPlanes[0].Port != originalPort {
+		t.Fatal("migrated endpoint, trusted generation and signed targets disagree")
+	}
+	// A failed migration must not allocate a usable token.
+	if err := mesh.SaveAgentIdentity(cpRT.meshDir(), id); err != nil {
+		t.Fatal(err)
+	}
+	cpRT.detectPublicIP = func(context.Context) (string, error) { return "198.51.100.201", nil }
+	if err := os.WriteFile(filepath.Join(cpRT.meshDir(), "cluster.yaml"), []byte("kind: ["), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runMeshCapture(t, cpRT, "", "token", "create", "--role", "exit", "--json"); err == nil {
+		t.Fatal("issued a token despite an invalid declaration")
+	}
+	store, err := mesh.LoadTokenStore(filepath.Join(cpRT.meshDir(), "tokens.json"))
+	if err != nil || len(store.Tokens) != 2 {
+		t.Fatal("failed endpoint migration changed token store")
+	}
+	if err := os.WriteFile(filepath.Join(cpRT.meshDir(), "cluster.yaml"), []byte(mesh.ClusterExampleYAML), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runMeshCapture(t, cpRT, "", "token", "create", "--role", "exit", "--json"); err != nil {
+		t.Fatalf("retry with valid declaration: %v", err)
+	}
+	if err := reloaded.ReloadFromDisk(); err != nil {
+		t.Fatalf("running controller rejected endpoint change: %v", err)
+	}
+	if updated := reloaded.StateSnapshot(); updated.SpecGen != 2 || updated.ControlPlanes[0].Host != "198.51.100.201" {
+		t.Fatal("retry did not commit a single new generation")
 	}
 }
 

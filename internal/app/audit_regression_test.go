@@ -317,6 +317,13 @@ func TestAuditSEC02RoleDowngradeRevokesExitCredentialsAndRollbackGuard(t *testin
 
 	// Step 3: Rollback to relayRev while current signed NodeSpec is still entry ->
 	// enforceCurrentMeshAuthOnRollback MUST strip revoked ExitUUID & ExitHy2Auth!
+	foreign := relayNode
+	foreignMesh := *relayNode.Mesh
+	foreign.Mesh = &foreignMesh
+	foreign.Mesh.ClusterID = "other-cluster"
+	if err := enforceCurrentMeshAuthOnRollback(r.path, entryNode, &foreign); err == nil {
+		t.Fatal("rollback accepted a revision from another cluster")
+	}
 	rbNode, err := d.up(request{options: options{path: r.path}, rollback: true, revision: relayRev})
 	if err != nil {
 		t.Fatalf("rollback while downgraded: %v", err)
@@ -651,6 +658,18 @@ func TestAuditSEC04TransactionalLeaveFailureRecoveryAndRetry(t *testing.T) {
 	if nodeAfter.Mesh != nil || len(nodeAfter.Upstreams) != 0 {
 		t.Fatalf("standalone node still has mesh state after leave: mesh=%+v upstreams=%d", nodeAfter.Mesh, len(nodeAfter.Upstreams))
 	}
+	if stAfter.Previous == "" || stAfter.Previous != tx.PreLeaveRevision {
+		t.Fatal("expected the pre-leave revision to be the default rollback target")
+	}
+	for _, dry := range []bool{true, false} {
+		_, err := cpRT.dep.up(request{options: options{path: cpRT.statePath, dry: dry}, rollback: true})
+		if err == nil || !strings.Contains(err.Error(), "缺少当前集群授权") {
+			t.Fatalf("rollback after leave (dry=%v) did not reject the mesh revision: %v", dry, err)
+		}
+		if after, err := load(cpRT.statePath); err != nil || after.Revision != stAfter.Revision {
+			t.Fatal("rollback after leave changed the standalone deployment")
+		}
+	}
 	// Control-plane backup dir must still exist with 0600 CA & CRL!
 	if _, err := os.Stat(filepath.Join(tx.BackupDir, "ca.key.json")); err != nil {
 		t.Fatalf("control-plane backup was unexpectedly deleted: %v", err)
@@ -695,6 +714,35 @@ func TestAuditSEC05DoctorClusterChecksCRLAndTrust(t *testing.T) {
 	var local diagnosis
 	if err := cpRT.dep.appendLocalMeshChecks(cpRT.statePath, &local); err != nil {
 		t.Fatalf("healthy initial target failed diagnosis: %v", err)
+	}
+	id, ca, err := cpRT.requireControlPlane()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, _, otherKey, otherID, err := mesh.GenerateNodeKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherCert, _, err := mesh.IssueNodeCertificate(ca, pub, otherID, "TW01", mesh.RoleExit, mesh.CertValidity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cert := range []string{id.ClientCertPEM, otherCert} {
+		bad := id
+		bad.ClientCertPEM, bad.PrivateKeyPEM = cert, otherKey
+		if err := mesh.SaveAgentIdentity(cpRT.meshDir(), bad); err != nil {
+			t.Fatal(err)
+		}
+		local = diagnosis{}
+		if err := cpRT.dep.appendLocalMeshChecks(cpRT.statePath, &local); err == nil {
+			t.Fatal("doctor accepted a mismatched key or another node's credentials")
+		}
+		if c, ok := findCheck(local.Checks, "mesh_cert"); !ok || c.Status != "fail" {
+			t.Fatal("expected failed mesh_cert check")
+		}
+	}
+	if err := mesh.SaveAgentIdentity(cpRT.meshDir(), id); err != nil {
+		t.Fatal(err)
 	}
 	degraded := status
 	degraded.SyncPhase = mesh.PhaseDegraded

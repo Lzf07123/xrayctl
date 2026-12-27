@@ -120,7 +120,7 @@ func (d deployment) prepareTargetNode(dir string, old selection, prior serviceSt
 		if err != nil {
 			return empty, nil, err
 		}
-		if err := enforceCurrentMeshAuthOnRollback(dir, current, &n); err != nil {
+		if err := enforceCurrentMeshAuthOnRollback(r.path, current, &n); err != nil {
 			return empty, nil, err
 		}
 		// If current mesh role/revocation enforcement sanitized stale exit credentials

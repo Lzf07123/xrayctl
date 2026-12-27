@@ -383,7 +383,7 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 		}
 	}
 
-	if subAction == "node set-role" || (opts.apply && slices.Contains([]string{"node kick", "kick", "node prune", "revoke", "sub sync", "leave", "rotate-exit", "sub clear"}, subAction)) || subAction == "sub set" {
+	if subAction == "token create" || subAction == "node set-role" || (opts.apply && slices.Contains([]string{"node kick", "kick", "node prune", "revoke", "sub sync", "leave", "rotate-exit", "sub clear"}, subAction)) || subAction == "sub set" {
 		unlock, err := rt.lockControlMutation()
 		if err != nil {
 			return err
@@ -867,34 +867,19 @@ func (rt meshRuntime) cmdTokenCreate(opts meshCLIOptions) error {
 			roles = append(roles, r)
 		}
 	}
-	tokensPath := filepath.Join(rt.meshDir(), "tokens.json")
-	now := time.Now().UTC()
-	var plainTok string
-	var rec mesh.TokenRecord
-	if err := mesh.UpdateTokenStore(tokensPath, func(store *mesh.TokenStore) error {
-		var cErr error
-		plainTok, rec, cErr = store.CreateToken(roles, opts.name, ttl, opts.uses, now)
-		return cErr
-	}); err != nil {
+	host, err := rt.resolveControlPlaneHost("", id.ControlPlanes[0].Host)
+	if err != nil {
 		return err
 	}
-
-	cp := id.ControlPlanes[0]
-	// Ensure control plane endpoint always advertises its direct public IPv4 address.
-	if !probe.IsPublicIPv4(cp.Host) {
-		if detected, rErr := rt.resolveControlPlaneHost("", cp.Host); rErr == nil && probe.IsPublicIPv4(detected) {
-			cp.Host = detected
-			id.ControlPlanes[0].Host = detected
-			_ = mesh.SaveAgentIdentity(rt.meshDir(), id)
-			if cpSrv, sErr := mesh.NewControlPlaneServer(rt.meshDir(), nil); sErr == nil {
-				st := cpSrv.StateSnapshot()
-				if len(st.ControlPlanes) > 0 {
-					st.ControlPlanes[0].Host = detected
-					_ = cpSrv.InitState(st)
-				}
-			}
-		}
+	// Only a fresh detection may replace the signed host. Never promote an
+	// endpoint supplied by the writable agent identity to a signed target.
+	if host == id.ControlPlanes[0].Host {
+		host = ""
 	}
+	if err := prepareTokenEndpoint(rt.meshDir(), &id, host); err != nil {
+		return fmt.Errorf("更新入群控制面入口失败，%w", err)
+	}
+	cp := id.ControlPlanes[0]
 	// Self-heal mesh directory permissions & ensure control-plane listener and
 	// root issuer socket are alive before issuing join tokens.
 	if err := fixMeshOwnership(rt.meshDir()); err != nil {
@@ -913,22 +898,32 @@ func (rt meshRuntime) cmdTokenCreate(opts meshCLIOptions) error {
 	}
 
 	roleHint := mesh.RoleAuto
-	if len(rec.AllowedRoles) == 1 {
-		roleHint = rec.AllowedRoles[0]
-	}
-	joinURI, err := mesh.EncodeJoinToken(mesh.JoinPayload{
-		Version:     1,
-		Endpoint:    net.JoinHostPort(cp.Host, strconv.Itoa(cp.Port)),
-		SNI:         cp.SNI,
-		PublicKey:   cp.PublicKey,
-		ShortID:     cp.ShortID,
-		ControlUUID: cp.ControlUUID,
-		CACertHash:  ca.CACertHash,
-		Token:       plainTok,
-		Role:        roleHint,
-		NodeName:    rec.NodeName,
-	})
-	if err != nil {
+	var rec mesh.TokenRecord
+	var joinURI string
+	tokensPath := filepath.Join(rt.meshDir(), "tokens.json")
+	if err := mesh.UpdateTokenStore(tokensPath, func(store *mesh.TokenStore) error {
+		plainTok, created, err := store.CreateToken(roles, opts.name, ttl, opts.uses, time.Now().UTC())
+		if err != nil {
+			return err
+		}
+		rec = created
+		if len(rec.AllowedRoles) == 1 {
+			roleHint = rec.AllowedRoles[0]
+		}
+		joinURI, err = mesh.EncodeJoinToken(mesh.JoinPayload{
+			Version:     1,
+			Endpoint:    net.JoinHostPort(cp.Host, strconv.Itoa(cp.Port)),
+			SNI:         cp.SNI,
+			PublicKey:   cp.PublicKey,
+			ShortID:     cp.ShortID,
+			ControlUUID: cp.ControlUUID,
+			CACertHash:  ca.CACertHash,
+			Token:       plainTok,
+			Role:        roleHint,
+			NodeName:    rec.NodeName,
+		})
+		return err
+	}); err != nil {
 		return err
 	}
 	joinCmd := mesh.FormatJoinCommand(joinURI, roleHint, rec.NodeName)

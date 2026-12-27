@@ -430,7 +430,9 @@ func PlanLocalReconcile(
 	// revoked peer removal, direct denial, no_proxy) take effect immediately without
 	// waiting for routine restart cooldown.
 	entryRevoked := snap.Role != "" && spec.Role != "" && CanConsumeUpstreams(snap.Role) && !CanConsumeUpstreams(spec.Role)
-	securityUrgent := plan.ExitRevoked || entryRevoked || plan.RevokedRemoved ||
+	// With no upstreams direct is implicit unless the node explicitly blocks it.
+	directRevoked := !plan.TargetAllowDirect && !snap.NoProxy && !snap.DenyDirect && (snap.AllowDirect || len(snap.Upstreams) == 0)
+	securityUrgent := plan.ExitRevoked || entryRevoked || directRevoked || plan.RevokedRemoved ||
 		(plan.DenyDirect && !snap.DenyDirect) || (plan.NoProxy && !snap.NoProxy)
 	if plan.HasChanges && !securityUrgent && !snap.LastRestartAt.IsZero() && spec.Maintenance.RestartCooldown.Duration > 0 {
 		if now.Sub(snap.LastRestartAt) < spec.Maintenance.RestartCooldown.Duration {

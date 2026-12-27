@@ -420,11 +420,19 @@ func loadVerifiedMeshTrustAndSpec(meshDir string, now time.Time) (mesh.RootTrust
 // enforceCurrentMeshAuthOnRollback re-applies the node's current verified cluster
 // role and security authorization when rolling back to a historical revision so
 // revoked exit credentials, downgraded roles, or revoked peers can never be resurrected.
-func enforceCurrentMeshAuthOnRollback(stateDir string, current node, target *node) error {
-	meshDir := filepath.Join(stateDir, "mesh")
+func enforceCurrentMeshAuthOnRollback(statePath string, current node, target *node) error {
+	if _, err := os.Lstat(leaveTxPath(statePath)); err == nil {
+		return errors.New("退群事务尚未完成，拒绝回滚历史修订")
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	meshDir := meshDirForState(statePath)
 	_, trustStatErr := os.Lstat(filepath.Join(meshDir, "root_trust.json"))
 	_, idStatErr := os.Lstat(filepath.Join(meshDir, "agent", "identity.json"))
 	if os.IsNotExist(trustStatErr) && os.IsNotExist(idStatErr) {
+		if current.Mesh != nil || target.Mesh != nil || slices.ContainsFunc(current.Upstreams, upstream.isManaged) || slices.ContainsFunc(target.Upstreams, upstream.isManaged) {
+			return errors.New("缺少当前集群授权，拒绝回滚涉及集群配置的修订")
+		}
 		return nil // Standalone node.
 	}
 	trust, _, spec, err := loadVerifiedMeshTrustAndSpec(meshDir, time.Now().UTC())
@@ -434,8 +442,19 @@ func enforceCurrentMeshAuthOnRollback(stateDir string, current node, target *nod
 	if target.Mesh == nil {
 		return errors.New("本机已加入集群，拒绝回滚至未包含集群身份的历史单机修订（如需恢复单机请使用 mesh leave --apply）")
 	}
-	target.Mesh.ClusterID = trust.ClusterID
-	target.Mesh.NodeID = trust.NodeID
+	if current.Mesh == nil || current.Mesh.ClusterID != trust.ClusterID || current.Mesh.NodeID != trust.NodeID ||
+		target.Mesh.ClusterID != trust.ClusterID || target.Mesh.NodeID != trust.NodeID {
+		return errors.New("修订与当前集群或节点身份不一致，拒绝回滚")
+	}
+	policy, err := mesh.LoadLocalPolicy(filepath.Join(meshDir, "local_policy.json"))
+	if err != nil {
+		return err
+	}
+	// A historical revision cannot grant credentials absent from the live deployment.
+	target.Mesh.ControlUUID, target.Mesh.ControlPort = "", 0
+	if trust.IsControlPlane {
+		target.Mesh.ControlUUID, target.Mesh.ControlPort = current.Mesh.ControlUUID, current.Mesh.ControlPort
+	}
 	if spec.NodeName != "" {
 		target.Mesh.NodeName = spec.NodeName
 	}
@@ -446,22 +465,10 @@ func enforceCurrentMeshAuthOnRollback(stateDir string, current node, target *nod
 	// Enforce current exit authorization & never resurrect revoked/rotated historical exit credentials.
 	allowExit := !target.Mesh.NoProxy && spec.ExposeExit && (role == "" || mesh.CanProvideExit(role))
 	allowHy2Exit := allowExit && spec.ExposeHy2Exit && target.Hy2 != nil
-	if !allowExit {
-		target.Mesh.ExitUUID = ""
-		target.Mesh.ExitHy2Auth = ""
-	} else {
-		if current.Mesh != nil && current.Mesh.ExitUUID != "" && target.Mesh.ExitUUID != current.Mesh.ExitUUID {
-			target.Mesh.ExitUUID = current.Mesh.ExitUUID
-		} else if target.Mesh.ExitUUID == "" {
-			u, err := randomUUIDv4()
-			if err != nil {
-				return err
-			}
-			target.Mesh.ExitUUID = u
-		}
-		if !allowHy2Exit {
-			target.Mesh.ExitHy2Auth = ""
-		} else if current.Mesh != nil && current.Mesh.ExitHy2Auth != "" && target.Mesh.ExitHy2Auth != current.Mesh.ExitHy2Auth {
+	target.Mesh.ExitUUID, target.Mesh.ExitHy2Auth = "", ""
+	if allowExit {
+		target.Mesh.ExitUUID = current.Mesh.ExitUUID
+		if allowHy2Exit {
 			target.Mesh.ExitHy2Auth = current.Mesh.ExitHy2Auth
 		}
 	}
@@ -487,7 +494,7 @@ func enforceCurrentMeshAuthOnRollback(stateDir string, current node, target *nod
 	if target.Mesh.NoProxy {
 		target.AllowDirect = false
 		target.Mesh.DenyDirect = false
-	} else if !spec.AllowDirect {
+	} else if !spec.AllowDirect || (policy.AllowDirect != nil && !*policy.AllowDirect) {
 		target.AllowDirect = false
 		target.Mesh.DenyDirect = len(target.Upstreams) == 0
 	} else {
@@ -543,7 +550,6 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 	plan := mesh.PlanLocalReconcile(snap, spec, policy, &tombstones, now)
 
 	res := meshSyncResult{
-		Applied:       apply,
 		NodeName:      id.NodeName,
 		Host:          current.Host,
 		DesiredGen:    spec.DesiredGen,
@@ -613,6 +619,7 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		aligned = false
 	}
 	if aligned {
+		res.Applied = true
 		newStatus := buildNodeStatus(current, s.version(), id, spec, spec.DesiredGen, spec.DesiredHash, mesh.PhaseConverged, "converged", "", nil, 0, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
 		if err := mesh.SaveAgentStatus(meshDir, newStatus); err != nil {
 			return res, err
@@ -885,11 +892,6 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 			})
 			res.Warnings = append(res.Warnings, "状态锁正被另一进程占用，已自动延后重试")
 			res.ActiveRevision = current.id()
-			if prevStatus.SyncPhase == mesh.PhaseConverged {
-				res.Phase = mesh.PhaseConverged
-			} else {
-				res.Phase = mesh.PhasePending
-			}
 			if !forceCooldown {
 				return res, nil
 			}
@@ -925,6 +927,7 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 	}
 
 	// Commit succeeded! Persist tombstones, sync meta, and prune excess auto revisions.
+	res.Applied = true
 	_ = mesh.SaveTombstoneStore(tombPath, tombstones)
 	if updated.id() != current.id() {
 		syncMeta.LastRestartAt = now

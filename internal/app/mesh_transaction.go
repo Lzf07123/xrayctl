@@ -442,6 +442,67 @@ func migrateControlTargets(dir string, t mesh.RootTrust, id mesh.AgentIdentity) 
 	return persistTargets(dir, raw, targets[t.NodeID])
 }
 
+// prepareTokenEndpoint runs under spec.lock. As with a policy edit, update the
+// signed targets under the state lock before advertising a changed endpoint.
+func prepareTokenEndpoint(dir string, id *mesh.AgentIdentity, detected string) error {
+	t, err := controlTrust(dir)
+	if err != nil {
+		return err
+	}
+	if !t.ControlKeysReady {
+		return errors.New("请先在控制机运行 upstream sync --apply 完成签名密钥迁移")
+	}
+	unlock, err := mesh.LockFile(stateFile(dir)+".lock", 0600)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	st, revoked, err := readAuthorizedSpecState(dir, t)
+	if err != nil {
+		return err
+	}
+	if len(st.ControlPlanes) == 0 {
+		return errors.New("集群缺少已签名的控制面入口")
+	}
+	self := st.Nodes[t.NodeID].DesiredSpec
+	if detected == "" || detected == st.ControlPlanes[0].Host {
+		if slices.Equal(id.ControlPlanes, st.ControlPlanes) {
+			return nil
+		}
+		// Resume a migration interrupted after the signed state was written.
+		if err := mesh.SaveAgentSpec(dir, self); err != nil {
+			return err
+		}
+	} else {
+		if st.SpecGen >= ^uint64(0)-1 {
+			return errors.New("集群代数已到上限")
+		}
+		st.ControlPlanes[0].Host = detected
+		st.SpecGen++
+		targets, err := mesh.DeclaredTargets(dir, st, revoked)
+		if err != nil {
+			return err
+		}
+		raw, err := stageTargets(dir, st, mesh.CompiledCluster{DesiredGen: st.SpecGen, NodeSpecs: targets}, *id)
+		if err != nil {
+			return err
+		}
+		self = targets[t.NodeID]
+		if err := persistTargets(dir, raw, self); err != nil {
+			return err
+		}
+	}
+	t.AcceptedGen, t.AcceptedHash = self.DesiredGen, self.DesiredHash
+	if err := mesh.SaveRootTrust(dir, t); err != nil {
+		return err
+	}
+	id.ControlPlanes = st.ControlPlanes
+	if err := mesh.SaveAgentIdentity(dir, *id); err != nil {
+		return err
+	}
+	return mesh.TouchSyncTrigger(dir, "control-endpoint-updated")
+}
+
 func (rt meshRuntime) lockControlMutation() (func(), error) {
 	dir := rt.meshDir()
 	t, err := mesh.LoadRootTrust(dir)

@@ -5,7 +5,36 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+
+	"xrayctl/internal/mesh"
 )
+
+func TestMeshSyncBusyLockKeepsNewTargetPending(t *testing.T) {
+	d, r, _, _, ca, cert, key := setupSignedMemberNode(t, "203.0.113.10", "HK", mesh.RoleEntry, "node-hk01", "HK01")
+	dir := meshDirForState(r.path)
+	spec := writeSignedSpec(t, dir, mesh.NodeSpec{
+		ClusterID: ca.ClusterID, NodeID: "node-hk01", NodeName: "HK01", Role: mesh.RoleEntry, AllowDirect: true, DesiredGen: 1,
+	}, cert, key)
+	if res, err := d.reconcileMeshNode(r.path, true, true, nil); err != nil || res.Phase != mesh.PhaseConverged {
+		t.Fatalf("initial sync failed: %v, phase=%s", err, res.Phase)
+	}
+	next := spec
+	next.DesiredGen++
+	writeSignedSpec(t, dir, next, cert, key)
+	unlock, err := acquire(r.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	res, err := d.reconcileMeshNode(r.path, true, false, nil)
+	if err != nil || res.Phase != mesh.PhasePending || res.Applied || res.AppliedGen != spec.DesiredGen || res.DesiredGen != next.DesiredGen || len(res.Warnings) == 0 {
+		t.Fatalf("sync under contention should be pending: %v, phase=%s", err, res.Phase)
+	}
+	status, err := mesh.LoadAgentStatus(dir)
+	if err != nil || status.SyncPhase != mesh.PhaseConverged || status.AppliedGen != spec.DesiredGen || status.AppliedHash != spec.DesiredHash {
+		t.Fatal("deferred sync overwrote last committed status")
+	}
+}
 
 func TestLockReleasedOnProcessExit(t *testing.T) {
 	const key = "XRAYCTL_TEST_LOCK"

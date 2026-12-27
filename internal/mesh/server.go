@@ -825,6 +825,14 @@ func (s *ControlPlaneServer) syncDiskChangesLocked(force bool) error {
 	return nil
 }
 
+// Lease updates replace records and compilation may replace any node's target.
+// Keep both views of the last committed state until the write succeeds.
+func (s *ControlPlaneServer) stageLeaseUpdateLocked() func() {
+	previous, compiled := s.state, s.compiled
+	s.state.Nodes = maps.Clone(previous.Nodes)
+	return func() { s.state, s.compiled = previous, compiled }
+}
+
 // UpdateControlPlaneSelfStatus atomically updates ONLY the control plane's own
 // node record under the cross-process cluster_state.json.lock, preventing
 // concurrent xrayctl-sync runs from resurrecting kicked/pruned worker nodes.
@@ -861,6 +869,7 @@ func (s *ControlPlaneServer) UpdateControlPlaneSelfStatus(selfNodeID string, sta
 	if len(status.Tags) > 0 {
 		rec.Tags = slices.Clone(status.Tags)
 	}
+	rollback := s.stageLeaseUpdateLocked()
 	s.state.Nodes[selfNodeID] = rec
 	var compileErr error
 	if s.spec != nil {
@@ -872,6 +881,7 @@ func (s *ControlPlaneServer) UpdateControlPlaneSelfStatus(selfNodeID string, sta
 	}
 	s.state.UpdatedAt = s.now()
 	if err := s.saveStateLockedNoFlock(); err != nil {
+		rollback()
 		return ClusterState{}, CompiledCluster{}, err
 	}
 	if compileErr != nil {
@@ -1394,7 +1404,13 @@ func (s *ControlPlaneServer) TickLeases(now time.Time) bool {
 	suspectAfter := time.Duration(maint.SuspectThreshold) * maint.HeartbeatInterval.Duration
 	offlineAfter := maint.OfflineGrace.Duration
 
-	changed := false
+	var rollback func()
+	beginChange := func() {
+		if rollback == nil {
+			rollback = s.stageLeaseUpdateLocked()
+			s.state.DeletedNodeIDs = maps.Clone(s.state.DeletedNodeIDs)
+		}
+	}
 	needRecompile := false
 	var events []Event
 
@@ -1415,12 +1431,12 @@ func (s *ControlPlaneServer) TickLeases(now time.Time) bool {
 				gcAfter = 24 * time.Hour
 			}
 			if !removedAt.IsZero() && now.Sub(removedAt) >= gcAfter {
+				beginChange()
 				if s.state.DeletedNodeIDs == nil {
 					s.state.DeletedNodeIDs = map[string]time.Time{}
 				}
 				s.state.DeletedNodeIDs[id] = now.UTC()
 				delete(s.state.Nodes, id)
-				changed = true
 				events = append(events, Event{
 					Timestamp: now.UTC(), Level: "info", Type: "NodePruned",
 					NodeID: rec.NodeID, NodeName: rec.NodeName, Reason: "removed_gc_expired",
@@ -1434,12 +1450,12 @@ func (s *ControlPlaneServer) TickLeases(now time.Time) bool {
 		}
 		age := now.Sub(rec.LastHeartbeat)
 		if age >= offlineAfter {
+			beginChange()
 			rec.LeaseState = LeaseOffline
 			rec.OfflineSince = now.UTC()
 			rec.Status.SyncPhase = PhaseOffline
 			rec.Status.PublishedRoutes = nil
 			s.state.Nodes[id] = rec
-			changed = true
 			needRecompile = true
 			events = append(events, Event{
 				Timestamp: now.UTC(), Level: "error", Type: "NodeOffline",
@@ -1447,10 +1463,10 @@ func (s *ControlPlaneServer) TickLeases(now time.Time) bool {
 				Message: fmt.Sprintf("节点 %s (ip=%s) 持续失联 %s（超过宽限期 %s），已判定离线并从上游与订阅摘除", rec.NodeName, rec.Status.Host, age.Round(time.Second), offlineAfter),
 			})
 		} else if age >= suspectAfter && rec.LeaseState == LeaseReady {
+			beginChange()
 			rec.LeaseState = LeaseSuspect
 			rec.MissedHeartbeats = int(age / maint.HeartbeatInterval.Duration)
 			s.state.Nodes[id] = rec
-			changed = true
 			events = append(events, Event{
 				Timestamp: now.UTC(), Level: "warn", Type: "NodeSuspect",
 				NodeID: rec.NodeID, NodeName: rec.NodeName, Reason: "heartbeat_missed",
@@ -1463,25 +1479,40 @@ func (s *ControlPlaneServer) TickLeases(now time.Time) bool {
 	delCutoff := now.Add(-7 * 24 * time.Hour)
 	for delID, delAt := range s.state.DeletedNodeIDs {
 		if !delAt.IsZero() && delAt.Before(delCutoff) {
+			beginChange()
 			delete(s.state.DeletedNodeIDs, delID)
 		}
 	}
-	if needRecompile && s.spec != nil {
-		prevSpecGen := s.state.SpecGen
-		s.state.SpecGen++
-		if compiled, err := s.compileLocked(); err == nil {
-			s.compiled = compiled
-		} else {
-			s.state.SpecGen = prevSpecGen
+	if rollback == nil {
+		unlock()
+		return false
+	}
+	fail := func(kind string, err error) bool {
+		rollback()
+		unlock()
+		if s.Events != nil {
+			_ = s.Events.Append(Event{Timestamp: now.UTC(), Level: "error", Type: kind, Message: SanitizeMessage(err.Error())})
 		}
+		return false
 	}
-	if changed {
-		s.state.UpdatedAt = now.UTC()
-		_ = s.saveStateLockedNoFlock()
+	if needRecompile && s.spec != nil {
+		s.state.SpecGen++
+		compiled, err := s.compileLocked()
+		if err != nil {
+			return fail("ClusterCompileFailed", err)
+		}
+		s.compiled = compiled
 	}
-	stateCopy := s.cloneStateLocked()
-	compiledCopy := s.compiled
+	s.state.UpdatedAt = now.UTC()
+	if err := s.saveStateLockedNoFlock(); err != nil {
+		return fail("ClusterSaveFailed", err)
+	}
 	cb := s.OnStateChanged
+	var stateCopy ClusterState
+	if cb != nil {
+		stateCopy = s.cloneStateLocked()
+	}
+	compiledCopy := s.compiled
 	unlock()
 
 	if s.Events != nil {
@@ -1489,10 +1520,10 @@ func (s *ControlPlaneServer) TickLeases(now time.Time) bool {
 			_ = s.Events.Append(ev)
 		}
 	}
-	if changed && cb != nil {
+	if cb != nil {
 		cb(stateCopy, compiledCopy)
 	}
-	return changed
+	return true
 }
 
 // Handler returns the HTTP handler for the control plane TLS server.
@@ -1928,7 +1959,6 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	previous := rec
 	// Only allow setting Region once if control-plane record had no region yet.
 	if rec.Region == "" && req.Status.Region != "" {
 		if norm := NormalizeRegion(req.Status.Region); norm != "" {
@@ -1980,30 +2010,34 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 	if prevMetaChanged {
 		rec.StateGen++
 	}
+	rollback := s.stageLeaseUpdateLocked()
 	s.state.Nodes[certNodeID] = rec
 
 	var compileErr error
 	if needRecompile && s.spec != nil {
-		prevSpecGen := s.state.SpecGen
 		s.state.SpecGen++
 		if compiled, err := s.compileLocked(); err == nil {
 			s.compiled = compiled
 		} else {
-			s.state.SpecGen = prevSpecGen
 			compileErr = err
 		}
 	} else if s.spec == nil && rec.LeaseState == LeaseReady {
 		compileErr = s.ensureDefaultNodeSpecLocked(certNodeID)
 	}
 	if compileErr != nil {
-		s.state.Nodes[certNodeID] = previous
+		rollback()
 		unlock()
 		writeJSONError(w, http.StatusServiceUnavailable, "无法更新节点目标，请稍后重试")
 		return
 	}
 	rec = s.state.Nodes[certNodeID]
 	s.state.UpdatedAt = now
-	saveErr := s.saveStateLockedNoFlock()
+	if err := s.saveStateLockedNoFlock(); err != nil {
+		rollback()
+		unlock()
+		writeJSONError(w, http.StatusInternalServerError, "持久化集群状态失败")
+		return
+	}
 	notifyChange := needRecompile || pubRoutesChanged || prevLease != rec.LeaseState
 	var stateCopy ClusterState
 	var compiledCopy CompiledCluster
@@ -2016,10 +2050,6 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 	desiredGen := s.state.SpecGen
 	unlock()
 
-	if saveErr != nil {
-		writeJSONError(w, http.StatusInternalServerError, "持久化集群状态失败")
-		return
-	}
 	if ev != nil && s.Events != nil {
 		_ = s.Events.Append(*ev)
 	}

@@ -175,6 +175,25 @@ subscriptions:
 		t.Fatalf("expected explicit AllowDirect=true to allow direct, got TargetAllowDirect=%v DenyDirect=%v",
 			allowPlan.TargetAllowDirect, allowPlan.DenyDirect)
 	}
+
+	// A remaining upstream keeps DenyDirect false even when direct is revoked.
+	withPeer := revokedNodeSpec
+	withPeer.RevokedPeerIDs = nil
+	snap.AllowDirect = true
+	plan = PlanLocalReconcile(snap, withPeer, LocalPolicy{}, &tombs, now)
+	if !plan.HasChanges || plan.DeferRestart || plan.TargetAllowDirect || plan.DenyDirect || len(plan.ManagedUpstreams) != 1 {
+		t.Fatal("revoking direct with a healthy upstream must bypass cooldown")
+	}
+	withPeer.AllowDirect, withPeer.DirectPolicy = true, "allow"
+	deny := false
+	plan = PlanLocalReconcile(snap, withPeer, LocalPolicy{AllowDirect: &deny}, &tombs, now)
+	if plan.DeferRestart || plan.TargetAllowDirect || !plan.HasChanges {
+		t.Fatal("local direct denial must bypass cooldown")
+	}
+	snap.AllowDirect = false
+	if plan = PlanLocalReconcile(snap, withPeer, LocalPolicy{}, &tombs, now); !plan.DeferRestart {
+		t.Fatal("granting direct must still respect cooldown")
+	}
 }
 
 // TestAuditSEC02RoleTransitionMatrixAndControlPlaneSetRole verifies SEC-02

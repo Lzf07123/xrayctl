@@ -468,7 +468,7 @@ func (d deployment) appendLocalMeshChecks(statePath string, r *diagnosis) error 
 	if trustErr != nil {
 		return trustErr
 	}
-	_, id, spec, err := loadVerifiedMeshTrustAndSpec(meshDir, time.Now().UTC())
+	trust, id, spec, err := loadVerifiedMeshTrustAndSpec(meshDir, time.Now().UTC())
 	if err != nil {
 		r.check("mesh_identity", false, "集群节点身份或签名目标无效", "检查 agent/identity.json 与 agent/spec.json")
 		r.check("spec_converged", false, "无法确认集群配置生效", "检查节点身份和控制面签名")
@@ -510,15 +510,14 @@ func (d deployment) appendLocalMeshChecks(statePath string, r *diagnosis) error 
 	if !converged {
 		meshErr = errors.Join(meshErr, errors.New("节点集群配置尚未收敛"))
 	}
-	_, exp, certErr := mesh.NeedsCertRenewal(id.ClientCertPEM, time.Now().UTC())
-	valid := certErr == nil && exp.After(time.Now())
+	exp, certErr := mesh.VerifyAgentCertificate(id, trust, time.Now().UTC())
 	certLabel := "集群 mTLS 节点证书"
 	if certErr == nil {
 		certLabel += "（到期时间 " + exp.Format(time.RFC3339) + "）"
 	}
-	r.check("mesh_cert", valid, certLabel, "检查控制机连接并触发证书自动续签")
-	if !valid {
-		meshErr = errors.Join(meshErr, errors.New("集群 mTLS 节点证书无效或已过期"), certErr)
+	r.check("mesh_cert", certErr == nil, certLabel, "检查节点身份、证书与私钥是否匹配，并确认控制机连接和续签状态")
+	if certErr != nil {
+		meshErr = errors.Join(meshErr, certErr)
 	}
 	return meshErr
 }
