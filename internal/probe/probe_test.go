@@ -51,11 +51,13 @@ func TestPorts(t *testing.T) {
 	if _, err := PickPortWithUDP(up, up, 0, true); err == nil {
 		t.Fatal("selected UDP-occupied port when needUDP=true")
 	}
-	lo, hi := up, up+1
-	if up == 65535 {
-		lo, hi = up-1, up
+	lo, hi := max(1024, up-4), min(65535, up+4)
+	free, err := PickPortWithUDP(lo, hi, up, true)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got, err := PickPortWithUDP(lo, hi, 0, true); err != nil || got == up {
+	lo, hi = min(up, free), max(up, free)
+	if got, err := PickPortWithUDP(lo, hi, 0, true); err != nil || got == up || got < lo || got > hi {
 		t.Fatalf("expected PickPortWithUDP to skip UDP-occupied port %d, got %d (%v)", up, got, err)
 	}
 }

@@ -21,6 +21,8 @@ type clusterAlert struct {
 
 type clusterView struct {
 	mesh.RolloutSummary
+	subMeta    map[string]mesh.SubPushMeta
+	subMetaErr error
 	conditions map[string][]mesh.Condition
 	alerts     []clusterAlert
 	at         time.Time
@@ -41,7 +43,7 @@ func (rt meshRuntime) observeCluster() (clusterView, error) {
 		if e = mesh.CheckSpecPending(dir); e != nil {
 			return e
 		}
-		st, revoked, e = readSpecState(dir, trust)
+		st, revoked, e = readAuthorizedSpecState(dir, trust)
 		if e != nil {
 			return e
 		}
@@ -84,6 +86,7 @@ func (rt meshRuntime) observeCluster() (clusterView, error) {
 		return clusterView{}, errors.New("控制机不在有效成员中")
 	}
 	meta, metaErr := mesh.LoadCurrentSubPushMeta(dir, compiled)
+	view.subMeta, view.subMetaErr = meta, metaErr
 	view.RolloutSummary = mesh.BuildRolloutSummaryWithOptions(compiled, records, meta, mesh.RolloutSummaryOptions{
 		RemoteSubStoreRequired: mesh.IsRemoteSubStoreConfigured(dir, compiled.SubStore), SubMetaErr: metaErr,
 	})

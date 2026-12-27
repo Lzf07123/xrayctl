@@ -463,21 +463,16 @@ func (d deployment) appendLocalMeshChecks(statePath string, r *diagnosis) error 
 		return nil // Not joined to any mesh; standalone mode 100% unchanged!
 	}
 	var meshErr error
-	trust, trustErr := mesh.LoadRootTrust(meshDir)
+	_, trustErr := mesh.LoadRootTrust(meshDir)
 	r.check("mesh_root_trust", trustErr == nil, "集群根信任锚 (root_trust.json)", "检查 root_trust.json 权限 (0600 root:root) 与完整性")
 	if trustErr != nil {
-		meshErr = errors.Join(meshErr, trustErr)
+		return trustErr
 	}
-	id, err := mesh.LoadAgentIdentity(meshDir)
+	_, id, spec, err := loadVerifiedMeshTrustAndSpec(meshDir, time.Now().UTC())
 	if err != nil {
-		r.check("mesh_identity", false, "集群节点身份 (agent/identity.json)", "检查集群状态或重新加入集群")
-		return errors.Join(meshErr, err)
-	}
-	if trustErr == nil {
-		id.ClusterID = trust.ClusterID
-		id.NodeID = trust.NodeID
-		id.IsControlPlane = trust.IsControlPlane
-		id.CACertPEM = trust.CACertPEM
+		r.check("mesh_identity", false, "集群节点身份或签名目标无效", "检查 agent/identity.json 与 agent/spec.json")
+		r.check("spec_converged", false, "无法确认集群配置生效", "检查节点身份和控制面签名")
+		return err
 	}
 	ms := defaultMeshSystemd()
 	if d.service.unit == "" || filepath.Dir(d.service.unit) != "/etc/systemd/system" {
@@ -498,22 +493,32 @@ func (d deployment) appendLocalMeshChecks(statePath string, r *diagnosis) error 
 			meshErr = errors.Join(meshErr, errors.New("xrayctl-sync 触发器未激活"))
 		}
 	}
-	spec, _ := mesh.LoadAgentSpec(meshDir)
-	status, _ := mesh.LoadAgentStatus(meshDir)
+	status, statusErr := mesh.LoadAgentStatus(meshDir)
+	statusValid := statusErr == nil && status.NodeID == id.NodeID && status.NodeName == id.NodeName && status.Role == spec.Role
+	if !statusValid {
+		meshErr = errors.Join(meshErr, errors.New("节点状态缺失、损坏或身份不一致"), statusErr)
+	}
 	if status.EgressMode != "" {
 		r.check("mesh_egress_mode", status.EgressMode != mesh.EgressBlocked, fmt.Sprintf("集群实际出口模式 (%s)", status.EgressMode), "当前全部上游不可用且策略禁止直出，请检查上游节点连通性")
+		if status.EgressMode == mesh.EgressBlocked {
+			meshErr = errors.Join(meshErr, errors.New("集群出口已阻断"))
+		}
 	}
-	converged := spec.DesiredGen == 0 || (status.AppliedGen >= spec.DesiredGen && (spec.DesiredHash == "" || status.AppliedHash == spec.DesiredHash) && status.SyncPhase != mesh.PhaseFailed)
+	converged := statusValid && status.EgressMode != mesh.EgressBlocked &&
+		mesh.EvaluateNodePhase(mesh.ClusterNodeRecord{LeaseState: mesh.LeaseReady, DesiredSpec: spec, Status: status}) == mesh.PhaseConverged
 	r.check("spec_converged", converged, fmt.Sprintf("集群配置生效对齐 (applied=%d/desired=%d, phase=%s)", status.AppliedGen, spec.DesiredGen, status.SyncPhase), "运行 xrayctl upstream sync --apply 或查看 mesh events")
 	if !converged {
 		meshErr = errors.Join(meshErr, errors.New("节点集群配置尚未收敛"))
 	}
-	if _, exp, certErr := mesh.NeedsCertRenewal(id.ClientCertPEM, time.Now().UTC()); certErr == nil {
-		days := int(time.Until(exp).Hours() / 24)
-		r.check("mesh_cert", days > 0, fmt.Sprintf("集群 mTLS 节点证书有效（剩余 %d 天）", days), "检查控制机连接并触发证书自动续签")
-		if days <= 0 {
-			meshErr = errors.Join(meshErr, errors.New("集群 mTLS 节点证书已过期"))
-		}
+	_, exp, certErr := mesh.NeedsCertRenewal(id.ClientCertPEM, time.Now().UTC())
+	valid := certErr == nil && exp.After(time.Now())
+	certLabel := "集群 mTLS 节点证书"
+	if certErr == nil {
+		certLabel += "（到期时间 " + exp.Format(time.RFC3339) + "）"
+	}
+	r.check("mesh_cert", valid, certLabel, "检查控制机连接并触发证书自动续签")
+	if !valid {
+		meshErr = errors.Join(meshErr, errors.New("集群 mTLS 节点证书无效或已过期"), certErr)
 	}
 	return meshErr
 }
@@ -530,26 +535,26 @@ func runClusterDoctor(statePath string, jsonOutput bool, out io.Writer) error {
 		out = os.Stdout
 	}
 	meshDir := meshDirForState(statePath)
-	if _, _, err := requireControlPlaneRootTrust(meshDir, "doctor --cluster 仅可在集群控制机上执行"); err != nil {
-		return err
-	}
-	cpSrv, err := mesh.NewControlPlaneServer(meshDir, nil)
+	trust, _, err := requireControlPlaneRootTrust(meshDir, "doctor --cluster 仅可在集群控制机上执行")
 	if err != nil {
 		return err
 	}
-	st := cpSrv.StateSnapshot()
 	revoked, revErr := mesh.RevokedIDs(meshDir)
-	// Preserve the structured diagnosis on CRL failure without treating
-	// unverified members as active or an empty cluster as converged.
-	rollout := mesh.RolloutSummary{ClusterID: st.ClusterID, DesiredGen: st.SpecGen}
-	var metaErr error
+	// A broken declaration or revocation list must still yield a structured
+	// diagnosis, without counting any unverified targets as converged.
+	rollout := mesh.RolloutSummary{ClusterID: trust.ClusterID}
+	var metaErr, stateErr error
 	if revErr == nil {
-		rollout, metaErr = buildClusterRolloutSummary(meshDir, cpSrv.CompiledSnapshot(), mesh.ManagedRecords(st, revoked))
+		var view clusterView
+		view, stateErr = (meshRuntime{statePath: statePath}).observeCluster()
+		if stateErr == nil {
+			rollout, metaErr = view.RolloutSummary, view.subMetaErr
+		}
 	}
 
 	rep := clusterDoctorReport{
 		OK:        true,
-		ClusterID: st.ClusterID,
+		ClusterID: trust.ClusterID,
 		Rollout:   rollout,
 	}
 	addCheck := func(cid string, pass bool, msg, hint string) {
@@ -565,15 +570,25 @@ func runClusterDoctor(statePath string, jsonOutput bool, out io.Writer) error {
 	// SEC-03 & SEC-05: Verify root trust anchor and CRL (revoked.json + backup) integrity.
 	_, trustErr := mesh.LoadRootTrust(meshDir)
 	addCheck("root_trust_integrity", trustErr == nil, "控制机根信任锚 (root_trust.json) 完整性", "检查 root_trust.json 权限与内容")
+	_, keysErr := mesh.LoadControlKeys(meshDir)
+	addCheck("control_keys", keysErr == nil, "控制机 TLS 与配置签名密钥", "检查控制面密钥及证书有效期")
+	if stateErr != nil {
+		addCheck("cluster_declaration", false, "集群声明或节点授权不可用", "请检查 cluster.yaml、当前修订与节点签名")
+	}
 
 	revokedPath := filepath.Join(meshDir, "revoked.json")
-	bakData, bakErr := mesh.ReadPrivateFileSafe(mesh.RevokedBackupPath(revokedPath), mesh.MaxMeshStateFileSize)
-	crlOK := revErr == nil && bakErr == nil && len(bakData) > 0
+	backup, bakErr := mesh.LoadRevokedBackup(revokedPath)
+	backupIDs := make([]string, 0, len(backup.Revoked))
+	for _, rec := range backup.Revoked {
+		backupIDs = append(backupIDs, rec.NodeID)
+	}
+	slices.Sort(backupIDs)
+	crlOK := revErr == nil && bakErr == nil && slices.Equal(revoked, backupIDs)
 	crlMsg := fmt.Sprintf("节点吊销列表 (revoked.json) 与备份完整性（已吊销 %d 个节点）", len(revoked))
 	if revErr != nil {
 		crlMsg = "节点吊销列表缺失或损坏: " + mesh.SanitizeMessage(revErr.Error())
-	} else if bakErr != nil {
-		crlMsg = "节点吊销列表受控备份 (revoked.json.bak) 缺失或权限异常"
+	} else if !crlOK {
+		crlMsg = "节点吊销列表受控备份 (revoked.json.bak) 不可用或与当前吊销节点不一致"
 	}
 	addCheck("crl_integrity", crlOK, crlMsg, "请检查 revoked.json 及 0600 备份并复核最新吊销状态，切勿以空列表覆盖")
 
@@ -581,7 +596,7 @@ func runClusterDoctor(statePath string, jsonOutput bool, out io.Writer) error {
 		addCheck("substore_meta_integrity", false, "订阅发布状态元数据 (subscriptions/meta.json) 损坏", "检查 subscriptions/meta.json 并重新执行 mesh sub sync --apply")
 	}
 
-	nodesHealthy := revErr == nil && rollout.OfflineCnt == 0 && rollout.FailedCnt == 0
+	nodesHealthy := stateErr == nil && revErr == nil && rollout.TotalNodes > 0 && rollout.OfflineCnt == 0 && rollout.FailedCnt == 0
 	addCheck("cluster_leases", nodesHealthy,
 		fmt.Sprintf("全网节点存活与同步健康 (%d/%d Converged, Offline=%d, Failed=%d)", rollout.ConvergedCnt, rollout.TotalNodes, rollout.OfflineCnt, rollout.FailedCnt),
 		"使用 xrayctl mesh nodes 与 mesh node describe 定位异常节点")
@@ -591,7 +606,7 @@ func runClusterDoctor(statePath string, jsonOutput bool, out io.Writer) error {
 		fmt.Sprintf("全网声明式配置收敛 (gen=%d)", rollout.DesiredGen),
 		"查看 xrayctl mesh rollout status 与 mesh events")
 
-	subOK := revErr == nil && metaErr == nil
+	subOK := stateErr == nil && revErr == nil && metaErr == nil
 	var subIssues []string
 	for _, sub := range rollout.Subscriptions {
 		if !sub.Enabled {
@@ -614,6 +629,7 @@ func runClusterDoctor(statePath string, jsonOutput bool, out io.Writer) error {
 		subMsg += " · " + strings.Join(subIssues, "; ")
 	}
 	addCheck("substore_consistency", subOK, subMsg, "运行 xrayctl mesh sub test 与 mesh sub sync --apply")
+	rep.Rollout.Converged = rep.OK && rollout.Converged
 
 	if jsonOutput {
 		if _, err := out.Write(asJSON(rep)); err != nil {

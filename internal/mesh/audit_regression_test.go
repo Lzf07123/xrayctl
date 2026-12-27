@@ -338,6 +338,33 @@ func TestAuditSEC02RoleTransitionMatrixAndControlPlaneSetRole(t *testing.T) {
 	if _, err := issuer.signTargets(targetRequest{State: st}, keys); err == nil {
 		t.Fatal("issuer accepted a role without a signed authorization")
 	}
+	// Exercise the issuer transaction itself, after token validation and CSR checks.
+	var tokens TokenStore
+	token, _, err := tokens.CreateToken([]string{RoleExit}, "TW01", time.Hour, 1, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveTokenStore(filepath.Join(dir, "tokens.json"), tokens); err != nil {
+		t.Fatal(err)
+	}
+	_, private, _, nodeID, err := GenerateNodeKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	csr, err := CreateNodeCSR(private, nodeID, "TW01", RoleExit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Nodes[nodeID] = ClusterNodeRecord{NodeID: nodeID, NodeName: "TW01", Role: RoleExit, LeaseState: LeaseReady}
+	request := IssuerBootstrapRequest{State: &st, Token: token, CSRPEM: csr, AssignedName: "TW01", RequestedRole: RoleExit, AssignedRole: RoleExit}
+	if _, err := issuer.IssueBootstrap(context.Background(), request); err == nil || !strings.Contains(err.Error(), "无法签发节点目标") {
+		t.Fatal("issuer did not reject an unauthorized snapshot during bootstrap")
+	}
+	st.Nodes[rec.NodeID] = cp.StateSnapshot().Nodes[rec.NodeID]
+	result, err := issuer.IssueBootstrap(context.Background(), request)
+	if err != nil || result.Targets == nil || result.Targets.Signatures[nodeID] == "" {
+		t.Fatal("failed issuance consumed the one-use token or prevented retry")
+	}
 }
 
 // TestAuditSEC03TrustValidationAndStrictSpecSignature verifies SEC-03
@@ -420,6 +447,25 @@ func TestAuditSEC05MissingCRLFailClosedAndBackupRestore(t *testing.T) {
 		return nil
 	}); !errors.Is(err, ErrRevokedListMissing) {
 		t.Fatalf("UpdateRevokedStore on missing file = %v, want ErrRevokedListMissing", err)
+	}
+
+	for _, raw := range []string{`null`, `{}`, `{"revoked":null}`, `{"revoked":[],"revoked":[]}`,
+		`{"revoked":[{}]}`, `{"revoked":[{"node_id":"node-x"}]}`, `{"revoked":[]}{}`,
+		`{"revoked":[{"node_id":"x","node_id":"y","revoked_at":"2026-01-01T00:00:00Z"}]}`,
+		`{"revoked":[{"node_id":"x","NODE_ID":"y","revoked_at":"2026-01-01T00:00:00Z"}]}`,
+		`{"revoked":[{"node_id":"x","revoked_at":"2026-01-01T00:00:00Z"},{"node_id":"x","revoked_at":"2026-01-02T00:00:00Z"}]}`} {
+		if err := WriteFileAtomic(revPath, []byte(raw), 0640); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadRevokedStore(revPath); err == nil {
+			t.Fatalf("invalid revocation list accepted: %s", raw)
+		}
+		if err := WriteFileAtomic(RevokedBackupPath(revPath), []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := RestoreRevokedStoreFromBackup(revPath); err == nil {
+			t.Fatal("invalid revocation backup restored")
+		}
 	}
 
 	// Explicit InitRevokedStore initializes both revoked.json and 0600 revoked.json.bak.
@@ -511,6 +557,12 @@ func TestAuditSEC05MissingCRLFailClosedAndBackupRestore(t *testing.T) {
 	// Restore from backup and verify revoked node entry is intact!
 	if _, err := RestoreRevokedStoreFromBackup(revPath); err != nil {
 		t.Fatalf("RestoreRevokedStoreFromBackup: %v", err)
+	}
+	if err := WriteFileAtomic(RevokedBackupPath(revPath), []byte(`{"revoked":[]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RestoreRevokedStoreFromBackup(revPath); err == nil {
+		t.Fatal("an old backup removed an active revocation")
 	}
 	restored, err := LoadRevokedStore(revPath)
 	if err != nil {
@@ -750,11 +802,13 @@ func TestAuditSEC07SubStoreConvergenceAndTargetIdentityBinding(t *testing.T) {
 				NodeID:          "n1",
 				NodeName:        "HK01",
 				AppliedGen:      5,
+				AppliedHash:     "applied",
 				SyncPhase:       PhaseConverged,
 				PublishedRoutes: []PublishedRoute{{EntryNodeID: "n1", EntryNodeName: "HK01", EntryProtocol: ProtoVLESS, ExitKind: "direct", ExitKey: "@direct", ExitProtocol: "direct", UpstreamName: "@direct"}},
 			},
 		},
 	}
+	nodes[0].DesiredSpec = NodeSpec{DesiredGen: 5, DesiredHash: "applied"}
 	route := &nodes[0].Status.PublishedRoutes[0]
 	route.Host, route.Port = "203.0.113.10", 443
 	current, err := AggregateSubscription(compiled.Subscriptions["daily-main"], nodes)

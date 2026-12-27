@@ -696,17 +696,6 @@ func (rt meshRuntime) cmdInit(opts meshCLIOptions) error {
 	if err := mesh.SaveAgentIdentity(meshDir, agentID); err != nil {
 		return err
 	}
-	if err := mesh.SaveRootTrust(meshDir, mesh.RootTrust{
-		ControlKeysReady: true,
-		ClusterID:        ca.ClusterID,
-		NodeID:           nodeID,
-		NodeName:         nodeName,
-		IsControlPlane:   true,
-		CACertPEM:        ca.CertPEM,
-		SavedAt:          now,
-	}); err != nil {
-		return err
-	}
 
 	directPolicy := ""
 	if role != mesh.RoleNone {
@@ -728,6 +717,18 @@ func (rt meshRuntime) cmdInit(opts meshCLIOptions) error {
 	defaultSpec.DesiredHash = defaultSpec.ComputeHash()
 	if err := mesh.SignNodeSpec(&defaultSpec, keys.SpecCert, keys.SpecKey); err != nil {
 		return fmt.Errorf("签名初始控制机 NodeSpec 失败，%w", err)
+	}
+	if err := mesh.SaveRootTrust(meshDir, mesh.RootTrust{
+		ControlKeysReady: true,
+		AcceptedHash:     defaultSpec.DesiredHash,
+		ClusterID:        ca.ClusterID,
+		NodeID:           nodeID,
+		NodeName:         nodeName,
+		IsControlPlane:   true,
+		CACertPEM:        ca.CertPEM,
+		SavedAt:          now,
+	}); err != nil {
+		return err
 	}
 	if err := mesh.SaveAgentSpec(meshDir, defaultSpec); err != nil {
 		return err
@@ -1200,6 +1201,8 @@ func (rt meshRuntime) cmdJoin(opts meshCLIOptions) error {
 	}
 	if err := mesh.SaveRootTrust(meshDir, mesh.RootTrust{
 		ClusterID:      resp.ClusterID,
+		AcceptedGen:    resp.Spec.DesiredGen,
+		AcceptedHash:   resp.Spec.DesiredHash,
 		NodeID:         resp.NodeID,
 		NodeName:       resp.NodeName,
 		IsControlPlane: false,
@@ -1237,6 +1240,8 @@ func (rt meshRuntime) cmdJoin(opts meshCLIOptions) error {
 		} else if hbResp.Spec.ClusterID != resp.ClusterID || hbResp.Spec.NodeID != nodeID || hbResp.Spec.NodeName != resp.NodeName {
 			initialHeartbeatErr = "首次心跳返回的节点目标身份不匹配"
 		} else if err := mesh.VerifyNodeSpecSignature(hbResp.Spec, resp.CACertPEM, time.Now().UTC()); err != nil {
+			initialHeartbeatErr = mesh.SanitizeMessage(err.Error())
+		} else if err := hbResp.Spec.CheckGeneration(resp.Spec.DesiredGen, resp.Spec.DesiredHash); err != nil {
 			initialHeartbeatErr = mesh.SanitizeMessage(err.Error())
 		} else if err := mesh.SaveAgentSpec(meshDir, hbResp.Spec); err != nil {
 			initialHeartbeatErr = mesh.SanitizeMessage(err.Error())
@@ -1879,20 +1884,11 @@ func (rt meshRuntime) cmdSpecShow(opts meshCLIOptions) error {
 }
 
 func (rt meshRuntime) cmdRolloutStatus(opts meshCLIOptions) error {
-	if _, _, err := rt.requireControlPlane(); err != nil {
-		return err
-	}
-	meshDir := rt.meshDir()
-	cpSrv, err := mesh.NewControlPlaneServer(meshDir, nil)
+	view, err := rt.observeCluster()
 	if err != nil {
 		return err
 	}
-	st := cpSrv.StateSnapshot()
-	revoked, err := mesh.RevokedIDs(meshDir)
-	if err != nil {
-		return err
-	}
-	summary, _ := buildClusterRolloutSummary(meshDir, cpSrv.CompiledSnapshot(), mesh.ManagedRecords(st, revoked))
+	summary := view.RolloutSummary
 	if opts.jsonOutput {
 		_, err = rt.stdout.Write(asJSON(summary))
 		return err
@@ -2457,12 +2453,21 @@ func (rt meshRuntime) cmdEvents(opts meshCLIOptions) error {
 
 func (rt meshRuntime) cmdStatus(opts meshCLIOptions) error {
 	meshDir := rt.meshDir()
-	id, err := mesh.LoadAgentIdentity(meshDir)
+	_, id, spec, err := loadVerifiedMeshTrustAndSpec(meshDir, time.Now())
 	if err != nil {
-		return errors.New("本机未加入集群（单节点独立模式）")
+		return err
 	}
-	spec, _ := mesh.LoadAgentSpec(meshDir)
-	status, _ := mesh.LoadAgentStatus(meshDir)
+	status, err := mesh.LoadAgentStatus(meshDir)
+	if err != nil {
+		return err
+	}
+	status.SyncPhase = mesh.EvaluateNodePhase(mesh.ClusterNodeRecord{LeaseState: mesh.LeaseReady, DesiredSpec: spec, Status: status})
+	if status.SyncPhase == mesh.PhaseConverged && (status.NodeID != id.NodeID || status.NodeName != id.NodeName || status.Role != spec.Role) {
+		status.SyncPhase = mesh.PhasePending
+	}
+	if spec.Role != "" {
+		id.Role = spec.Role
+	}
 	policy, _ := mesh.LoadLocalPolicy(filepath.Join(meshDir, "local_policy.json"))
 	_, certExp, _ := mesh.NeedsCertRenewal(id.ClientCertPEM, time.Now().UTC())
 	units := []meshUnitState{
@@ -2725,20 +2730,22 @@ func (rt meshRuntime) cmdSubTest(opts meshCLIOptions, spec mesh.ClusterSpec) err
 }
 
 func (rt meshRuntime) cmdSubStatus(opts meshCLIOptions) error {
-	if _, _, err := rt.requireControlPlane(); err != nil {
-		return err
-	}
-	spec, err := currentDeclaration(rt.meshDir())
+	view, err := rt.observeCluster()
 	if err != nil {
 		return err
 	}
-	compiled := mesh.CompiledCluster{SubStore: spec.SubStore, Subscriptions: make(map[string]mesh.CompiledSubscription)}
-	for _, s := range spec.Subscriptions {
-		compiled.Subscriptions[s.Name] = mesh.CompiledSubscription{Spec: s}
+	if view.subMetaErr != nil {
+		return view.subMetaErr
 	}
-	metaMap, err := mesh.LoadCurrentSubPushMeta(rt.meshDir(), compiled)
-	if err != nil {
-		return err
+	metaMap := view.subMeta
+	for _, sub := range view.Subscriptions {
+		m := metaMap[sub.Name]
+		m.Subscription, m.Format = sub.Name, sub.Format
+		m.State, m.RemoteEnabled = sub.PublishState, sub.RemoteEnabled
+		m.EmptyGuarded = m.EmptyGuarded && sub.Published == 0 && m.SubRevision == sub.SubRevision
+		m.SubRevision, m.LastError = sub.SubRevision, sub.LastError
+		m.RouteCount, m.DesiredCount, m.MissingRoutes = sub.Published, sub.Desired, sub.Missing
+		metaMap[sub.Name] = m
 	}
 	names := make([]string, 0, len(metaMap))
 	for k := range metaMap {

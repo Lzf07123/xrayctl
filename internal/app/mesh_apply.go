@@ -162,6 +162,15 @@ func (rt meshRuntime) applyDeclaration(t mesh.RootTrust, id mesh.AgentIdentity, 
 		return out, err
 	}
 	defer release()
+	// A sync may have advanced the accepted generation while we waited.
+	freshTrust, err := controlTrust(dir)
+	if err != nil {
+		return out, err
+	}
+	if freshTrust.ClusterID != t.ClusterID || freshTrust.NodeID != t.NodeID || freshTrust.CACertPEM != t.CACertPEM {
+		return out, errors.New("控制机根信任已变更，请重新预览")
+	}
+	t = freshTrust
 	p, err := previewSpec(dir, t, spec)
 	if err != nil {
 		return out, err

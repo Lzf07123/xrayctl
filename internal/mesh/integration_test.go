@@ -652,10 +652,12 @@ func TestBootstrapSyncsFreshClusterYAMLRoleByRegionWithoutRestart(t *testing.T) 
 	}
 
 	// Write cluster.yaml externally AFTER server started (like CLI `mesh apply`).
-	specYAML := `version: 1
+	// Use a non-default role so ignoring the declaration cannot pass.
+	specYAML := `apiVersion: xrayctl/v1
+kind: ClusterSpec
 nodes:
   roleByRegion:
-    TW: exit
+    TW: entry
 subscriptions:
   - name: s1
     format: uri
@@ -693,15 +695,42 @@ subscriptions:
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, err := bc.Bootstrap(ctx, BootstrapRequest{
+	req := BootstrapRequest{
 		Token: plainTok, CSRPEM: csr, RequestedRole: RoleAuto, Region: "TW",
 		Host: "203.0.113.55", Port: 54433, SNI: "tw.example.com",
-	})
+	}
+	if os.Geteuid() != 0 {
+		stateDir := filepath.Dir(cpSrv.StatePath)
+		if err := os.Chmod(stateDir, 0500); err != nil {
+			t.Fatal(err)
+		}
+		_, joinErr := bc.Bootstrap(ctx, req)
+		if err := os.Chmod(stateDir, 0750); err != nil {
+			t.Fatal(err)
+		}
+		if joinErr == nil || !strings.Contains(joinErr.Error(), "无法准备集群状态文件") || cpSrv.StateSnapshot().UsedNames["TW01"] {
+			t.Fatal("unwritable state directory did not prevent bootstrap before issuance")
+		}
+	}
+	resp, err := bc.Bootstrap(ctx, req)
 	if err != nil {
 		t.Fatalf("bootstrap failed: %v", err)
 	}
-	if resp.Role != RoleExit {
-		t.Fatalf("expected roleByRegion TW->exit to be hot-reloaded before bootstrap, got %q", resp.Role)
+	if resp.Role != RoleEntry {
+		t.Fatalf("expected roleByRegion TW->entry to be hot-reloaded before bootstrap, got %q", resp.Role)
+	}
+	before := cpSrv.StateSnapshot()
+	if err := WriteFileAtomic(filepath.Join(dir, "cluster.yaml"), []byte("kind: ["), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bc.Bootstrap(ctx, req); err == nil {
+		t.Fatal("bootstrap ignored a broken declaration during live reload")
+	}
+	if after := cpSrv.StateSnapshot(); after.SpecGen != before.SpecGen || after.Nodes[nodeID].DesiredSpec.DesiredHash != before.Nodes[nodeID].DesiredSpec.DesiredHash {
+		t.Fatal("failed reload replaced the last valid target")
+	}
+	if peek, err := cpSrv.Issuer.PeekToken(ctx, plainTok, RoleAuto); err != nil || !peek.Valid {
+		t.Fatal("failed reload consumed the last token use")
 	}
 }
 
@@ -915,14 +944,14 @@ func TestKickPruneAutoGCAndDiskDeletionSync(t *testing.T) {
 	}
 	cpSrv.Now = func() time.Time { return now }
 
-	if err := cpSrv.InitState(ClusterState{
+	initial := ClusterState{
 		ClusterID: ca.ClusterID,
 		UsedNames: map[string]bool{"HK01": true, "US01": true, "US02": true, "JP01": true},
 		Nodes: map[string]ClusterNodeRecord{
-			"cp-id": {
-				NodeID: "cp-id", NodeName: "HK01", Region: "HK", Role: RoleEntry,
+			"node-cp": {
+				NodeID: "node-cp", NodeName: "HK01", Region: "HK", Role: RoleEntry,
 				IsControlPlane: true, LeaseState: LeaseReady, LastHeartbeat: now,
-				Status: NodeStatus{NodeID: "cp-id", NodeName: "HK01", Host: "198.51.100.10", Role: RoleEntry, SyncPhase: PhaseConverged},
+				Status: NodeStatus{NodeID: "node-cp", NodeName: "HK01", Host: "198.51.100.10", Role: RoleEntry, SyncPhase: PhaseConverged},
 			},
 			"us1-id": {
 				NodeID: "us1-id", NodeName: "US01", Region: "US", Role: RoleExit,
@@ -940,7 +969,20 @@ func TestKickPruneAutoGCAndDiskDeletionSync(t *testing.T) {
 				Status: NodeStatus{NodeID: "jp1-id", NodeName: "JP01", Host: "203.0.113.13", Role: RoleExit, SyncPhase: PhaseOffline},
 			},
 		},
-	}); err != nil {
+	}
+	keys, err := LoadControlKeys(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, rec := range initial.Nodes {
+		rec.DesiredSpec = DefaultNodeSpec(initial, rec, nil)
+		if err := SignNodeSpec(&rec.DesiredSpec, keys.SpecCert, keys.SpecKey); err != nil {
+			t.Fatal(err)
+		}
+		rec.Status.AppliedHash = rec.DesiredSpec.DesiredHash
+		initial.Nodes[id] = rec
+	}
+	if err := cpSrv.InitState(initial); err != nil {
 		t.Fatal(err)
 	}
 
@@ -959,7 +1001,7 @@ func TestKickPruneAutoGCAndDiskDeletionSync(t *testing.T) {
 	if err := daemonSrv.InitState(fresh); err != nil {
 		t.Fatal(err)
 	}
-	merged, _, err := cpSrv.UpdateControlPlaneSelfStatus("cp-id", fresh.Nodes["cp-id"].Status)
+	merged, _, err := cpSrv.UpdateControlPlaneSelfStatus("node-cp", fresh.Nodes["node-cp"].Status)
 	if err != nil || merged.Nodes[worker.NodeID].Status.Port != worker.Status.Port {
 		t.Fatalf("sync overwrote a newer worker heartbeat: %v", err)
 	}
@@ -1007,7 +1049,7 @@ func TestKickPruneAutoGCAndDiskDeletionSync(t *testing.T) {
 	if len(daemonSrv.StateSnapshot().Nodes) != 1 {
 		t.Fatalf("only control plane HK01 should remain, got %d nodes", len(daemonSrv.StateSnapshot().Nodes))
 	}
-	summary := BuildRolloutSummary(CompiledCluster{ClusterID: ca.ClusterID}, []ClusterNodeRecord{daemonSrv.StateSnapshot().Nodes["cp-id"]}, nil)
+	summary := BuildRolloutSummary(CompiledCluster{ClusterID: ca.ClusterID}, []ClusterNodeRecord{daemonSrv.StateSnapshot().Nodes["node-cp"]}, nil)
 	if len(summary.Nodes) != 1 || summary.Nodes[0].Host != "198.51.100.10" {
 		t.Fatalf("RolloutNodeRow must include node public IP Host: %+v", summary.Nodes)
 	}

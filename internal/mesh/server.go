@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -81,21 +82,23 @@ type RenewResponse struct {
 // --- On-Demand Root Certificate Issuer (Unix Socket Isolation) ---
 
 type IssuerBootstrapRequest struct {
-	Token         string `json:"token"`
-	CSRPEM        string `json:"csr_pem"`
-	RequestedRole string `json:"requested_role,omitempty"`
-	AssignedRole  string `json:"assigned_role"`
-	AssignedName  string `json:"assigned_name"`
+	State         *ClusterState `json:"state,omitempty"`
+	Token         string        `json:"token"`
+	CSRPEM        string        `json:"csr_pem"`
+	RequestedRole string        `json:"requested_role,omitempty"`
+	AssignedRole  string        `json:"assigned_role"`
+	AssignedName  string        `json:"assigned_name"`
 }
 
 type IssuerBootstrapResult struct {
-	ClusterID     string    `json:"cluster_id"`
-	NodeID        string    `json:"node_id"`
-	ClientCertPEM string    `json:"client_cert_pem"`
-	CACertPEM     string    `json:"ca_cert_pem"`
-	CertExpiresAt time.Time `json:"cert_expires_at"`
-	TokenRoles    []string  `json:"token_roles,omitempty"`
-	TokenNodeName string    `json:"token_node_name,omitempty"`
+	Targets       *signedTargets `json:"targets,omitempty"`
+	ClusterID     string         `json:"cluster_id"`
+	NodeID        string         `json:"node_id"`
+	ClientCertPEM string         `json:"client_cert_pem"`
+	CACertPEM     string         `json:"ca_cert_pem"`
+	CertExpiresAt time.Time      `json:"cert_expires_at"`
+	TokenRoles    []string       `json:"token_roles,omitempty"`
+	TokenNodeName string         `json:"token_node_name,omitempty"`
 }
 
 type IssuerTokenPeekResult struct {
@@ -230,6 +233,32 @@ func (r *RootIssuer) IssueBootstrap(_ context.Context, req IssuerBootstrapReques
 			TokenRoles:    rec.AllowedRoles,
 			TokenNodeName: rec.NodeName,
 		}
+		// Commit token usage only when both the certificate and the
+		// authorized targets can be issued. No credential leaves on failure.
+		if req.State != nil {
+			member := req.State.Nodes[nodeID]
+			if req.State.ClusterID != ca.ClusterID || member.NodeID != nodeID || member.NodeName != req.AssignedName ||
+				member.Role != role || member.LeaseState != LeaseReady || member.IsControlPlane || member.DesiredSpec.NodeID != "" {
+				return errors.New("待签发节点与入群授权不一致")
+			}
+			policy, err := LoadClusterSpecFile(filepath.Join(r.MeshDir, "cluster.yaml"))
+			if err != nil && !os.IsNotExist(err) {
+				return errors.New("无法读取入群角色策略")
+			}
+			expected, err := ResolveRole(&policy, member.Region, req.RequestedRole, rec.AllowedRoles)
+			if err != nil || role != expected {
+				return errors.New("待签发角色与入群策略不一致")
+			}
+			keys, err := LoadControlKeys(r.MeshDir)
+			if err != nil {
+				return err
+			}
+			targets, err := r.signTargets(targetRequest{State: *req.State, joiningID: nodeID}, keys)
+			if err != nil || targets.Signatures[nodeID] == "" {
+				return errors.New("无法签发节点目标，已拒绝入群")
+			}
+			result.Targets = &targets
+		}
 		return nil
 	}); err != nil {
 		return IssuerBootstrapResult{}, err
@@ -353,7 +382,7 @@ func IssuerHTTPHandler(issuer *RootIssuer) http.Handler {
 			return
 		}
 		var req IssuerBootstrapRequest
-		if code, err := decodeJSONBody(w, r, maxIssuerBodyBytes, &req); err != nil {
+		if code, err := decodeJSONBody(w, r, MaxMeshStateFileSize, &req); err != nil {
 			writeJSONError(w, code, err.Error())
 			return
 		}
@@ -646,8 +675,6 @@ type ControlPlaneServer struct {
 	signingKeyPEM  string
 	remoteSigner   *UnixSocketIssuerClient
 	signingCA      string
-	joiningCert    string
-	inFlightNames  map[string]bool
 	limiter        bootstrapLimiter
 	hbLimiter      keyedLimiter
 	renewLimiter   keyedLimiter
@@ -676,18 +703,17 @@ func newControlPlaneServer(meshDir string, issuer Issuer, remote *UnixSocketIssu
 		return nil, err
 	}
 	s := &ControlPlaneServer{
-		MeshDir:       meshDir,
-		StatePath:     filepath.Join(meshDir, "agent", "cluster_state.json"),
-		SpecPath:      filepath.Join(meshDir, "cluster.yaml"),
-		RevokedPath:   filepath.Join(meshDir, "revoked.json"),
-		Events:        NewEventLog(filepath.Join(meshDir, "events.jsonl")),
-		Issuer:        issuer,
-		remoteSigner:  remote,
-		signingCA:     ca,
-		inFlightNames: map[string]bool{},
-		limiter:       bootstrapLimiter{window: time.Minute, maxHits: 30},
-		hbLimiter:     keyedLimiter{window: time.Minute, maxHits: 60},
-		renewLimiter:  keyedLimiter{window: time.Hour, maxHits: 6},
+		MeshDir:      meshDir,
+		StatePath:    filepath.Join(meshDir, "agent", "cluster_state.json"),
+		SpecPath:     filepath.Join(meshDir, "cluster.yaml"),
+		RevokedPath:  filepath.Join(meshDir, "revoked.json"),
+		Events:       NewEventLog(filepath.Join(meshDir, "events.jsonl")),
+		Issuer:       issuer,
+		remoteSigner: remote,
+		signingCA:    ca,
+		limiter:      bootstrapLimiter{window: time.Minute, maxHits: 30},
+		hbLimiter:    keyedLimiter{window: time.Minute, maxHits: 60},
+		renewLimiter: keyedLimiter{window: time.Hour, maxHits: 6},
 	}
 	if remote == nil {
 		keys, err := LoadControlKeys(meshDir)
@@ -712,165 +738,91 @@ func (s *ControlPlaneServer) now() time.Time {
 	return time.Now().UTC()
 }
 
-func (s *ControlPlaneServer) readStateLocked(info os.FileInfo) error {
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("拒绝读取非普通状态文件 %s", s.StatePath)
-	}
-	data, err := ReadFileSafe(s.StatePath, MaxMeshStateFileSize)
-	if err != nil {
-		return err
-	}
-	var st ClusterState
-	if err := json.Unmarshal(data, &st); err != nil {
-		return fmt.Errorf("解析 cluster_state.json 失败，%w", err)
-	}
-	if s.state.ClusterID != "" && st.ClusterID != s.state.ClusterID {
-		return errors.New("集群状态归属已变化，拒绝写回")
-	}
-	s.state = st
-	s.stateInfo = info
-	return nil
-}
-
-// ReloadFromDisk loads cluster_state.json and optional cluster.yaml from disk.
+// ReloadFromDisk and live refresh use the same validation. Failed reads or
+// compilation must never turn an existing policy into an empty cluster.
 func (s *ControlPlaneServer) ReloadFromDisk() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if info, err := os.Lstat(s.StatePath); err == nil {
-		if err := s.readStateLocked(info); err != nil {
-			return err
-		}
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-	if s.state.Nodes == nil {
-		s.state.Nodes = map[string]ClusterNodeRecord{}
-	}
-	if s.state.NextSeq == nil {
-		s.state.NextSeq = map[string]int{}
-	}
-	if s.state.UsedNames == nil {
-		s.state.UsedNames = map[string]bool{}
-	}
-	if s.state.DeletedNodeIDs == nil {
-		s.state.DeletedNodeIDs = map[string]time.Time{}
-	}
-	if info, err := os.Lstat(s.SpecPath); err == nil && info.Mode().IsRegular() {
-		if spec, err := LoadClusterSpecFile(s.SpecPath); err == nil {
-			s.spec = &spec
-			s.specInfo = info
-			if err := s.authorizeStoredTargets(s.state); err != nil {
-				return err
-			}
-			if compiled, err := s.compileLocked(); err == nil {
-				s.compiled = compiled
-			} else if s.remoteSigner != nil {
-				return err
-			}
-		} else if s.remoteSigner != nil {
-			return err
-		}
-	}
-	return nil
+	return s.syncDiskChangesLocked(true)
 }
 
-// syncDiskChangesLocked reconciles external CLI writes to cluster.yaml or
-// cluster_state.json (e.g. mesh apply, node set-role, revoke, kick, prune)
-// into the running control-plane server using inode+mtime+size detection.
-func (s *ControlPlaneServer) syncDiskChangesLocked() {
-	reloaded := false
-	if info, err := os.Lstat(s.StatePath); err == nil && info.Mode().IsRegular() && diskFileChanged(s.stateInfo, info) {
-		if data, err := ReadFileSafe(s.StatePath, MaxMeshStateFileSize); err == nil {
-			var diskSt ClusterState
-			if json.Unmarshal(data, &diskSt) == nil && diskSt.ClusterID == s.state.ClusterID && s.authorizeStoredTargets(diskSt) == nil {
-				if diskSt.SpecGen > s.state.SpecGen {
-					s.state.SpecGen = diskSt.SpecGen
-					reloaded = true
+func (s *ControlPlaneServer) syncDiskChangesLocked(force bool) error {
+	if err := CheckSpecPending(s.MeshDir); err != nil {
+		return err
+	}
+	info, err := os.Lstat(s.SpecPath)
+	if os.IsNotExist(err) {
+		if _, histErr := os.Lstat(filepath.Join(s.MeshDir, "spec-history")); s.specInfo != nil || !os.IsNotExist(histErr) {
+			return fmt.Errorf("%w，当前集群声明缺失", ErrClusterDeclaration)
+		}
+	} else if err != nil || !info.Mode().IsRegular() {
+		return fmt.Errorf("%w，必须为可读的普通文件", ErrClusterDeclaration)
+	}
+	stateInfo, err := os.Lstat(s.StatePath)
+	if os.IsNotExist(err) && force && s.stateInfo == nil && info == nil && s.remoteSigner == nil {
+		// mesh init constructs the server immediately before InitState.
+		return nil
+	}
+	if err != nil || !stateInfo.Mode().IsRegular() {
+		return errors.New("集群状态文件缺失或不是普通文件")
+	}
+	stateChanged := force || diskFileChanged(s.stateInfo, stateInfo)
+	specChanged := info != nil && (force || diskFileChanged(s.specInfo, info))
+	if !stateChanged && !specChanged {
+		return nil
+	}
+	spec := s.spec
+	if specChanged {
+		current, err := LoadClusterSpecFile(s.SpecPath)
+		if err != nil {
+			return ErrClusterDeclaration
+		}
+		spec = &current
+	}
+	st := s.state
+	if stateChanged {
+		raw, err := ReadFileSafe(s.StatePath, MaxMeshStateFileSize)
+		if err != nil {
+			return err
+		}
+		st = ClusterState{}
+		if json.Unmarshal(raw, &st) != nil || st.ClusterID == "" || st.Nodes == nil ||
+			(s.state.ClusterID != "" && st.ClusterID != s.state.ClusterID) || st.SpecGen < s.state.SpecGen {
+			return errors.New("集群状态损坏、归属已变化或代数回退")
+		}
+		for id, rec := range st.Nodes {
+			if prev, ok := s.state.Nodes[id]; ok && rec.LeaseState != LeaseRemoved && rec.LeaseState != LeaseDraining {
+				if err := rec.DesiredSpec.CheckGeneration(prev.DesiredSpec.DesiredGen, prev.DesiredSpec.DesiredHash); err != nil {
+					return err
 				}
-				if len(diskSt.ControlPlanes) > 0 && !slices.Equal(diskSt.ControlPlanes, s.state.ControlPlanes) {
-					s.state.ControlPlanes = slices.Clone(diskSt.ControlPlanes)
-					reloaded = true
-				}
-				for name, used := range diskSt.UsedNames {
-					if used {
-						if s.state.UsedNames == nil {
-							s.state.UsedNames = map[string]bool{}
-						}
-						s.state.UsedNames[name] = true
-					}
-				}
-				for reg, seq := range diskSt.NextSeq {
-					if s.state.NextSeq == nil {
-						s.state.NextSeq = map[string]int{}
-					}
-					if seq > s.state.NextSeq[reg] {
-						s.state.NextSeq[reg] = seq
-					}
-				}
-				if len(diskSt.DeletedNodeIDs) > 0 {
-					if s.state.DeletedNodeIDs == nil {
-						s.state.DeletedNodeIDs = map[string]time.Time{}
-					}
-					for delID, delAt := range diskSt.DeletedNodeIDs {
-						s.state.DeletedNodeIDs[delID] = delAt
-						if _, exists := s.state.Nodes[delID]; exists {
-							delete(s.state.Nodes, delID)
-							reloaded = true
-						}
-					}
-				}
-				for id, dRec := range diskSt.Nodes {
-					if _, deleted := s.state.DeletedNodeIDs[id]; deleted {
-						continue
-					}
-					if cur, ok := s.state.Nodes[id]; ok {
-						if cur.Role != dRec.Role {
-							if s.remoteSigner != nil {
-								ns := dRec.DesiredSpec
-								if ns.NodeID != id || ns.ClusterID != s.state.ClusterID || ns.NodeName != cur.NodeName ||
-									ns.Role != dRec.Role || VerifyNodeSpecSignature(ns, s.signingCA, time.Now()) != nil {
-									continue
-								}
-								cur.DesiredSpec = ns
-							}
-							cur.Role = dRec.Role
-							cur.Status.Role = dRec.Role
-							reloaded = true
-						}
-						if dRec.IsControlPlane && dRec.Status.UpdatedAt.After(cur.Status.UpdatedAt) {
-							cur.Status = dRec.Status
-							cur.Region = dRec.Region
-							cur.Tags = dRec.Tags
-							cur.LastHeartbeat = dRec.LastHeartbeat
-							reloaded = true
-						}
-						if dRec.LeaseState == LeaseRemoved && cur.LeaseState != LeaseRemoved {
-							cur.LeaseState = LeaseRemoved
-							cur.Status.PublishedRoutes = nil
-							reloaded = true
-						}
-						s.state.Nodes[id] = cur
-					} else {
-						s.state.Nodes[id] = dRec
-						reloaded = true
-					}
-				}
-				s.stateInfo = info
 			}
 		}
-	}
-	if info, err := os.Lstat(s.SpecPath); err == nil && info.Mode().IsRegular() && diskFileChanged(s.specInfo, info) {
-		if spec, err := LoadClusterSpecFile(s.SpecPath); err == nil {
-			s.spec = &spec
-			s.specInfo = info
-			reloaded = true
+		if err := s.authorizeStoredTargets(st); err != nil {
+			return err
+		}
+		if st.NextSeq == nil {
+			st.NextSeq = map[string]int{}
+		}
+		if st.UsedNames == nil {
+			st.UsedNames = map[string]bool{}
+		}
+		if st.DeletedNodeIDs == nil {
+			st.DeletedNodeIDs = map[string]time.Time{}
 		}
 	}
-	if reloaded && s.spec != nil {
-		if compiled, err := s.compileLocked(); err == nil {
-			s.compiled = compiled
+
+	previous, previousSpec := s.state, s.spec
+	s.state, s.spec = st, spec
+	if spec != nil {
+		compiled, err := s.compileLocked()
+		if err != nil {
+			s.state, s.spec = previous, previousSpec
+			return fmt.Errorf("无法重新编译集群声明，%w", err)
 		}
+		s.compiled = compiled
 	}
+	s.stateInfo, s.specInfo = stateInfo, info
+	return nil
 }
 
 // UpdateControlPlaneSelfStatus atomically updates ONLY the control plane's own
@@ -885,23 +837,9 @@ func (s *ControlPlaneServer) UpdateControlPlaneSelfStatus(selfNodeID string, sta
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// The daemon may have saved worker heartbeats between construction and
-	// the file lock. Merge the self update into that exact snapshot.
-	if s.StatePath != "" {
-		info, err := os.Lstat(s.StatePath)
-		if err != nil {
-			return ClusterState{}, CompiledCluster{}, err
-		}
-		if diskFileChanged(s.stateInfo, info) {
-			if err := s.readStateLocked(info); err != nil {
-				return ClusterState{}, CompiledCluster{}, err
-			}
-			if err := s.authorizeStoredTargets(s.state); err != nil {
-				return ClusterState{}, CompiledCluster{}, err
-			}
-		}
+	if err := s.syncDiskChangesLocked(false); err != nil {
+		return ClusterState{}, CompiledCluster{}, err
 	}
-	s.syncDiskChangesLocked()
 	rec, ok := s.state.Nodes[selfNodeID]
 	if !ok || !rec.IsControlPlane {
 		return ClusterState{}, CompiledCluster{}, fmt.Errorf("集群状态中未找到控制面节点 %s", selfNodeID)
@@ -944,8 +882,11 @@ func (s *ControlPlaneServer) UpdateControlPlaneSelfStatus(selfNodeID string, sta
 
 // InitState initializes or replaces the in-memory and on-disk ClusterState.
 func (s *ControlPlaneServer) InitState(st ClusterState) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.lockStateUpdate()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if st.Nodes == nil {
 		st.Nodes = map[string]ClusterNodeRecord{}
 	}
@@ -959,13 +900,17 @@ func (s *ControlPlaneServer) InitState(st ClusterState) error {
 		st.DeletedNodeIDs = map[string]time.Time{}
 	}
 	st.UpdatedAt = s.now()
+	previous := s.state
 	s.state = st
 	if s.spec != nil {
-		if compiled, err := s.compileLocked(); err == nil {
-			s.compiled = compiled
+		compiled, err := s.compileLocked()
+		if err != nil {
+			s.state = previous
+			return err
 		}
+		s.compiled = compiled
 	}
-	return s.saveStateLocked()
+	return s.saveStateLockedNoFlock()
 }
 
 func (s *ControlPlaneServer) StateSnapshot() ClusterState {
@@ -994,7 +939,10 @@ func (s *ControlPlaneServer) ApplySpec(spec ClusterSpec) (CompiledCluster, error
 	}
 	defer unlock()
 	s.mu.Lock()
-	s.syncDiskChangesLocked()
+	if err := s.syncDiskChangesLocked(false); err != nil {
+		s.mu.Unlock()
+		return CompiledCluster{}, err
+	}
 	prevSpec := s.spec
 	prevSpecGen := s.state.SpecGen
 	if prevSpec == nil || SpecDigest(*prevSpec) != SpecDigest(spec) {
@@ -1044,7 +992,10 @@ func (s *ControlPlaneServer) SetNodeRole(nodeName, newRole string) error {
 	}
 	defer unlock()
 	s.mu.Lock()
-	s.syncDiskChangesLocked()
+	if err := s.syncDiskChangesLocked(false); err != nil {
+		s.mu.Unlock()
+		return err
+	}
 	var targetID string
 	for id, rec := range s.state.Nodes {
 		if strings.EqualFold(rec.NodeName, nodeName) || id == nodeName {
@@ -1057,10 +1008,19 @@ func (s *ControlPlaneServer) SetNodeRole(nodeName, newRole string) error {
 		return fmt.Errorf("未找到集群节点 %q", nodeName)
 	}
 	rec := s.state.Nodes[targetID]
+	if rec.LeaseState != LeaseReady && rec.LeaseState != LeaseSuspect && rec.LeaseState != LeaseOffline {
+		s.mu.Unlock()
+		return errors.New("只能修改在管节点的角色")
+	}
+	if s.state.SpecGen == ^uint64(0) {
+		s.mu.Unlock()
+		return errors.New("集群代数已到上限")
+	}
 	if newRole == RoleNone && !rec.IsControlPlane {
 		s.mu.Unlock()
 		return errors.New("仅控制机支持设置为 --role none")
 	}
+	prevState, prevCompiled := s.cloneStateLocked(), s.compiled
 	prevRec := s.state.Nodes[targetID]
 	prevSpecGen := s.state.SpecGen
 	oldRole := rec.Role
@@ -1104,14 +1064,16 @@ func (s *ControlPlaneServer) SetNodeRole(nodeName, newRole string) error {
 		}
 	}
 	s.state.UpdatedAt = s.now()
-	err = s.saveStateLockedNoFlock()
+	err = s.saveRoleChangeLocked(s.state.Nodes[targetID])
+	if err != nil {
+		s.state, s.compiled = prevState, prevCompiled
+		s.mu.Unlock()
+		return err
+	}
 	stateCopy := s.cloneStateLocked()
 	compiledCopy := s.compiled
 	cb := s.OnStateChanged
 	s.mu.Unlock()
-	if err != nil {
-		return err
-	}
 	if s.Events != nil {
 		_ = s.Events.Append(Event{
 			Timestamp: s.now(), Level: "info", Type: "RoleChanged",
@@ -1125,6 +1087,35 @@ func (s *ControlPlaneServer) SetNodeRole(nodeName, newRole string) error {
 	return nil
 }
 
+// The state lock serializes this update with the issuer and CLI writers.
+// Persist the authorization outside the agent's writable state first.
+func (s *ControlPlaneServer) saveRoleChangeLocked(rec ClusterNodeRecord) error {
+	old, err := LoadRootTrust(s.MeshDir)
+	if err != nil {
+		return err
+	}
+	next := old
+	if rec.IsControlPlane {
+		if rec.NodeID != old.NodeID {
+			return errors.New("控制机身份不匹配")
+		}
+		next.AcceptedGen, next.AcceptedHash = rec.DesiredSpec.DesiredGen, rec.DesiredSpec.DesiredHash
+	} else {
+		next.MemberRoles = maps.Clone(old.MemberRoles)
+		if next.MemberRoles == nil {
+			next.MemberRoles = make(map[string]string)
+		}
+		next.MemberRoles[rec.NodeID] = rec.Role
+	}
+	if err := SaveRootTrust(s.MeshDir, next); err != nil {
+		return err
+	}
+	if err := s.saveStateLockedNoFlock(); err != nil {
+		return errors.Join(err, SaveRootTrust(s.MeshDir, old))
+	}
+	return nil
+}
+
 // RevokeNode adds a node to revoked.json, marks it Removed, and recompiles immediately.
 func (s *ControlPlaneServer) RevokeNode(nodeName, reason string) (ClusterNodeRecord, error) {
 	unlock, err := s.lockStateFile()
@@ -1133,7 +1124,10 @@ func (s *ControlPlaneServer) RevokeNode(nodeName, reason string) (ClusterNodeRec
 	}
 	defer unlock()
 	s.mu.Lock()
-	s.syncDiskChangesLocked()
+	if err := s.syncDiskChangesLocked(false); err != nil {
+		s.mu.Unlock()
+		return ClusterNodeRecord{}, err
+	}
 	var target ClusterNodeRecord
 	found := false
 	for _, rec := range s.state.Nodes {
@@ -1219,7 +1213,10 @@ func (s *ControlPlaneServer) KickNode(nodeName, reason string) (ClusterNodeRecor
 	}
 	defer unlock()
 	s.mu.Lock()
-	s.syncDiskChangesLocked()
+	if err := s.syncDiskChangesLocked(false); err != nil {
+		s.mu.Unlock()
+		return ClusterNodeRecord{}, err
+	}
 	var target ClusterNodeRecord
 	found := false
 	for _, rec := range s.state.Nodes {
@@ -1306,7 +1303,10 @@ func (s *ControlPlaneServer) PruneRemovedNodes() ([]ClusterNodeRecord, error) {
 	}
 	defer unlock()
 	s.mu.Lock()
-	s.syncDiskChangesLocked()
+	if err := s.syncDiskChangesLocked(false); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
 	now := s.now()
 	if s.state.DeletedNodeIDs == nil {
 		s.state.DeletedNodeIDs = map[string]time.Time{}
@@ -1373,8 +1373,20 @@ func (s *ControlPlaneServer) PruneRemovedNodes() ([]ClusterNodeRecord, error) {
 // Ready -> Suspect (after suspectThreshold*heartbeatInterval, no restarts)
 // Suspect -> Offline after offlineGrace. Only explicit retirement uses Removed.
 func (s *ControlPlaneServer) TickLeases(now time.Time) bool {
-	s.mu.Lock()
-	s.syncDiskChangesLocked()
+	unlock, err := s.lockStateUpdate()
+	if err != nil {
+		if s.Events != nil {
+			_ = s.Events.Append(Event{Level: "error", Type: "ClusterReloadFailed", Message: "锁定集群状态失败"})
+		}
+		return false
+	}
+	if err := s.syncDiskChangesLocked(false); err != nil {
+		unlock()
+		if s.Events != nil {
+			_ = s.Events.Append(Event{Level: "error", Type: "ClusterReloadFailed", Message: SanitizeMessage(err.Error())})
+		}
+		return false
+	}
 	maint := DefaultMaintenanceConfig()
 	if s.spec != nil {
 		maint = s.spec.Nodes.Maintenance
@@ -1465,12 +1477,12 @@ func (s *ControlPlaneServer) TickLeases(now time.Time) bool {
 	}
 	if changed {
 		s.state.UpdatedAt = now.UTC()
-		_ = s.saveStateLocked()
+		_ = s.saveStateLockedNoFlock()
 	}
 	stateCopy := s.cloneStateLocked()
 	compiledCopy := s.compiled
 	cb := s.OnStateChanged
-	s.mu.Unlock()
+	unlock()
 
 	if s.Events != nil {
 		for _, ev := range events {
@@ -1559,156 +1571,22 @@ func (s *ControlPlaneServer) handleBootstrap(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	s.mu.Lock()
-	s.syncDiskChangesLocked()
-	region := NormalizeRegion(req.Region)
-	assignedRole, err := ResolveRole(s.spec, region, req.RequestedRole, peek.AllowedRoles)
+	unlock, err := s.lockStateUpdate()
 	if err != nil {
-		s.mu.Unlock()
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		writeJSONError(w, http.StatusInternalServerError, "锁定集群状态失败")
 		return
 	}
-	// If token pre-specified a NodeName, enforce it; otherwise use request's or auto-allocate.
-	explicitName := peek.NodeName
-	if explicitName == "" {
-		explicitName = req.RequestedName
-	}
-	var assignedName string
-	var adjusted bool
-	var reservedNewName bool
-	var prevNextSeq map[string]int
-	if existing, ok := s.state.Nodes[csrNodeID]; ok {
-		assignedName = existing.NodeName
-	} else {
-		combinedUsed := make(map[string]bool, len(s.state.UsedNames)+len(s.inFlightNames))
-		for k, v := range s.state.UsedNames {
-			if v {
-				combinedUsed[k] = true
-			}
-		}
-		for k, v := range s.inFlightNames {
-			if v {
-				combinedUsed[k] = true
-			}
-		}
-		prevNextSeq = make(map[string]int, len(s.state.NextSeq))
-		for k, v := range s.state.NextSeq {
-			prevNextSeq[k] = v
-		}
-		assignedName, adjusted, err = AllocateNodeName(explicitName, region, req.HintNum, combinedUsed, s.state.NextSeq)
-		if err != nil {
-			s.state.NextSeq = prevNextSeq
-			s.mu.Unlock()
-			writeJSONError(w, http.StatusConflict, err.Error())
-			return
-		}
-		if s.inFlightNames == nil {
-			s.inFlightNames = map[string]bool{}
-		}
-		s.inFlightNames[assignedName] = true
-		reservedNewName = true
-	}
-	s.mu.Unlock()
-
-	releaseReservation := func(rollbackSeq bool) {
-		if !reservedNewName {
-			return
-		}
-		s.mu.Lock()
-		delete(s.inFlightNames, assignedName)
-		if rollbackSeq && prevNextSeq != nil {
-			s.state.NextSeq = prevNextSeq
-		}
-		s.mu.Unlock()
-	}
-
-	// Call root issuer over Unix socket to consume token & sign mTLS cert.
-	issued, err := s.Issuer.IssueBootstrap(r.Context(), IssuerBootstrapRequest{
-		Token:         req.Token,
-		CSRPEM:        req.CSRPEM,
-		RequestedRole: req.RequestedRole,
-		AssignedRole:  assignedRole,
-		AssignedName:  assignedName,
-	})
+	resp, code, err := s.bootstrapLocked(r.Context(), req, peek, csrNodeID, now)
 	if err != nil {
-		releaseReservation(true)
-		writeJSONError(w, http.StatusForbidden, err.Error())
+		unlock()
+		writeJSONError(w, code, err.Error())
 		return
 	}
-
-	s.mu.Lock()
-	if reservedNewName {
-		delete(s.inFlightNames, assignedName)
-	}
-	if s.state.UsedNames == nil {
-		s.state.UsedNames = map[string]bool{}
-	}
-	s.state.UsedNames[assignedName] = true
-	rec := ClusterNodeRecord{
-		NodeID:        issued.NodeID,
-		NodeName:      assignedName,
-		Region:        region,
-		Tags:          slices.Clone(req.Tags),
-		Role:          assignedRole,
-		LeaseState:    LeaseReady,
-		JoinedAt:      now,
-		LastHeartbeat: now,
-		StateGen:      1,
-		Status: NodeStatus{
-			NodeID:        issued.NodeID,
-			NodeName:      assignedName,
-			Region:        region,
-			Tags:          slices.Clone(req.Tags),
-			Role:          assignedRole,
-			Host:          req.Host,
-			Port:          req.Port,
-			SNI:           req.SNI,
-			PublicKey:     req.PublicKey,
-			ShortID:       req.ShortID,
-			CertExpiresAt: issued.CertExpiresAt,
-			SyncPhase:     PhasePending,
-			UpdatedAt:     now,
-		},
-	}
-	previous, existed := s.state.Nodes[issued.NodeID]
-	s.state.Nodes[issued.NodeID] = rec
-	s.joiningCert = issued.ClientCertPEM
-	var compileErr error
-	if s.spec != nil {
-		prevSpecGen := s.state.SpecGen
-		s.state.SpecGen++
-		if compiled, err := s.compileLocked(); err == nil {
-			s.compiled = compiled
-		} else {
-			s.state.SpecGen = prevSpecGen
-			compileErr = err
-		}
-	} else {
-		compileErr = s.ensureDefaultNodeSpecLocked(issued.NodeID)
-	}
-	s.joiningCert = ""
-	if compileErr != nil {
-		if existed {
-			s.state.Nodes[issued.NodeID] = previous
-		} else {
-			delete(s.state.Nodes, issued.NodeID)
-		}
-		s.mu.Unlock()
-		writeJSONError(w, http.StatusServiceUnavailable, "无法签发节点目标，已拒绝入群")
-		return
-	}
-	rec = s.state.Nodes[issued.NodeID]
-	s.state.UpdatedAt = now
-	saveErr := s.saveStateLocked()
+	rec := s.state.Nodes[resp.NodeID]
 	stateCopy := s.cloneStateLocked()
 	compiledCopy := s.compiled
 	cb := s.OnStateChanged
-	s.mu.Unlock()
-
-	if saveErr != nil {
-		writeJSONError(w, http.StatusInternalServerError, "持久化集群状态失败，请稍后重试")
-		return
-	}
+	unlock()
 
 	if s.Events != nil {
 		_ = s.Events.Append(Event{
@@ -1721,17 +1599,145 @@ func (s *ControlPlaneServer) handleBootstrap(w http.ResponseWriter, r *http.Requ
 		cb(stateCopy, compiledCopy)
 	}
 
-	writeJSON(w, http.StatusOK, BootstrapResponse{
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// Allocate and compile against a private snapshot. Publish the reservation,
+// targets and generation together only after the state file is committed.
+func (s *ControlPlaneServer) bootstrapLocked(ctx context.Context, req BootstrapRequest, peek IssuerTokenPeekResult, nodeID string, now time.Time) (BootstrapResponse, int, error) {
+	if err := s.syncDiskChangesLocked(false); err != nil {
+		return BootstrapResponse{}, http.StatusServiceUnavailable, errors.New("无法签发节点目标，请检查集群状态及声明")
+	}
+	st := s.cloneStateLocked()
+	region := NormalizeRegion(req.Region)
+	role, err := ResolveRole(s.spec, region, req.RequestedRole, peek.AllowedRoles)
+	if err != nil {
+		return BootstrapResponse{}, http.StatusBadRequest, err
+	}
+	name := peek.NodeName
+	if name == "" {
+		name = req.RequestedName
+	}
+	var adjusted bool
+	if existing, ok := st.Nodes[nodeID]; ok {
+		if existing.IsControlPlane {
+			return BootstrapResponse{}, http.StatusConflict, errors.New("控制机不能重复入群")
+		}
+		name = existing.NodeName
+	} else {
+		name, adjusted, err = AllocateNodeName(name, region, req.HintNum, st.UsedNames, st.NextSeq)
+		if err != nil {
+			return BootstrapResponse{}, http.StatusConflict, err
+		}
+	}
+	st.UsedNames[name] = true
+	rec := ClusterNodeRecord{
+		NodeID:        nodeID,
+		NodeName:      name,
+		Region:        region,
+		Tags:          slices.Clone(req.Tags),
+		Role:          role,
+		LeaseState:    LeaseReady,
+		JoinedAt:      now,
+		LastHeartbeat: now,
+		StateGen:      1,
+		Status: NodeStatus{
+			NodeID:    nodeID,
+			NodeName:  name,
+			Region:    region,
+			Tags:      slices.Clone(req.Tags),
+			Role:      role,
+			Host:      req.Host,
+			Port:      req.Port,
+			SNI:       req.SNI,
+			PublicKey: req.PublicKey,
+			ShortID:   req.ShortID,
+			SyncPhase: PhasePending,
+			UpdatedAt: now,
+		},
+	}
+	st.Nodes[nodeID] = rec
+	revoked, err := s.revokedPeerIDsLocked()
+	if err != nil {
+		return BootstrapResponse{}, http.StatusServiceUnavailable, err
+	}
+	var compiled CompiledCluster
+	var targets map[string]NodeSpec
+	if s.spec != nil {
+		if st.SpecGen == ^uint64(0) {
+			return BootstrapResponse{}, http.StatusServiceUnavailable, errors.New("集群代数已到上限")
+		}
+		st.SpecGen++
+		compiled, err = CompileState(*s.spec, st, revoked, st.SpecGen)
+		if err != nil {
+			return BootstrapResponse{}, http.StatusServiceUnavailable, errors.New("无法编译节点目标，已拒绝入群")
+		}
+		targets = compiled.NodeSpecs
+	} else {
+		targets = map[string]NodeSpec{nodeID: DefaultNodeSpec(st, rec, revoked)}
+	}
+	if _, ok := targets[nodeID]; !ok {
+		return BootstrapResponse{}, http.StatusForbidden, errors.New("节点不在有效成员中")
+	}
+	request := IssuerBootstrapRequest{
+		Token: req.Token, CSRPEM: req.CSRPEM, RequestedRole: req.RequestedRole,
+		AssignedRole: role, AssignedName: name,
+	}
+	if s.remoteSigner != nil {
+		request.State = &st
+	} else if err = s.signTargetsLocked(targets); err != nil {
+		return BootstrapResponse{}, http.StatusServiceUnavailable, errors.New("无法签发节点目标，已拒绝入群")
+	}
+	var issued IssuerBootstrapResult
+	var issueErr error
+	code := http.StatusForbidden
+	st.UpdatedAt = now
+	err = writeAtomicContent(s.StatePath, 0600, func() ([]byte, error) {
+		issued, issueErr = s.Issuer.IssueBootstrap(ctx, request)
+		if issueErr != nil {
+			return nil, issueErr
+		}
+		if issued.NodeID != nodeID || issued.ClusterID != st.ClusterID {
+			issueErr = errors.New("签发器返回的节点身份不匹配")
+			return nil, issueErr
+		}
+		if s.remoteSigner != nil && (issued.Targets == nil || s.attachSignatures(targets, *issued.Targets) != nil) {
+			code = http.StatusServiceUnavailable
+			issueErr = errors.New("签发器返回的节点目标无效")
+			return nil, issueErr
+		}
+		for id, ns := range targets {
+			member := st.Nodes[id]
+			member.DesiredSpec = ns
+			if id == nodeID {
+				member.Status.CertExpiresAt = issued.CertExpiresAt
+			}
+			st.Nodes[id] = member
+		}
+		return marshalClusterState(st)
+	})
+	if issueErr != nil {
+		return BootstrapResponse{}, code, issueErr
+	}
+	if err != nil {
+		if issued.NodeID == "" {
+			return BootstrapResponse{}, http.StatusInternalServerError, errors.New("无法准备集群状态文件，已拒绝入群")
+		}
+		return BootstrapResponse{}, http.StatusInternalServerError, errors.New("证书已签发但集群状态保存失败，请检查存储和口令剩余次数")
+	}
+	s.state, s.compiled = st, compiled
+	s.stateInfo, _ = os.Lstat(s.StatePath)
+	return BootstrapResponse{
 		ClusterID:     issued.ClusterID,
 		NodeID:        issued.NodeID,
-		NodeName:      assignedName,
+		NodeName:      name,
 		NameAdjusted:  adjusted,
-		Role:          assignedRole,
+		Role:          role,
 		ClientCertPEM: issued.ClientCertPEM,
 		CACertPEM:     issued.CACertPEM,
 		CertExpiresAt: issued.CertExpiresAt,
-		Spec:          rec.DesiredSpec,
-	})
+		Spec:          targets[nodeID],
+	}, http.StatusOK, nil
 }
 
 func (s *ControlPlaneServer) authenticateMTLS(r *http.Request) (nodeID string, leaf *x509.Certificate, status int, errMsg string) {
@@ -1905,11 +1911,19 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 	req.Status.NodeID = certNodeID
 	req.Status.CertExpiresAt = leaf.NotAfter.UTC()
 
-	s.mu.Lock()
-	s.syncDiskChangesLocked()
+	unlock, err := s.lockStateUpdate()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "锁定集群状态失败")
+		return
+	}
+	if err := s.syncDiskChangesLocked(false); err != nil {
+		unlock()
+		writeJSONError(w, http.StatusServiceUnavailable, "集群状态或声明不可用")
+		return
+	}
 	rec, ok := s.state.Nodes[certNodeID]
 	if !ok {
-		s.mu.Unlock()
+		unlock()
 		writeJSONError(w, http.StatusNotFound, "节点未在集群注册")
 		return
 	}
@@ -1922,7 +1936,7 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 		}
 	}
 	if err := sanitizeWorkerHeartbeatStatus(rec, &req.Status); err != nil {
-		s.mu.Unlock()
+		unlock()
 		writeJSONError(w, http.StatusForbidden, err.Error())
 		return
 	}
@@ -1983,13 +1997,13 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 	}
 	if compileErr != nil {
 		s.state.Nodes[certNodeID] = previous
-		s.mu.Unlock()
+		unlock()
 		writeJSONError(w, http.StatusServiceUnavailable, "无法更新节点目标，请稍后重试")
 		return
 	}
 	rec = s.state.Nodes[certNodeID]
 	s.state.UpdatedAt = now
-	saveErr := s.saveStateLocked()
+	saveErr := s.saveStateLockedNoFlock()
 	notifyChange := needRecompile || pubRoutesChanged || prevLease != rec.LeaseState
 	var stateCopy ClusterState
 	var compiledCopy CompiledCluster
@@ -2000,7 +2014,7 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 		cb = s.OnStateChanged
 	}
 	desiredGen := s.state.SpecGen
-	s.mu.Unlock()
+	unlock()
 
 	if saveErr != nil {
 		writeJSONError(w, http.StatusInternalServerError, "持久化集群状态失败")
@@ -2035,7 +2049,11 @@ func (s *ControlPlaneServer) handleSpec(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.mu.Lock()
-	s.syncDiskChangesLocked()
+	if err := s.syncDiskChangesLocked(false); err != nil {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusServiceUnavailable, "集群状态或声明不可用")
+		return
+	}
 	rec, ok := s.state.Nodes[certNodeID]
 	s.mu.Unlock()
 	if !ok {
@@ -2065,7 +2083,11 @@ func (s *ControlPlaneServer) handleRenew(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	s.mu.Lock()
-	s.syncDiskChangesLocked()
+	if err := s.syncDiskChangesLocked(false); err != nil {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusServiceUnavailable, "集群状态或声明不可用")
+		return
+	}
 	rec, ok := s.state.Nodes[certNodeID]
 	s.mu.Unlock()
 	if !ok {
@@ -2153,6 +2175,7 @@ func (s *ControlPlaneServer) compileLocked() (CompiledCluster, error) {
 	if err := s.signTargetsLocked(compiled.NodeSpecs); err != nil {
 		return CompiledCluster{}, err
 	}
+	s.state.SpecGen = compiled.DesiredGen
 	for id, ns := range compiled.NodeSpecs {
 		rec := s.state.Nodes[id]
 		rec.DesiredSpec = ns
@@ -2172,6 +2195,9 @@ func (s *ControlPlaneServer) ensureDefaultNodeSpecLocked(nodeID string) error {
 		return err
 	}
 	ns := DefaultNodeSpec(s.state, rec, revokedIDs)
+	if err := ns.CheckGeneration(rec.DesiredSpec.DesiredGen, rec.DesiredSpec.DesiredHash); err != nil {
+		return err
+	}
 	if s.remoteSigner != nil && rec.DesiredSpec.DesiredHash == ns.DesiredHash && rec.DesiredSpec.DesiredGen == ns.DesiredGen &&
 		VerifyNodeSpecSignature(rec.DesiredSpec, s.signingCA, time.Now()) == nil {
 		return nil
@@ -2181,6 +2207,7 @@ func (s *ControlPlaneServer) ensureDefaultNodeSpecLocked(nodeID string) error {
 		return err
 	}
 	rec.DesiredSpec = targets[nodeID]
+	s.state.SpecGen = rec.DesiredSpec.DesiredGen
 	s.state.Nodes[nodeID] = rec
 	return nil
 }
@@ -2214,6 +2241,9 @@ func DefaultNodeSpec(st ClusterState, rec ClusterNodeRecord, revokedIDs []string
 		RevokedPeerIDs: revokedIDs,
 	}
 	ns.DesiredHash = ns.ComputeHash()
+	if prev := rec.DesiredSpec; prev.DesiredGen == ns.DesiredGen && prev.DesiredHash != "" && prev.DesiredHash != ns.DesiredHash {
+		ns.DesiredGen++
+	}
 	return ns
 }
 
@@ -2224,29 +2254,40 @@ func (s *ControlPlaneServer) lockStateFile() (func(), error) {
 	return LockFile(s.StatePath+".lock", 0600)
 }
 
-func (s *ControlPlaneServer) saveStateLocked() error {
-	if s.StatePath == "" {
-		return nil
-	}
+// Match CLI writers' lock order throughout the read, validate and save cycle.
+func (s *ControlPlaneServer) lockStateUpdate() (func(), error) {
 	unlock, err := s.lockStateFile()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer unlock()
-	return s.saveStateLockedNoFlock()
+	s.mu.Lock()
+	return func() {
+		s.mu.Unlock()
+		unlock()
+	}, nil
 }
 
 func (s *ControlPlaneServer) saveStateLockedNoFlock() error {
 	if s.StatePath == "" {
 		return nil
 	}
-	if err := WriteFileAtomic(s.StatePath, MarshalPrettyJSON(s.state), 0600); err != nil {
+	raw, err := marshalClusterState(s.state)
+	if err != nil {
 		return err
 	}
-	if info, err := os.Lstat(s.StatePath); err == nil {
-		s.stateInfo = info
+	if err := WriteFileAtomic(s.StatePath, raw, 0600); err != nil {
+		return err
 	}
+	s.stateInfo, _ = os.Lstat(s.StatePath)
 	return nil
+}
+
+func marshalClusterState(st ClusterState) ([]byte, error) {
+	raw := MarshalPrettyJSON(st)
+	if len(raw) > MaxMeshStateFileSize {
+		return nil, errors.New("集群状态超过安全大小上限")
+	}
+	return raw, nil
 }
 
 func (s *ControlPlaneServer) cloneStateLocked() ClusterState {

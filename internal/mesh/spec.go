@@ -82,12 +82,25 @@ func CompileState(spec ClusterSpec, st ClusterState, revoked []string, gen uint6
 	if err != nil {
 		return CompiledCluster{}, err
 	}
+	// A heartbeat or refreshed endpoint can change a target without an
+	// explicit policy edit. Never sign two contents at the same generation.
 	for id, ns := range c.NodeSpecs {
 		prev := st.Nodes[id].DesiredSpec
+		if prev.DesiredHash != "" && prev.DesiredHash != ns.DesiredHash && prev.DesiredGen == gen {
+			if gen == ^uint64(0) {
+				return CompiledCluster{}, errors.New("集群代数已到上限")
+			}
+			c.DesiredGen = gen + 1
+			break
+		}
+	}
+	for id, ns := range c.NodeSpecs {
+		prev := st.Nodes[id].DesiredSpec
+		ns.DesiredGen = c.DesiredGen
 		if prev.DesiredGen > 0 && prev.DesiredGen <= gen && prev.DesiredHash == ns.DesiredHash {
 			ns.DesiredGen = prev.DesiredGen
-			c.NodeSpecs[id] = ns
 		}
+		c.NodeSpecs[id] = ns
 	}
 	return c, nil
 }

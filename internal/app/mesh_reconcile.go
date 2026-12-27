@@ -399,7 +399,7 @@ func loadVerifiedMeshTrustAndSpec(meshDir string, now time.Time) (mesh.RootTrust
 	if spec.ClusterID != trust.ClusterID {
 		return mesh.RootTrust{}, mesh.AgentIdentity{}, mesh.NodeSpec{}, errors.New("NodeSpec 集群 ID 与根信任锚不匹配，拒绝应用")
 	}
-	if spec.NodeID != trust.NodeID {
+	if spec.NodeID != trust.NodeID || (trust.NodeName != "" && spec.NodeName != trust.NodeName) {
 		return mesh.RootTrust{}, mesh.AgentIdentity{}, mesh.NodeSpec{}, errors.New("NodeSpec 节点 ID 与根信任锚不匹配，拒绝应用")
 	}
 	if spec.Role != "" && !mesh.ValidNodeRole(spec.Role) {
@@ -410,6 +410,9 @@ func loadVerifiedMeshTrustAndSpec(meshDir string, now time.Time) (mesh.RootTrust
 	}
 	if err := mesh.VerifyNodeSpecSignature(spec, trust.CACertPEM, now); err != nil {
 		return mesh.RootTrust{}, mesh.AgentIdentity{}, mesh.NodeSpec{}, fmt.Errorf("拒绝应用未通过控制面签名的 NodeSpec：%w", err)
+	}
+	if err := spec.CheckGeneration(trust.AcceptedGen, trust.AcceptedHash); err != nil {
+		return mesh.RootTrust{}, mesh.AgentIdentity{}, mesh.NodeSpec{}, err
 	}
 	return trust, id, spec, nil
 }
@@ -500,7 +503,7 @@ func enforceCurrentMeshAuthOnRollback(stateDir string, current node, target *nod
 func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown bool, subClient *mesh.SubStoreClient) (meshSyncResult, error) {
 	meshDir := meshDirForState(statePath)
 	now := time.Now().UTC()
-	_, id, spec, err := loadVerifiedMeshTrustAndSpec(meshDir, now)
+	trust, id, spec, err := loadVerifiedMeshTrustAndSpec(meshDir, now)
 	if err != nil {
 		return meshSyncResult{}, err
 	}
@@ -564,6 +567,15 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 
 	if !apply {
 		return res, nil
+	}
+
+	// Persist before any deployment side effects. A failed apply may retry
+	// this target, but must never restore an earlier authorization.
+	if trust.AcceptedHash != spec.DesiredHash || trust.AcceptedGen != spec.DesiredGen {
+		trust.AcceptedGen, trust.AcceptedHash = spec.DesiredGen, spec.DesiredHash
+		if err := mesh.SaveRootTrust(meshDir, trust); err != nil {
+			return res, fmt.Errorf("记录已接受的节点目标失败，%w", err)
+		}
 	}
 
 	evLog := mesh.NewEventLog(filepath.Join(meshDir, "events.jsonl"))
@@ -1066,7 +1078,11 @@ func publishControlPlaneSubscriptions(
 	pushErrors = map[string]string{}
 	cpSrv, err := mesh.NewControlPlaneServer(meshDir, nil)
 	if err != nil {
-		pushErrors["_cluster"] = mesh.SanitizeMessage(err.Error())
+		key := "_cluster"
+		if errors.Is(err, mesh.ErrClusterDeclaration) {
+			key = "_spec"
+		}
+		pushErrors[key] = mesh.SanitizeMessage(err.Error())
 		return nil, pushErrors
 	}
 	var st mesh.ClusterState

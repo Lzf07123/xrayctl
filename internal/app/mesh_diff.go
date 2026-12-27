@@ -288,10 +288,6 @@ func previewDiff(dir string, p specPlan, rollback uint64) (specDiff, error) {
 	for _, id := range slices.Sorted(maps.Keys(p.drifted)) {
 		d.warn("target_drift", p.drifted[id].Name, "已保存的节点目标与当前声明重新编译结果不同")
 	}
-	slices.Sort(p.invalidTargets)
-	for _, name := range p.invalidTargets {
-		d.warn("target_repair", name, "已保存的节点目标缺失或校验失败，应用时将重新签发")
-	}
 	meta, metaErr := mesh.LoadCurrentSubPushMeta(dir, p.before)
 	if metaErr != nil {
 		d.warn("metadata_invalid", "", "发布元数据不可读，无法确认订阅同步状态")

@@ -701,6 +701,14 @@ type NodeSpec struct {
 	SigningCertPEM string                 `json:"signing_cert_pem,omitempty"`
 }
 
+// CheckGeneration permits re-signing an identical target, including generation zero.
+func (s NodeSpec) CheckGeneration(gen uint64, hash string) error {
+	if hash != "" && (s.DesiredGen < gen || (s.DesiredGen == gen && s.DesiredHash != hash)) {
+		return errors.New("拒绝已过期或同代内容冲突的节点目标")
+	}
+	return nil
+}
+
 // ComputeHash calculates a deterministic SHA-256 hash of the functional parts
 // of NodeSpec, excluding DesiredGen, DesiredHash, and signature envelope fields.
 func (s NodeSpec) ComputeHash() string {
@@ -776,24 +784,36 @@ var (
 	ErrRootTrustMissing   = errors.New("集群根信任记录缺失")
 	ErrRootTrustInvalid   = errors.New("集群根信任记录无效或权限异常")
 	ErrSpecNotInitialized = errors.New("集群节点期望配置尚未初始化")
+	ErrClusterDeclaration = errors.New("无法读取或解析现行 cluster.yaml")
 	ErrRevokedListMissing = errors.New("集群节点吊销列表缺失")
 )
 
-// RootTrust stores immutable cluster trust anchor metadata in a root-only file
+// RootTrust stores the cluster identity and accepted authorizations in a root-only file
 // (mesh/root_trust.json, 0600 root:root) outside _xrayctl-mesh's write boundary.
 type RootTrust struct {
-	ControlKeysReady bool      `json:"control_keys_ready,omitempty"`
-	ClusterID        string    `json:"cluster_id"`
-	NodeID           string    `json:"node_id"`
-	NodeName         string    `json:"node_name"`
-	IsControlPlane   bool      `json:"is_control_plane"`
-	CACertPEM        string    `json:"ca_cert_pem"`
-	SavedAt          time.Time `json:"saved_at"`
+	ControlKeysReady bool              `json:"control_keys_ready,omitempty"`
+	AcceptedGen      uint64            `json:"accepted_gen,omitempty"`
+	AcceptedHash     string            `json:"accepted_hash,omitempty"`
+	MemberRoles      map[string]string `json:"member_roles,omitempty"`
+	ClusterID        string            `json:"cluster_id"`
+	NodeID           string            `json:"node_id"`
+	NodeName         string            `json:"node_name"`
+	IsControlPlane   bool              `json:"is_control_plane"`
+	CACertPEM        string            `json:"ca_cert_pem"`
+	SavedAt          time.Time         `json:"saved_at"`
 }
 
 // ValidateRootTrust checks that a RootTrust record has valid cluster/node IDs
 // and a parseable CA certificate.
 func ValidateRootTrust(trust RootTrust) error {
+	for id, role := range trust.MemberRoles {
+		if !trust.IsControlPlane || id == "" || id == trust.NodeID || !ValidMemberRole(role) {
+			return fmt.Errorf("%w: 成员角色授权无效", ErrRootTrustInvalid)
+		}
+	}
+	if (trust.AcceptedGen != 0 || trust.AcceptedHash != "") && !meshHex64Pattern.MatchString(trust.AcceptedHash) {
+		return fmt.Errorf("%w: 已接受的节点目标摘要无效", ErrRootTrustInvalid)
+	}
 	if strings.TrimSpace(trust.ClusterID) == "" {
 		return fmt.Errorf("%w: 缺少 cluster_id", ErrRootTrustInvalid)
 	}
@@ -1074,6 +1094,12 @@ type Event struct {
 // WriteFileAtomic writes data to a temporary file in the target directory,
 // chmods, fsyncs, and atomically renames it into place.
 func WriteFileAtomic(path string, data []byte, mode os.FileMode) error {
+	return writeAtomicContent(path, mode, func() ([]byte, error) { return data, nil })
+}
+
+// Open the destination's temporary file before producing content that may
+// require a one-use authorization, such as a bootstrap certificate.
+func writeAtomicContent(path string, mode os.FileMode, content func() ([]byte, error)) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0750); err != nil {
 		return err
@@ -1092,7 +1118,11 @@ func WriteFileAtomic(path string, data []byte, mode os.FileMode) error {
 		_ = f.Close()
 		return err
 	}
-	if _, err = f.Write(data); err == nil {
+	data, err := content()
+	if err == nil {
+		_, err = f.Write(data)
+	}
+	if err == nil {
 		err = f.Sync()
 	}
 	if cerr := f.Close(); err == nil {

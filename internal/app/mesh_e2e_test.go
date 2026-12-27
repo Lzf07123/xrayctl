@@ -335,6 +335,21 @@ subscriptions:
 	// 4. Join TW01 (--tag TW) and JP01 (--tag JP) via stdin!
 	twRT, _, _ := newMockMeshRuntime(t, "203.0.113.21", "TW")
 	twRT.dialOverride = dialCP
+	// Reject the root signing request without using a token or reserving TW01.
+	pending := filepath.Join(dir, "spec.pending")
+	if err := os.WriteFile(pending, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runMeshCapture(t, twRT, tokResp.JoinToken+"\n", "join", "--token-stdin", "--role", "auto", "--json"); err == nil || !strings.Contains(err.Error(), "无法签发节点目标") {
+		t.Fatal("expected an issuer rejection while target signing was unavailable")
+	}
+	if err := os.Remove(pending); err != nil {
+		t.Fatal(err)
+	}
+	tokens, err := mesh.LoadTokenStore(filepath.Join(dir, "tokens.json"))
+	if err != nil || len(tokens.Tokens) != 1 || tokens.Tokens[0].UsedCount != 0 || cpSrv.StateSnapshot().UsedNames["TW01"] {
+		t.Fatal("failed signing consumed a token or node name")
+	}
 	if out, err := runMeshCapture(t, twRT, tokResp.JoinToken+"\n", "join", "--token-stdin", "--role", "auto", "--json"); err != nil || !strings.Contains(out, `"TW01"`) {
 		t.Fatalf("TW01 join failed: %v\n%s", err, out)
 	}
@@ -773,6 +788,23 @@ func TestMeshSpecHistoryAndRecovery(t *testing.T) {
 		}
 	}
 	run("init", "--role", "entry")
+	original, err := os.ReadFile(stateFile(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var changed mesh.ClusterState
+	if err := json.Unmarshal(original, &changed); err != nil {
+		t.Fatal(err)
+	}
+	for id, rec := range changed.Nodes {
+		rec.Role = mesh.RoleRelay
+		changed.Nodes[id] = rec
+	}
+	save(stateFile(dir), string(asJSON(changed)))
+	if _, err := runMeshCapture(t, rt, "", "apply", "--file", file, "--dry-run"); err == nil {
+		t.Fatal("accepted a role change without a matching signed authorization")
+	}
+	save(stateFile(dir), string(original))
 	if out := run("diff", "--file", file, "--json"); !strings.Contains(out, `"to_revision": 1`) || strings.Contains(out, "credentialsFile") || strings.Contains(out, "control_uuid") {
 		t.Fatal("unsafe or incorrect preview")
 	}
@@ -995,15 +1027,31 @@ func TestMeshEdgeCasesPreflightIsolationUDPFallbackClearAndRollback(t *testing.T
 		},
 		Maintenance: mesh.DefaultMaintenanceConfig(),
 	}
-	spec.DesiredHash = spec.ComputeHash()
-	keys, err := mesh.LoadControlKeys(cpRT.meshDir())
-	if err != nil {
-		t.Fatal(err)
+	// Publish both copies just as a controller commit does. Changing only
+	// agent/spec.json leaves a stale controller target after reconciliation.
+	publishTarget := func(target mesh.NodeSpec) {
+		t.Helper()
+		dir := cpRT.meshDir()
+		trust, err := controlTrust(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, _, err := readAuthorizedSpecState(dir, trust)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target.ControlPlanes = st.ControlPlanes
+		target.DesiredHash = target.ComputeHash()
+		compiled := mesh.CompiledCluster{DesiredGen: target.DesiredGen, NodeSpecs: map[string]mesh.NodeSpec{id.NodeID: target}}
+		raw, err := stageTargets(dir, st, compiled, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := persistTargets(dir, raw, compiled.NodeSpecs[id.NodeID]); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := mesh.SignNodeSpec(&spec, keys.SpecCert, keys.SpecKey); err != nil {
-		t.Fatal(err)
-	}
-	_ = mesh.SaveAgentSpec(cpRT.meshDir(), spec)
+	publishTarget(spec)
 
 	syncRes, err := cpRT.dep.reconcileMeshNode(cpRT.statePath, true, true, cpRT.subClient)
 	if err != nil {
@@ -1048,11 +1096,7 @@ func TestMeshEdgeCasesPreflightIsolationUDPFallbackClearAndRollback(t *testing.T
 	badSpec := spec
 	badSpec.DesiredGen = 9
 	badSpec.AllowDirect = false
-	badSpec.DesiredHash = badSpec.ComputeHash()
-	if err := mesh.SignNodeSpec(&badSpec, keys.SpecCert, keys.SpecKey); err != nil {
-		t.Fatal(err)
-	}
-	_ = mesh.SaveAgentSpec(cpRT.meshDir(), badSpec)
+	publishTarget(badSpec)
 	failRes, err := cpRT.dep.reconcileMeshNode(cpRT.statePath, true, true, cpRT.subClient)
 	if err == nil || failRes.Phase != mesh.PhaseFailed {
 		t.Fatalf("expected reconcile rollback & Failed phase, got res=%+v err=%v", failRes, err)
@@ -1297,6 +1341,17 @@ func TestMeshNodeKickPruneAndPublicIPReporting(t *testing.T) {
 		LeaseState: mesh.LeaseRemoved, JoinedAt: now, LastHeartbeat: now.Add(-time.Hour), OfflineSince: now.Add(-time.Hour),
 		Status: mesh.NodeStatus{NodeID: "us02-node-id", NodeName: "US02", Region: "US", Role: mesh.RoleExit, Host: "203.0.113.52", Port: 54433, SyncPhase: mesh.PhaseOffline},
 	}
+	keys, err := mesh.LoadControlKeys(cpRT.meshDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := st.Nodes["us01-node-id"]
+	worker.DesiredSpec = mesh.DefaultNodeSpec(st, worker, nil)
+	if err := mesh.SignNodeSpec(&worker.DesiredSpec, keys.SpecCert, keys.SpecKey); err != nil {
+		t.Fatal(err)
+	}
+	worker.Status.AppliedHash = worker.DesiredSpec.DesiredHash
+	st.Nodes[worker.NodeID] = worker
 	if err := cpSrv.InitState(st); err != nil {
 		t.Fatal(err)
 	}
@@ -1329,6 +1384,26 @@ func TestMeshNodeKickPruneAndPublicIPReporting(t *testing.T) {
 	if cpSrv2, _ := mesh.NewControlPlaneServer(cpRT.meshDir(), nil); len(cpSrv2.StateSnapshot().Nodes) != 3 {
 		t.Fatal("dry-run kick must not remove node")
 	}
+
+	// Without a declaration the root issuer must still enforce the latest
+	// administrative role, even if the old target carries a valid signature.
+	if err := cpSrv.SetNodeRole("US01", mesh.RoleEntry); err != nil {
+		t.Fatal(err)
+	}
+	downgraded := cpSrv.StateSnapshot()
+	old := cpSrv.StateSnapshot()
+	old.Nodes[worker.NodeID] = worker
+	saveState := func(snapshot mesh.ClusterState) {
+		t.Helper()
+		if err := mesh.WriteFileAtomic(stateFile(cpRT.meshDir()), asJSON(snapshot), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saveState(old)
+	if _, err := mesh.NewControlPlaneServer(cpRT.meshDir(), nil); err == nil {
+		t.Fatal("accepted an older signed role after downgrade")
+	}
+	saveState(downgraded)
 
 	// 3. mesh kick US01 --apply (shortcut alias + positional arg) revokes & deletes US01 and reports IPs.
 	kickOut, err := runMeshCapture(t, cpRT, "", "kick", "US01", "--apply")

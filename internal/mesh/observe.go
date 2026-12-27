@@ -218,10 +218,9 @@ func EvaluateNodePhase(rec ClusterNodeRecord) SyncPhase {
 		return PhaseDegraded
 	}
 	desired := rec.DesiredSpec
-	if desired.DesiredGen > 0 {
-		if rec.Status.AppliedGen < desired.DesiredGen || (desired.DesiredHash != "" && rec.Status.AppliedHash != desired.DesiredHash) {
-			return PhasePending
-		}
+	if rec.Status.SyncPhase != PhaseConverged || desired.DesiredHash == "" ||
+		rec.Status.AppliedGen != desired.DesiredGen || rec.Status.AppliedHash != desired.DesiredHash {
+		return PhasePending
 	}
 	for _, c := range rec.Status.Conditions {
 		if c.Status == "fail" || c.Status == "warn" {
@@ -301,11 +300,11 @@ func BuildConditions(in ConditionInput) []Condition {
 
 	// 2. SpecConverged
 	specCond := Condition{Type: "SpecConverged", Status: "pass", UpdatedAt: now}
-	if in.DesiredGen == 0 {
+	if in.DesiredGen == 0 && in.DesiredHash == "" {
 		specCond.Status = "skipped"
 		specCond.Reason = "no_spec"
 		specCond.Message = "尚未下发 ClusterSpec"
-	} else if in.AppliedGen >= in.DesiredGen && (in.DesiredHash == "" || in.AppliedHash == in.DesiredHash) {
+	} else if in.AppliedGen == in.DesiredGen && in.DesiredHash != "" && in.AppliedHash == in.DesiredHash {
 		specCond.Reason = "converged"
 		specCond.Message = fmt.Sprintf("applied_gen=%d 与 desired_gen=%d 已对齐", in.AppliedGen, in.DesiredGen)
 		if in.SpecReason != "" && in.SpecReason != "converged" {

@@ -251,7 +251,7 @@ func TestAuditSEC02RoleDowngradeRevokesExitCredentialsAndRollbackGuard(t *testin
 	}
 
 	// Step 1: Start as relay with BOTH VLESS & Hy2 exit enabled.
-	writeSignedSpec(t, meshDir, mesh.NodeSpec{
+	relayTarget := writeSignedSpec(t, meshDir, mesh.NodeSpec{
 		ClusterID: ca.ClusterID, NodeID: "node-hk01", NodeName: "HK01", Role: mesh.RoleRelay,
 		DesiredGen: 1, ExposeExit: true, ExposeHy2Exit: true,
 		Hy2:       mesh.DesiredHy2{Enabled: true, PortMode: "same"},
@@ -274,7 +274,7 @@ func TestAuditSEC02RoleDowngradeRevokesExitCredentialsAndRollbackGuard(t *testin
 	}
 
 	// Step 2 (EXACT AUDIT SIMULATION): Downgrade relay -> entry.
-	writeSignedSpec(t, meshDir, mesh.NodeSpec{
+	entryTarget := writeSignedSpec(t, meshDir, mesh.NodeSpec{
 		ClusterID: ca.ClusterID, NodeID: "node-hk01", NodeName: "HK01", Role: mesh.RoleEntry,
 		DesiredGen: 2, ExposeExit: false, ExposeHy2Exit: false,
 		Hy2:       mesh.DesiredHy2{Enabled: true, PortMode: "same"},
@@ -299,6 +299,20 @@ func TestAuditSEC02RoleDowngradeRevokesExitCredentialsAndRollbackGuard(t *testin
 	idAfter, _ := mesh.LoadAgentIdentity(meshDir)
 	if idAfter.Role != mesh.RoleEntry {
 		t.Fatalf("agent identity role not synced: got %q, want entry", idAfter.Role)
+	}
+
+	for _, gen := range []uint64{relayTarget.DesiredGen, entryTarget.DesiredGen} {
+		relayTarget.DesiredGen = gen
+		writeSignedSpec(t, meshDir, relayTarget, srvCert, srvKey)
+		if _, err := d.reconcileMeshNode(r.path, true, true, nil); err == nil {
+			t.Fatalf("accepted an obsolete role at generation %d", gen)
+		}
+		if after, err := load(r.path); err != nil || after.Revision != stEntry.Revision {
+			t.Fatal("rejected target changed the deployment")
+		}
+	}
+	if err := mesh.SaveAgentSpec(meshDir, entryTarget); err != nil {
+		t.Fatal(err)
 	}
 
 	// Step 3: Rollback to relayRev while current signed NodeSpec is still entry ->
@@ -672,6 +686,59 @@ func TestAuditSEC05DoctorClusterChecksCRLAndTrust(t *testing.T) {
 	}
 	if c, ok := findCheck(rep.Checks, "crl_integrity"); !ok || c.Status != "pass" {
 		t.Fatalf("expected crl_integrity pass, got %+v (ok=%v)", c, ok)
+	}
+
+	status, err := mesh.LoadAgentStatus(cpRT.meshDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var local diagnosis
+	if err := cpRT.dep.appendLocalMeshChecks(cpRT.statePath, &local); err != nil {
+		t.Fatalf("healthy initial target failed diagnosis: %v", err)
+	}
+	degraded := status
+	degraded.SyncPhase = mesh.PhaseDegraded
+	for _, bad := range []mesh.NodeStatus{degraded, {}, {SyncPhase: mesh.PhaseConverged, AppliedHash: status.AppliedHash}} {
+		if err := mesh.SaveAgentStatus(cpRT.meshDir(), bad); err != nil {
+			t.Fatal(err)
+		}
+		local = diagnosis{}
+		if err := cpRT.dep.appendLocalMeshChecks(cpRT.statePath, &local); err == nil {
+			t.Fatal("unhealthy generation zero status reported as healthy")
+		}
+		if c, ok := findCheck(local.Checks, "spec_converged"); !ok || c.Status != "fail" {
+			t.Fatal("unhealthy status reported as converged")
+		}
+		out, err := runMeshCapture(t, cpRT, "", "status", "--json")
+		var view struct {
+			Phase mesh.SyncPhase `json:"sync_phase"`
+		}
+		if err != nil || json.Unmarshal([]byte(out), &view) != nil || view.Phase == "" || view.Phase == mesh.PhaseConverged {
+			t.Fatal("mesh status did not report the unhealthy generation zero target")
+		}
+	}
+	if err := mesh.SaveAgentStatus(cpRT.meshDir(), status); err != nil {
+		t.Fatal(err)
+	}
+
+	declaration := filepath.Join(cpRT.meshDir(), "cluster.yaml")
+	if err := os.WriteFile(declaration, []byte("kind: ["), 0640); err != nil {
+		t.Fatal(err)
+	}
+	buf.Reset()
+	var invalid clusterDoctorReport
+	if err := runClusterDoctor(cpRT.statePath, true, &buf); err == nil || json.Unmarshal(buf.Bytes(), &invalid) != nil ||
+		invalid.OK || invalid.Rollout.Converged {
+		t.Fatal("invalid declaration yielded a healthy or unstructured diagnosis")
+	}
+	if check, ok := findCheck(invalid.Checks, "cluster_declaration"); !ok || check.Status != "fail" {
+		t.Fatal("missing failed declaration check")
+	}
+	if _, err := runMeshCapture(t, cpRT, "", "rollout", "status", "--json"); err == nil {
+		t.Fatal("rollout ignored an invalid cluster declaration")
+	}
+	if err := os.Remove(declaration); err != nil {
+		t.Fatal(err)
 	}
 
 	// Delete revoked.json -> crl_integrity MUST fail and doctor.OK must be false!
@@ -1093,6 +1160,30 @@ subscriptions:
 	v, l, p, f = countStates(sumRestored)
 	if !sumRestored.Converged || v != 3 || l != 0 || p != 0 || f != 0 {
 		t.Fatalf("restored state mismatch: converged=%v verified=%d localOnly=%d pending=%d failed=%d", sumRestored.Converged, v, l, p, f)
+	}
+
+	// A route can disappear between a verified push and the next sync.
+	statePath := stateFile(cpRT.meshDir())
+	saved, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snapshot mesh.ClusterState
+	if err := json.Unmarshal(saved, &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	for id, rec := range snapshot.Nodes {
+		rec.Status.PublishedRoutes = nil
+		snapshot.Nodes[id] = rec
+	}
+	if err := os.WriteFile(statePath, asJSON(snapshot), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runMeshCapture(t, cpRT, "", "sub", "status", "--json"); err != nil || strings.Count(out, string(mesh.SubStatePending)) != 3 {
+		t.Fatal("status retained verification after the published routes disappeared")
+	}
+	if err := os.WriteFile(statePath, saved, 0600); err != nil {
+		t.Fatal(err)
 	}
 
 	// A verified revision belongs to exactly one destination.

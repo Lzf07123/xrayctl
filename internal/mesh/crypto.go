@@ -1,6 +1,7 @@
 package mesh
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -438,6 +439,10 @@ func SignNodeSpec(spec *NodeSpec, serverCertPEM, serverKeyPEM string) error {
 
 // VerifyNodeSpecSignature rejects legacy TLS-only keys, including old agent copies.
 func VerifyNodeSpecSignature(spec NodeSpec, caCertPEM string, now time.Time) error {
+	return verifyNodeSpecSignature(spec, caCertPEM, now, false)
+}
+
+func verifyNodeSpecSignature(spec NodeSpec, caCertPEM string, now time.Time, migrating bool) error {
 	if strings.TrimSpace(spec.ClusterID) == "" || strings.TrimSpace(spec.NodeID) == "" {
 		return errors.New("NodeSpec 缺少集群 ID 或节点 ID")
 	}
@@ -457,7 +462,11 @@ func VerifyNodeSpecSignature(spec NodeSpec, caCertPEM string, now time.Time) err
 	if srvCert.IsCA {
 		return errors.New("NodeSpec 签名证书不能为 CA")
 	}
-	if !slices.Contains(srvCert.ExtKeyUsage, x509.ExtKeyUsageCodeSigning) {
+	usage := x509.ExtKeyUsageCodeSigning
+	if migrating && !slices.Contains(srvCert.ExtKeyUsage, usage) {
+		usage = x509.ExtKeyUsageServerAuth
+	}
+	if !slices.Contains(srvCert.ExtKeyUsage, usage) {
 		return errors.New("NodeSpec 缺少专用配置签名，请先升级控制机并重新同步")
 	}
 	roots := x509.NewCertPool()
@@ -471,7 +480,7 @@ func VerifyNodeSpecSignature(spec NodeSpec, caCertPEM string, now time.Time) err
 		DNSName:     ControlDomain,
 		Roots:       roots,
 		CurrentTime: now,
-		KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning},
+		KeyUsages:   []x509.ExtKeyUsage{usage},
 	}); err != nil {
 		return fmt.Errorf("NodeSpec 签名证书未通过 CA 验证，%w", err)
 	}
@@ -963,6 +972,33 @@ type RevokedStore struct {
 	Revoked []RevokedNode `json:"revoked"`
 }
 
+// encoding/json normally accepts repeated and case-insensitive field names.
+// A revocation record must bind exactly one ID to exactly one timestamp.
+func (r *RevokedNode) UnmarshalJSON(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return errors.New("吊销记录须为对象")
+	}
+	var rec RevokedNode
+	fields := map[string]any{
+		"node_id": &rec.NodeID, "node_name": &rec.NodeName,
+		"reason": &rec.Reason, "revoked_at": &rec.RevokedAt,
+	}
+	for dec.More() {
+		key, err := dec.Token()
+		name, ok := key.(string)
+		if err != nil || !ok || fields[name] == nil || dec.Decode(fields[name]) != nil {
+			return errors.New("吊销记录字段错误或重复")
+		}
+		delete(fields, name)
+	}
+	if end, err := dec.Token(); err != nil || end != json.Delim('}') {
+		return errors.New("吊销记录格式错误")
+	}
+	*r = rec
+	return nil
+}
+
 // RevokedBackupPath returns the root-only backup file path for a revoked.json CRL.
 func RevokedBackupPath(path string) string {
 	return path + ".bak"
@@ -985,9 +1021,42 @@ func LoadRevokedStore(path string) (RevokedStore, error) {
 		}
 		return RevokedStore{}, err
 	}
+	return decodeRevokedStore(data)
+}
+
+func (s RevokedStore) validate() error {
+	if s.Revoked == nil {
+		return errors.New("吊销列表必须明确包含 revoked 数组")
+	}
+	seen := make(map[string]bool, len(s.Revoked))
+	for _, rec := range s.Revoked {
+		if rec.NodeID == "" || strings.TrimSpace(rec.NodeID) != rec.NodeID || StripControlChars(rec.NodeID) != rec.NodeID ||
+			seen[rec.NodeID] || rec.RevokedAt.IsZero() || (rec.NodeName != "" && !NodeNamePattern.MatchString(rec.NodeName)) {
+			return errors.New("吊销列表存在无效或重复的节点记录")
+		}
+		seen[rec.NodeID] = true
+	}
+	return nil
+}
+
+func decodeRevokedStore(data []byte) (RevokedStore, error) {
+	// A second revoked key must never silently replace an earlier list.
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	open, err := dec.Token()
+	if err != nil || open != json.Delim('{') {
+		return RevokedStore{}, errors.New("吊销列表格式错误")
+	}
+	key, err := dec.Token()
 	var store RevokedStore
-	if err := json.Unmarshal(data, &store); err != nil {
-		return RevokedStore{}, fmt.Errorf("解析 revoked.json 失败，%w", err)
+	if err != nil || key != "revoked" || dec.Decode(&store.Revoked) != nil || dec.More() {
+		return RevokedStore{}, errors.New("吊销列表须包含唯一的 revoked 数组")
+	}
+	if end, err := dec.Token(); err != nil || end != json.Delim('}') || len(bytes.TrimSpace(data[dec.InputOffset():])) != 0 {
+		return RevokedStore{}, errors.New("吊销列表含无效尾部内容")
+	}
+	if err := store.validate(); err != nil {
+		return RevokedStore{}, err
 	}
 	return store, nil
 }
@@ -995,8 +1064,8 @@ func LoadRevokedStore(path string) (RevokedStore, error) {
 // SaveRevokedStore atomically writes revoked.json (0640) and refreshes its
 // root-only backup file revoked.json.bak (0600).
 func SaveRevokedStore(path string, store RevokedStore) error {
-	if store.Revoked == nil {
-		store.Revoked = []RevokedNode{}
+	if err := store.validate(); err != nil {
+		return err
 	}
 	payload := MarshalPrettyJSON(store)
 	if err := WriteFileAtomic(path, payload, 0640); err != nil {
@@ -1005,17 +1074,46 @@ func SaveRevokedStore(path string, store RevokedStore) error {
 	return WriteFileAtomic(RevokedBackupPath(path), payload, 0600)
 }
 
-// RestoreRevokedStoreFromBackup restores revoked.json from its root-only 0600
-// backup after verifying the backup file integrity.
-func RestoreRevokedStoreFromBackup(path string) (RevokedStore, error) {
+func LoadRevokedBackup(path string) (RevokedStore, error) {
 	bakPath := RevokedBackupPath(path)
 	data, err := ReadPrivateFileSafe(bakPath, MaxMeshStateFileSize)
 	if err != nil {
 		return RevokedStore{}, fmt.Errorf("无法读取吊销列表备份 %s，%w", bakPath, err)
 	}
-	var store RevokedStore
-	if err := json.Unmarshal(data, &store); err != nil {
+	store, err := decodeRevokedStore(data)
+	if err != nil {
 		return RevokedStore{}, fmt.Errorf("吊销列表备份 %s 已损坏，%w", bakPath, err)
+	}
+	return store, nil
+}
+
+// RestoreRevokedStoreFromBackup validates the private backup before replacing the active list.
+func RestoreRevokedStoreFromBackup(path string) (RevokedStore, error) {
+	unlock, err := LockFile(path+".lock", 0600)
+	if err != nil {
+		return RevokedStore{}, err
+	}
+	defer unlock()
+	store, err := LoadRevokedBackup(path)
+	if err != nil {
+		return RevokedStore{}, err
+	}
+	data, err := ReadFileSafe(path, MaxMeshStateFileSize)
+	if err != nil && !os.IsNotExist(err) {
+		return RevokedStore{}, err
+	}
+	// A missing or malformed list is recoverable. Never replace a readable
+	// and valid list with an older backup that drops a revoked ID.
+	if current, decodeErr := decodeRevokedStore(data); decodeErr == nil {
+		ids := make(map[string]bool, len(store.Revoked))
+		for _, rec := range store.Revoked {
+			ids[rec.NodeID] = true
+		}
+		for _, rec := range current.Revoked {
+			if !ids[rec.NodeID] {
+				return RevokedStore{}, errors.New("备份缺少现行吊销记录，拒绝恢复")
+			}
+		}
 	}
 	if err := WriteFileAtomic(path, MarshalPrettyJSON(store), 0640); err != nil {
 		return RevokedStore{}, err

@@ -326,6 +326,12 @@ func (a *NodeAgent) Step(ctx context.Context) (specChanged bool, renewed bool, e
 	if err := VerifyNodeSpecSignature(resp.Spec, a.id.CACertPEM, time.Now()); err != nil {
 		return false, false, err
 	}
+	if prevSpec.NodeID == a.id.NodeID && prevSpec.ClusterID == a.id.ClusterID && prevSpec.NodeName == a.id.NodeName &&
+		VerifyNodeSpecSignature(prevSpec, a.id.CACertPEM, time.Now()) == nil {
+		if err := resp.Spec.CheckGeneration(prevSpec.DesiredGen, prevSpec.DesiredHash); err != nil {
+			return false, false, err
+		}
+	}
 	if ValidNodeRole(resp.Spec.Role) {
 		a.id.Role = resp.Spec.Role
 	}

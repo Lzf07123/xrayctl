@@ -18,7 +18,6 @@ type specPlan struct {
 	before, after  mesh.CompiledCluster
 	base, next     specRevision
 	drifted        map[string]specNode
-	invalidTargets []string
 	importBase     bool
 	changed        bool
 	targetsChanged bool
@@ -42,6 +41,14 @@ func readSpecState(dir string, t mesh.RootTrust) (mesh.ClusterState, []string, e
 		}
 	}
 	revoked, err := mesh.RevokedIDs(dir)
+	return st, revoked, err
+}
+
+func readAuthorizedSpecState(dir string, t mesh.RootTrust) (mesh.ClusterState, []string, error) {
+	st, revoked, err := readSpecState(dir, t)
+	if err == nil {
+		err = mesh.ValidateStoredTargets(st, t, revoked)
+	}
 	return st, revoked, err
 }
 
@@ -96,10 +103,13 @@ func withSpecRead(dir string, read func() error) error {
 // constructing a server here would replace them during ReloadFromDisk.
 func planSpec(dir string, t mesh.RootTrust, spec mesh.ClusterSpec) (specPlan, error) {
 	var p specPlan
+	if !t.ControlKeysReady {
+		return p, errors.New("请先在控制机执行 upstream sync --apply 完成签名密钥升级")
+	}
 	if err := mesh.CheckSpecPending(dir); err != nil {
 		return p, err
 	}
-	st, revoked, err := readSpecState(dir, t)
+	st, revoked, err := readAuthorizedSpecState(dir, t)
 	if err != nil {
 		return p, err
 	}
@@ -157,14 +167,8 @@ func planSpec(dir string, t mesh.RootTrust, spec mesh.ClusterSpec) (specPlan, er
 	p.drifted = make(map[string]specNode)
 	for id, n := range p.after.NodeSpecs {
 		prev := st.Nodes[id].DesiredSpec
-		validHash := prev.DesiredHash != "" && prev.ComputeHash() == prev.DesiredHash
-		if prev.DesiredHash != n.DesiredHash && validHash {
+		if prev.DesiredHash != n.DesiredHash {
 			p.targetsChanged = true
-		}
-		if !validHash || prev.NodeID != id || prev.ClusterID != t.ClusterID || mesh.VerifyNodeSpecSignature(prev, t.CACertPEM, time.Now()) != nil {
-			p.invalidTargets = append(p.invalidTargets, n.NodeName)
-			p.repair = true
-			continue
 		}
 		if prev.DesiredHash != p.base.Nodes[id].Hash {
 			p.drifted[id] = describeNode(prev)
@@ -177,7 +181,7 @@ func planSpec(dir string, t mesh.RootTrust, spec mesh.ClusterSpec) (specPlan, er
 		if st.SpecGen == ^uint64(0) {
 			return p, errors.New("集群代数已到上限")
 		}
-		p.after.DesiredGen++
+		p.after.DesiredGen = st.SpecGen + 1
 		for id, n := range p.after.NodeSpecs {
 			prev := st.Nodes[id].DesiredSpec
 			if prev.DesiredHash != n.DesiredHash || prev.DesiredGen == 0 {
@@ -199,6 +203,10 @@ func stageTargets(dir string, st mesh.ClusterState, c mesh.CompiledCluster, id m
 		return nil, err
 	}
 	for key, n := range c.NodeSpecs {
+		prev := st.Nodes[key].DesiredSpec
+		if err := n.CheckGeneration(prev.DesiredGen, prev.DesiredHash); err != nil {
+			return nil, err
+		}
 		if err := mesh.SignNodeSpec(&n, keys.SpecCert, keys.SpecKey); err != nil {
 			return nil, err
 		}
@@ -318,7 +326,7 @@ func recoverSpec(dir string, t mesh.RootTrust, id mesh.AgentIdentity) error {
 	if digest != r.Digest {
 		return errors.New("待恢复修订与现行声明不一致，已保留现场")
 	}
-	st, revoked, err := readSpecState(dir, t)
+	st, revoked, err := readAuthorizedSpecState(dir, t)
 	if err != nil {
 		return err
 	}
@@ -403,7 +411,7 @@ func migrateControlTargets(dir string, t mesh.RootTrust, id mesh.AgentIdentity) 
 		return err
 	}
 	defer unlock()
-	st, revoked, err := readSpecState(dir, t)
+	st, revoked, err := readAuthorizedSpecState(dir, t)
 	if err != nil {
 		return err
 	}
@@ -420,7 +428,11 @@ func migrateControlTargets(dir string, t mesh.RootTrust, id mesh.AgentIdentity) 
 			targets[rec.NodeID] = mesh.DefaultNodeSpec(st, rec, revoked)
 		}
 	}
-	raw, err := stageTargets(dir, st, mesh.CompiledCluster{DesiredGen: st.SpecGen, NodeSpecs: targets}, id)
+	gen := st.SpecGen
+	for _, ns := range targets {
+		gen = max(gen, ns.DesiredGen)
+	}
+	raw, err := stageTargets(dir, st, mesh.CompiledCluster{DesiredGen: gen, NodeSpecs: targets}, id)
 	if err != nil {
 		return err
 	}
@@ -433,7 +445,7 @@ func migrateControlTargets(dir string, t mesh.RootTrust, id mesh.AgentIdentity) 
 func (rt meshRuntime) lockControlMutation() (func(), error) {
 	dir := rt.meshDir()
 	t, err := mesh.LoadRootTrust(dir)
-	if errors.Is(err, mesh.ErrRootTrustMissing) || (err == nil && !t.IsControlPlane) {
+	if errors.Is(err, mesh.ErrRootTrustMissing) {
 		return func() {}, nil
 	}
 	if err != nil {
@@ -443,9 +455,17 @@ func (rt meshRuntime) lockControlMutation() (func(), error) {
 	if err != nil {
 		return nil, err
 	}
+	if !t.IsControlPlane {
+		return unlock, nil
+	}
 	if _, err = os.Lstat(filepath.Join(dir, "spec.pending")); os.IsNotExist(err) {
 		return unlock, nil
 	} else if err != nil {
+		unlock()
+		return nil, err
+	}
+	t, err = controlTrust(dir)
+	if err != nil {
 		unlock()
 		return nil, err
 	}

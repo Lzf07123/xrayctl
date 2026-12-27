@@ -381,4 +381,19 @@ func TestObserveSanitizerConditionsAndEventRing(t *testing.T) {
 	if p := EvaluateNodePhase(rec); p != PhaseOffline {
 		t.Fatalf("expected Offline, got %s", p)
 	}
+	rec = ClusterNodeRecord{LeaseState: LeaseReady, DesiredSpec: NodeSpec{DesiredHash: "initial"}}
+	for _, status := range []NodeStatus{
+		{}, {SyncPhase: PhasePending, AppliedHash: "initial"},
+		{SyncPhase: PhaseConverged}, {SyncPhase: PhaseConverged, AppliedHash: "other"},
+		{SyncPhase: PhaseConverged, AppliedGen: 1, AppliedHash: "initial"},
+	} {
+		rec.Status = status
+		if phase := EvaluateNodePhase(rec); phase != PhasePending {
+			t.Fatalf("initial target without exact confirmation returned %s", phase)
+		}
+	}
+	rec.Status = NodeStatus{SyncPhase: PhaseConverged, AppliedHash: "initial"}
+	if EvaluateNodePhase(rec) != PhaseConverged {
+		t.Fatal("a confirmed generation zero target must converge")
+	}
 }

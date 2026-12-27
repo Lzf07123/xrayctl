@@ -1744,15 +1744,19 @@ func TestHy2AutoPortSkipsOccupiedUDPAndPruneConsistency(t *testing.T) {
 	}
 	defer u.Close()
 	busy := u.LocalAddr().(*net.UDPAddr).Port
-	lo, hi := busy, busy+1
-	if busy == 65535 {
-		lo, hi = busy-1, busy
+	// An adjacent TCP port may already be in use. Include a separately
+	// checked alternative while keeping the occupied UDP socket open.
+	lo, hi := max(1024, busy-4), min(65535, busy+4)
+	free, err := probe.PickPortWithUDP(lo, hi, busy, true)
+	if err != nil {
+		t.Fatal(err)
 	}
+	lo, hi = min(busy, free), max(busy, free)
 	r.port = 0
 	r.ports = fmt.Sprintf("%d-%d", lo, hi)
 	r.hy2 = true
 	got := deployForTest(t, d, r)
-	if got.Port == busy || got.udpPort() != got.Port {
+	if got.Port < lo || got.Port > hi || got.Port == busy || got.udpPort() != got.Port {
 		t.Fatalf("expected auto port selection to avoid UDP-occupied port %d, got tcp=%d udp=%d", busy, got.Port, got.udpPort())
 	}
 

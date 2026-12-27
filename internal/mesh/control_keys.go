@@ -136,8 +136,8 @@ func (c *UnixSocketIssuerClient) serverTLS(ctx context.Context, caPEM, revokedPa
 }
 
 type targetRequest struct {
-	State       ClusterState
-	JoiningCert string
+	State     ClusterState
+	joiningID string // private to the issuer, never accepted via the socket
 }
 
 type signedTargets struct {
@@ -147,7 +147,7 @@ type signedTargets struct {
 
 // A worker's previous signed target authorizes its identity and role. For
 // a new member the issuer has just issued the corresponding client certificate.
-func (req targetRequest) validate(trust RootTrust, revoked []string) error {
+func (req targetRequest) validate(trust RootTrust, revoked []string, migrating bool) error {
 	st := req.State
 	cp := st.Nodes[trust.NodeID]
 	_, deleted := st.DeletedNodeIDs[trust.NodeID]
@@ -156,61 +156,80 @@ func (req targetRequest) validate(trust RootTrust, revoked []string) error {
 		deleted || blocked || cp.LeaseState != LeaseReady || !slices.Equal(cp.DesiredSpec.ControlPlanes, st.ControlPlanes) {
 		return errors.New("控制面身份或入口信息不一致")
 	}
-	now := time.Now()
-	var joiningID, joiningName, joiningRole string
-	if req.JoiningCert != "" {
-		cert, err := ParseCertPEM(req.JoiningCert)
-		roots := x509.NewCertPool()
-		roots.AppendCertsFromPEM([]byte(trust.CACertPEM))
-		if err != nil || cert.IsCA || now.Sub(cert.NotBefore) > 10*time.Minute {
-			return errors.New("新节点证书无效")
-		}
-		if _, err = cert.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
-			return err
-		}
-		var clusterID string
-		joiningID, joiningRole, joiningName, clusterID, err = ExtractCertIdentity(cert)
-		if err != nil || clusterID != st.ClusterID || joiningID == trust.NodeID {
-			return errors.New("新节点证书身份无效")
-		}
+	if st.SpecGen == ^uint64(0) {
+		return errors.New("集群代数已到上限")
 	}
+	now := time.Now()
+	names := make(map[string]bool, len(st.Nodes))
+	// Only IssueBootstrap sets joiningID after validating the token and CSR.
 	for id, rec := range st.Nodes {
-		if id == "" || rec.NodeID != id || rec.IsControlPlane != (id == trust.NodeID) || !ValidNodeRole(rec.Role) {
+		if id == "" || rec.NodeID != id || !NodeNamePattern.MatchString(rec.NodeName) || rec.IsControlPlane != (id == trust.NodeID) || !ValidNodeRole(rec.Role) {
 			return errors.New("拒绝签发身份不一致的节点目标")
 		}
-		if rec.LeaseState != LeaseReady && rec.LeaseState != LeaseSuspect {
+		if rec.LeaseState == LeaseRemoved || rec.LeaseState == LeaseDraining {
 			continue
+		}
+		if rec.LeaseState != LeaseReady && rec.LeaseState != LeaseSuspect && rec.LeaseState != LeaseOffline {
+			return errors.New("节点租约状态无效")
 		}
 		if _, blocked := slices.BinarySearch(revoked, id); blocked {
 			continue
 		}
+		if _, deleted := st.DeletedNodeIDs[id]; deleted || names[rec.NodeName] || (!rec.IsControlPlane && !ValidMemberRole(rec.Role)) {
+			return errors.New("节点已移除、名称重复或成员角色无效")
+		}
+		names[rec.NodeName] = true
+		// An older, correctly signed target cannot undo an administrative downgrade.
+		if role, pinned := trust.MemberRoles[id]; pinned && role != rec.Role {
+			return errors.New("成员角色与控制机最近授权不一致")
+		}
 		prev := rec.DesiredSpec
-		if id == joiningID && rec.NodeName == joiningName && rec.Role == joiningRole && prev.NodeID == "" {
+		if id == req.joiningID && !rec.IsControlPlane && prev.NodeID == "" {
 			continue
 		}
 		if prev.ClusterID != st.ClusterID || prev.NodeID != id || prev.NodeName != rec.NodeName || prev.Role != rec.Role ||
-			VerifyNodeSpecSignature(prev, trust.CACertPEM, now) != nil {
+			prev.DesiredGen > st.SpecGen || verifyNodeSpecSignature(prev, trust.CACertPEM, now, migrating) != nil {
 			return errors.New("节点身份或角色缺少可信授权")
+		}
+		if id == trust.NodeID {
+			if err := prev.CheckGeneration(trust.AcceptedGen, trust.AcceptedHash); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
+// ValidateStoredTargets checks previous authorizations before recompilation.
+// Only a pre-upgrade controller can migrate legacy signatures.
+func ValidateStoredTargets(st ClusterState, trust RootTrust, revoked []string) error {
+	return (targetRequest{State: st}).validate(trust, revoked, !trust.ControlKeysReady)
+}
+
 // A privileged sync can also recompile an agent-written snapshot. Validate
 // membership before re-signing it, just as the socket issuer does.
 func (s *ControlPlaneServer) authorizeStoredTargets(st ClusterState) error {
-	if s.remoteSigner != nil || s.spec == nil {
-		return nil
-	}
-	trust, err := LoadRootTrust(s.MeshDir)
-	if err != nil {
-		return err
+	var trust RootTrust
+	if s.remoteSigner != nil {
+		// The daemon cannot read root_trust.json. Verify signed identities
+		// locally as well; the root issuer independently enforces its pins.
+		id, err := LoadAgentIdentity(s.MeshDir)
+		if err != nil {
+			return err
+		}
+		trust = RootTrust{ClusterID: id.ClusterID, NodeID: id.NodeID, NodeName: id.NodeName, IsControlPlane: id.IsControlPlane, CACertPEM: s.signingCA}
+	} else {
+		var err error
+		trust, err = LoadRootTrust(s.MeshDir)
+		if err != nil {
+			return err
+		}
 	}
 	revoked, err := RevokedIDs(s.MeshDir)
 	if err != nil {
 		return err
 	}
-	return (targetRequest{State: st}).validate(trust, revoked)
+	return (targetRequest{State: st}).validate(trust, revoked, false)
 }
 
 // Recompile under the root-owned declaration and revocation list. The
@@ -227,7 +246,7 @@ func (r *RootIssuer) signTargets(req targetRequest, keys ControlKeys) (signedTar
 	if err != nil {
 		return signedTargets{}, err
 	}
-	if err := req.validate(trust, revoked); err != nil {
+	if err := req.validate(trust, revoked, false); err != nil {
 		return signedTargets{}, err
 	}
 	targets, err := DeclaredTargets(r.MeshDir, req.State, revoked)
@@ -236,6 +255,10 @@ func (r *RootIssuer) signTargets(req targetRequest, keys ControlKeys) (signedTar
 	}
 	result := signedTargets{Cert: keys.SpecCert, Signatures: make(map[string]string)}
 	for id, ns := range targets {
+		prev := req.State.Nodes[id].DesiredSpec
+		if err := ns.CheckGeneration(prev.DesiredGen, prev.DesiredHash); err != nil {
+			return signedTargets{}, err
+		}
 		if err := SignNodeSpec(&ns, keys.SpecCert, keys.SpecKey); err != nil {
 			return signedTargets{}, err
 		}
@@ -268,11 +291,15 @@ func DeclaredTargets(dir string, st ClusterState, revoked []string) (map[string]
 func (s *ControlPlaneServer) signTargetsLocked(targets map[string]NodeSpec) error {
 	var result signedTargets
 	if s.remoteSigner != nil {
-		req := targetRequest{State: s.state, JoiningCert: s.joiningCert}
+		req := targetRequest{State: s.state}
 		if err := s.remoteSigner.doJSON(context.Background(), http.MethodPost, "/issuer/targets", req, &result); err != nil {
 			return err
 		}
 	}
+	return s.attachSignatures(targets, result)
+}
+
+func (s *ControlPlaneServer) attachSignatures(targets map[string]NodeSpec, result signedTargets) error {
 	for id, ns := range targets {
 		if s.remoteSigner != nil {
 			ns.Signature, ns.SigningCertPEM = result.Signatures[id], result.Cert

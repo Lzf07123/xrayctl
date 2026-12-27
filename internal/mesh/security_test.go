@@ -587,6 +587,13 @@ func TestSecurityNodeSpecSignatureAndRedaction(t *testing.T) {
 	if VerifyNodeSpecSignature(legacy, ca.CertPEM, time.Now()) == nil {
 		t.Fatal("member accepted a legacy TLS-only configuration signature")
 	}
+	if err := verifyNodeSpecSignature(legacy, ca.CertPEM, time.Now(), true); err != nil {
+		t.Fatal("controller migration rejected a valid legacy signature")
+	}
+	legacy.DesiredGen++
+	if verifyNodeSpecSignature(legacy, ca.CertPEM, time.Now(), true) == nil {
+		t.Fatal("controller migration accepted a changed legacy target")
+	}
 	if err := SignNodeSpec(&spec, srvCertPEM, srvKeyPEM); err != nil {
 		t.Fatalf("SignNodeSpec: %v", err)
 	}
