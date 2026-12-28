@@ -439,6 +439,7 @@ const (
 )
 
 type SubPushMeta struct {
+	HasClusterStatic   bool            `json:"has_cluster_static,omitempty"`
 	Subscription       string          `json:"subscription"`
 	Format             string          `json:"format"`
 	SubRevision        string          `json:"sub_revision"`
@@ -471,6 +472,8 @@ type RolloutNodeRow struct {
 	SeenGen        uint64          `json:"seen_gen"`
 	AppliedGen     uint64          `json:"applied_gen"`
 	UpstreamsReady string          `json:"upstreams_ready"`
+	StaticAssigned int             `json:"static_assigned,omitempty"`
+	StaticReady    int             `json:"static_ready,omitempty"`
 	Phase          SyncPhase       `json:"phase"`
 	Issue          string          `json:"issue,omitempty"`
 }
@@ -493,6 +496,7 @@ type RolloutSubRow struct {
 }
 
 type RolloutSummary struct {
+	StaticCleanup []StaticCleanup  `json:"static_cleanup,omitempty"`
 	ClusterID     string           `json:"cluster_id"`
 	DesiredGen    uint64           `json:"desired_gen"`
 	Converged     bool             `json:"converged"`
@@ -565,9 +569,16 @@ func BuildRolloutSummaryWithOptions(compiled CompiledCluster, records []ClusterN
 			protos = nil
 		}
 		readyUps := 0
+		readyStatic := make(map[string]bool)
 		for _, pr := range rec.Status.PublishedRoutes {
 			if pr.ExitKind == "mesh" && pr.EntryProtocol == ProtoVLESS {
 				readyUps++
+			}
+			if pr.ExitKind == ClusterStatic && pr.EntryNodeID == rec.NodeID && (rec.LeaseState == LeaseReady || rec.LeaseState == LeaseSuspect) {
+				want, ok := rec.DesiredSpec.StaticTarget(pr.ExitKey)
+				if ok && want.Grant == pr.StaticGrant && want.SecretRef == pr.StaticRef && want.Protocol == pr.ExitProtocol {
+					readyStatic[pr.ExitKey] = true
+				}
 			}
 		}
 		issue := rec.Status.SyncError
@@ -594,7 +605,9 @@ func BuildRolloutSummaryWithOptions(compiled CompiledCluster, records []ClusterN
 			DesiredGen:     rec.DesiredSpec.DesiredGen,
 			SeenGen:        rec.Status.SeenGen,
 			AppliedGen:     rec.Status.AppliedGen,
-			UpstreamsReady: fmt.Sprintf("%d/%d", readyUps, len(rec.DesiredSpec.Upstreams)),
+			UpstreamsReady: fmt.Sprintf("%d/%d", readyUps+len(readyStatic), len(rec.DesiredSpec.Upstreams)+len(rec.DesiredSpec.StaticUpstreams)),
+			StaticAssigned: len(rec.DesiredSpec.StaticUpstreams),
+			StaticReady:    len(readyStatic),
 			Phase:          phase,
 			Issue:          SanitizeMessage(issue),
 		})

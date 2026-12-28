@@ -324,6 +324,13 @@ func (r *RootIssuer) handleSigning(w http.ResponseWriter, req *http.Request) {
 	}
 	var result any
 	switch req.URL.Path {
+	case "/issuer/static":
+		var ns NodeSpec
+		if code, e := decodeJSONBody(w, req, MaxMeshStateFileSize, &ns); e != nil {
+			writeJSONError(w, code, "节点续期请求无效")
+			return
+		}
+		result, err = IssueStaticLease(r.MeshDir, ns)
 	case "/issuer/certificate":
 		result = keys.TLSCert
 	case "/issuer/handshake":

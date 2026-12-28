@@ -28,6 +28,10 @@ const meshHelp = `xrayctl mesh · 集群自动发现、协议编排与声明式�
   mesh token revoke --id 令牌编号 [--json]
   mesh join [--token-stdin | --file 文件] [--role 角色] [--name 编号] [--dry-run] [--json]
   mesh leave [--apply] [--force] [--json]
+  mesh static import --ref 版本标识 --file 私有链接文件 [--json]
+  mesh static key [--json]
+  mesh static bind --node 节点编号 --key 接收公钥 [--json]
+  mesh static retire --ref 版本标识 [--apply] [--json]
   mesh validate --file cluster.yaml [--nodes nodes.yaml] [--json]
   mesh diff (--file cluster.yaml | --from N --to N) [--json]
   mesh apply --file cluster.yaml [--dry-run] [--wait] [--timeout 2m] [--json]
@@ -139,6 +143,21 @@ func buildMeshFlagSet(subAction string, opts *meshCLIOptions) (*flag.FlagSet, bo
 		})
 	}
 	switch subAction {
+	case "static import", "static key", "static bind", "static retire":
+		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出结果")
+		if subAction == "static bind" {
+			fs.StringVar(&opts.node, "node", "", "目标入口节点编号")
+			fs.StringVar(&opts.name, "key", "", "入口的静态凭据接收公钥")
+		}
+		if subAction == "static import" || subAction == "static retire" {
+			fs.StringVar(&opts.id, "ref", "", "凭据版本标识")
+		}
+		if subAction == "static import" {
+			fs.StringVar(&opts.file, "file", "", "含一条 URI 的私有文件")
+		}
+		if subAction == "static retire" {
+			fs.BoolVar(&opts.apply, "apply", false, "确认供应商已停用此凭据，删除未被引用的本地副本")
+		}
 	case "init":
 		fs.StringVar(&opts.role, "role", mesh.RoleEntry, "控制机兼任的数据面角色: entry|exit|relay|none")
 		fs.StringVar(&opts.name, "name", "", "显式指定集群识别编号（如 HK01）")
@@ -254,6 +273,7 @@ func buildMeshFlagSet(subAction string, opts *meshCLIOptions) (*flag.FlagSet, bo
 		fs.StringVar(&opts.node, "node", "", "要吊销的节点编号")
 		fs.BoolVar(&opts.apply, "apply", false, "执行证书吊销并全网摘除，默认仅预览")
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出结果")
+	case "_static-check":
 	case "_agent":
 		fs.StringVar(&opts.socket, "issuer-socket", mesh.DefaultIssuerSocket, "按需根签发器 Unix Socket 路径")
 	case "_issuer":
@@ -282,7 +302,7 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 
 	// Resolve 1-level or 2-level mesh subcommand.
 	twoLevelParents := map[string]bool{
-		"token": true, "spec": true, "rollout": true, "node": true, "policy": true, "sub": true,
+		"token": true, "spec": true, "rollout": true, "node": true, "policy": true, "sub": true, "static": true,
 	}
 	subAction := args[0]
 	flagArgs := args[1:]
@@ -374,6 +394,9 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 	if rt.statePath == "" {
 		rt.statePath = defaultState
 	}
+	if subAction == "_static-check" {
+		return checkStaticStart(rt.statePath)
+	}
 	if !rt.skipPlatform && subAction != "_agent" {
 		if err := checkPlatform(); err != nil {
 			return err
@@ -391,6 +414,8 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 		defer unlock()
 	}
 	switch subAction {
+	case "static import", "static bind", "static key", "static retire":
+		return rt.cmdStatic(subAction, opts)
 	case "init":
 		return rt.cmdInit(opts)
 	case "token create":
@@ -1125,7 +1150,14 @@ func (rt meshRuntime) cmdJoin(opts meshCLIOptions) error {
 	if err != nil {
 		return err
 	}
-	csrPEM, err := mesh.CreateNodeCSR(priv, nodeID, opts.name, reqRole)
+	if err := ensureMeshUserAndDirs(meshDir); err != nil {
+		return err
+	}
+	key, err := mesh.StaticPublicKey(meshDir)
+	if err != nil {
+		return err
+	}
+	csrPEM, err := mesh.CreateNodeCSR(priv, nodeID, opts.name, reqRole, key)
 	if err != nil {
 		return err
 	}
@@ -1176,9 +1208,6 @@ func (rt meshRuntime) cmdJoin(opts meshCLIOptions) error {
 	}
 	if err := mesh.VerifyNodeSpecSignature(resp.Spec, resp.CACertPEM, now); err != nil {
 		return fmt.Errorf("控制机返回的初始 NodeSpec 未通过签名验证，已拒绝入群：%w", err)
-	}
-	if err := ensureMeshUserAndDirs(meshDir); err != nil {
-		return err
 	}
 	agentID := mesh.AgentIdentity{
 		ClusterID:     resp.ClusterID,
@@ -1298,18 +1327,23 @@ func (rt meshRuntime) dialControlPlane(ctx context.Context, ep mesh.ControlPlane
 // --- mesh leave (transactional, SEC-04) ---
 
 type leaveTransaction struct {
-	ClusterID          string    `json:"cluster_id"`
-	NodeID             string    `json:"node_id"`
-	NodeName           string    `json:"node_name"`
-	IsControlPlane     bool      `json:"is_control_plane"`
-	Forced             bool      `json:"forced,omitempty"`
-	StartedAt          time.Time `json:"started_at"`
-	UpdatedAt          time.Time `json:"updated_at"`
-	Stage              string    `json:"stage"` // backup_created | standalone_restored | units_removed | committed
-	BackupDir          string    `json:"backup_dir"`
-	PreLeaveRevision   string    `json:"pre_leave_revision,omitempty"`
-	StandaloneRevision string    `json:"standalone_revision,omitempty"`
-	LastError          string    `json:"last_error,omitempty"`
+	ClusterID          string               `json:"cluster_id"`
+	NodeID             string               `json:"node_id"`
+	NodeName           string               `json:"node_name"`
+	IsControlPlane     bool                 `json:"is_control_plane"`
+	Forced             bool                 `json:"forced,omitempty"`
+	StartedAt          time.Time            `json:"started_at"`
+	UpdatedAt          time.Time            `json:"updated_at"`
+	Stage              string               `json:"stage"` // backup_created | standalone_restored | units_removed | committed
+	BackupDir          string               `json:"backup_dir"`
+	PreLeaveRevision   string               `json:"pre_leave_revision,omitempty"`
+	StandaloneRevision string               `json:"standalone_revision,omitempty"`
+	LastError          string               `json:"last_error,omitempty"`
+	LeaveID            string               `json:"leave_id,omitempty"`
+	Drained            bool                 `json:"drained,omitempty"`
+	Reported           bool                 `json:"reported,omitempty"`
+	StaticTargets      []mesh.StaticTarget  `json:"static_targets,omitempty"`
+	StaticHolders      []mesh.StaticCleanup `json:"static_holders,omitempty"`
 }
 
 func leaveTxPath(statePath string) string {
@@ -1340,7 +1374,7 @@ func saveLeaveTx(statePath string, tx leaveTransaction) error {
 // a root-only 0700 backup directory (0600 files, strictly rejecting symlinks).
 func backupMeshStateForLeave(statePath, meshDir string, now time.Time) (string, error) {
 	backupDir := filepath.Join(filepath.Dir(statePath), fmt.Sprintf("mesh-leave-backup-%s", now.UTC().Format("20060102T150405Z")))
-	if err := os.MkdirAll(backupDir, 0700); err != nil {
+	if err := os.Mkdir(backupDir, 0700); err != nil {
 		return "", fmt.Errorf("创建退群备份目录失败，%w", err)
 	}
 	if err := os.Chmod(backupDir, 0700); err != nil {
@@ -1372,6 +1406,17 @@ func backupMeshStateForLeave(statePath, meshDir string, now time.Time) (string, 
 	for _, n := range revisions {
 		relFiles = append(relFiles, filepath.Join(specHistoryDir, fmt.Sprintf("%d.json", n)))
 	}
+	if trust, err := mesh.LoadRootTrust(meshDir); err != nil || !trust.IsControlPlane {
+		relFiles = []string{"local_policy.json", "sync_meta.json"}
+	} else if holders, err := mesh.StaticHolders(meshDir); err != nil {
+		return "", err
+	} else if len(holders) > 0 {
+		// These files may retain revoked client or shared exit credentials.
+		relFiles = slices.DeleteFunc(relFiles, func(rel string) bool {
+			return rel == "tombstones.json" || rel == filepath.Join("agent", "cluster_state.json") ||
+				rel == filepath.Join("agent", "status.json") || rel == filepath.Join("agent", "spec.json")
+		})
+	}
 	for _, rel := range relFiles {
 		src := filepath.Join(meshDir, rel)
 		data, err := mesh.ReadFileSafe(src, mesh.MaxMeshStateFileSize)
@@ -1390,6 +1435,25 @@ func backupMeshStateForLeave(statePath, meshDir string, now time.Time) (string, 
 		}
 	}
 	return backupDir, nil
+}
+
+func (rt meshRuntime) notifyLeave(id mesh.AgentIdentity, tx leaveTransaction, clean bool) error {
+	if len(id.ControlPlanes) == 0 {
+		return errors.New("缺少控制机地址")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	dial, cleanup, err := rt.dialControlPlane(ctx, id.ControlPlanes[0])
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	ag, err := mesh.NewNodeAgent(rt.meshDir(), dial)
+	if err != nil {
+		return err
+	}
+	defer ag.Close()
+	return ag.SendLeave(ctx, tx.LeaveID, tx.StaticTargets, clean)
 }
 
 func (rt meshRuntime) cmdLeave(opts meshCLIOptions) error {
@@ -1428,7 +1492,16 @@ func (rt meshRuntime) cmdLeave(opts meshCLIOptions) error {
 	}
 	var cpImpactedData []string
 	var activeMembers int
+	holders := existingTx.StaticHolders
+	agentSpec, _ := mesh.LoadAgentSpec(meshDir)
 	if id.IsControlPlane {
+		if !hasTx {
+			var err error
+			holders, err = mesh.StaticHolders(meshDir)
+			if err != nil {
+				return err
+			}
+		}
 		cpImpactedData = []string{
 			"集群 CA 私钥 (ca.key.json)",
 			"节点吊销列表 (revoked.json)",
@@ -1464,10 +1537,13 @@ func (rt meshRuntime) cmdLeave(opts meshCLIOptions) error {
 			"host":             localHost,
 			"is_control_plane": id.IsControlPlane,
 			"pending_retry":    hasTx,
+			"static_holders":   holders,
+			"static_targets":   agentSpec.StaticUpstreams,
 			"actions":          actions,
 		}
 		if id.IsControlPlane {
 			view["control_plane_warning"] = "控制机退群将停止全网控制面服务并清理本地控制面状态目录（关键凭据与状态将先自动备份至 0700 目录保留）"
+			view["static_exclusions"] = []string{"static-vault.json", mesh.StaticKeyFile, "agent/static-lease.json"}
 			view["impacted_data"] = cpImpactedData
 			view["active_member_nodes"] = activeMembers
 		}
@@ -1476,6 +1552,9 @@ func (rt meshRuntime) cmdLeave(opts meshCLIOptions) error {
 			return err
 		}
 		if id.IsControlPlane {
+			for _, h := range holders {
+				fmt.Fprintf(rt.stdout, "静态上游 · %s 曾分配凭据 %v，退群将撤销分发，供应商停用须另行确认。\n", h.Name, h.Pending)
+			}
 			_, err := fmt.Fprintf(rt.stdout, "预览 · 控制机退出集群 %s · 节点 %s (%s)\n警告：当前为集群控制机（尚有 %d 个活跃成员节点），退群将影响 CA 私钥、吊销列表、口令、cluster.yaml、Sub-Store 凭据与全网控制面；执行前会自动创建 0700 受控备份。添加 --apply 执行。\n",
 				id.ClusterID, id.NodeName, formatHostOrDash(localHost), activeMembers)
 			return err
@@ -1487,32 +1566,23 @@ func (rt meshRuntime) cmdLeave(opts meshCLIOptions) error {
 
 	now := time.Now().UTC()
 	var drainErr error
-	if !id.IsControlPlane && len(id.ControlPlanes) > 0 && (!hasTx || existingTx.Stage == "" || existingTx.Stage == "backup_created") {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		dial, cleanup, err := rt.dialControlPlane(ctx, id.ControlPlanes[0])
-		if err == nil {
-			if ag, agErr := mesh.NewNodeAgent(meshDir, dial); agErr == nil {
-				drainErr = ag.SendDraining(ctx)
-				ag.Close()
-			} else {
-				drainErr = agErr
-			}
-			cleanup()
-		} else {
-			drainErr = err
-		}
-		cancel()
-		if drainErr != nil && !opts.force {
-			return fmt.Errorf("无法向控制机发送 draining 下线通告（加 --force 可在控制机失联时跳过通告），%w", drainErr)
-		}
-	}
 
 	// Step 1: Initialize or resume leave transaction with controlled 0700/0600 backup.
 	var tx leaveTransaction
 	if hasTx && existingTx.BackupDir != "" {
 		tx = existingTx
+		if tx.NodeID != id.NodeID || tx.ClusterID != id.ClusterID || tx.IsControlPlane != id.IsControlPlane {
+			return errors.New("退群事务与当前集群身份不一致")
+		}
 		tx.Forced = tx.Forced || opts.force
 	} else {
+		leaveID := ""
+		if _, err := os.Lstat(filepath.Join(meshDir, mesh.StaticKeyFile)); err == nil && !id.IsControlPlane {
+			leaveID, err = randomUUIDv4()
+			if err != nil {
+				return err
+			}
+		}
 		backupDir, bErr := backupMeshStateForLeave(rt.statePath, meshDir, now)
 		if bErr != nil {
 			return fmt.Errorf("退群预备备份失败，已中止并保留完整集群状态：%w", bErr)
@@ -1528,6 +1598,9 @@ func (rt meshRuntime) cmdLeave(opts meshCLIOptions) error {
 			Stage:            "backup_created",
 			BackupDir:        backupDir,
 			PreLeaveRevision: curSel.Revision,
+			LeaveID:          leaveID,
+			StaticTargets:    agentSpec.StaticUpstreams,
+			StaticHolders:    holders,
 		}
 		if err := saveLeaveTx(rt.statePath, tx); err != nil {
 			return fmt.Errorf("持久化退群事务记录失败，已保留集群状态与备份 (%s)：%w", backupDir, err)
@@ -1556,6 +1629,24 @@ func (rt meshRuntime) cmdLeave(opts meshCLIOptions) error {
 			}))
 		}
 		return fmt.Errorf("退群未完成（已保留集群状态与备份 %s，排查后可重新执行 mesh leave --apply 重试）：%w", tx.BackupDir, stepErr)
+	}
+
+	if !tx.Drained && tx.Stage == "backup_created" {
+		if !id.IsControlPlane && (len(id.ControlPlanes) > 0 || tx.LeaveID != "") {
+			drainErr = rt.notifyLeave(id, tx, false)
+			if drainErr != nil && !tx.Forced {
+				return failLeave(fmt.Errorf("无法向控制机发送 draining 下线通告（失联时可加 --force），%w", drainErr), false, false, false, true)
+			}
+			tx.Drained = drainErr == nil
+		} else if id.IsControlPlane && len(holders) > 0 {
+			if err := rt.withdrawStaticBeforeLeave(trust, id, tx); err != nil {
+				return failLeave(err, false, false, false, true)
+			}
+			tx.Drained = true
+		}
+		if err := saveLeaveTx(rt.statePath, tx); err != nil {
+			return err
+		}
 	}
 
 	// Step 2: Restore standalone single-node configuration FIRST (keeping static upstreams,
@@ -1588,6 +1679,9 @@ func (rt meshRuntime) cmdLeave(opts meshCLIOptions) error {
 			meshUpstreamsSet: true,
 		})
 		if err != nil {
+			if hasClusterStatic(cur) && rt.dep.service.ctl != nil {
+				err = errors.Join(err, rt.dep.service.run("stop"))
+			}
 			return failLeave(fmt.Errorf("恢复单机独立代理配置失败：%w", err), false, false, false, true)
 		}
 		// Post-restore verification: re-read selection + revision and confirm zero mesh residue.
@@ -1625,6 +1719,10 @@ func (rt meshRuntime) cmdLeave(opts meshCLIOptions) error {
 		standaloneRestored = true
 	}
 
+	if err := purgeStaticHistory(rt.statePath, &tx); err != nil {
+		return failLeave(fmt.Errorf("清理历史授权失败，%w", err), true, false, true, true)
+	}
+
 	// Step 3: Stop, disable, remove, and verify removal of all cluster systemd units.
 	unitsRemoved := tx.Stage == "units_removed"
 	if !unitsRemoved {
@@ -1640,6 +1738,23 @@ func (rt meshRuntime) cmdLeave(opts meshCLIOptions) error {
 	}
 
 	// Step 4: Commit leave transaction — remove cluster state directory and restore 0700 permissions.
+	if !id.IsControlPlane {
+		for _, path := range []string{mesh.StaticLeasePath(meshDir), filepath.Join(meshDir, mesh.StaticKeyFile), filepath.Join(meshDir, "agent", "status.json"), filepath.Join(meshDir, "agent", "spec.json"), filepath.Join(meshDir, "tombstones.json")} {
+			if err := removeFile(path); err != nil {
+				return failLeave(err, true, true, true, false)
+			}
+		}
+		if tx.LeaveID != "" && tx.Drained && !tx.Reported {
+			drainErr = rt.notifyLeave(id, tx, true)
+			tx.Reported = drainErr == nil
+			if err := saveLeaveTx(rt.statePath, tx); err != nil {
+				return failLeave(err, true, true, true, false)
+			}
+		}
+		if err := removeLeaveBackup(rt.statePath, tx.BackupDir); err != nil {
+			return failLeave(err, true, true, true, false)
+		}
+	}
 	if err := os.RemoveAll(meshDir); err != nil {
 		return failLeave(fmt.Errorf("清理集群状态目录 %s 失败：%w", meshDir, err), true, true, true, false)
 	}
@@ -1655,14 +1770,15 @@ func (rt meshRuntime) cmdLeave(opts meshCLIOptions) error {
 	retainedBackup := ""
 	if id.IsControlPlane {
 		retainedBackup = tx.BackupDir
-	} else if tx.BackupDir != "" {
-		_ = os.RemoveAll(tx.BackupDir)
 	}
 
 	if opts.jsonOutput {
 		out := object{
 			"applied":              true,
 			"left_cluster":         id.ClusterID,
+			"controller_confirmed": tx.Drained,
+			"cleanup_reported":     tx.Reported,
+			"static_holders":       holders,
 			"node_name":            id.NodeName,
 			"host":                 localHost,
 			"forced":               opts.force,
@@ -1683,9 +1799,17 @@ func (rt meshRuntime) cmdLeave(opts meshCLIOptions) error {
 		return err
 	}
 	if retainedBackup != "" {
+		if len(holders) > 0 {
+			fmt.Fprintln(rt.stdout, "静态上游分发已关闭，远端清理和供应商停用须单独核实，备份不含静态凭据库。")
+		}
 		_, err := fmt.Fprintf(rt.stdout, "控制机已退出集群 %s · 节点 %s (%s)，本机已恢复单节点独立代理模式。\n关键集群数据已受控备份至 %s (0700)，请妥善归档或确认无须恢复后手动清理。\n",
 			id.ClusterID, id.NodeName, formatHostOrDash(localHost), retainedBackup)
 		return err
+	}
+	if !tx.Drained {
+		fmt.Fprintln(rt.stdout, "控制机撤权未确认，请在控制机按原节点身份补办吊销。")
+	} else if tx.LeaveID != "" && !tx.Reported {
+		fmt.Fprintln(rt.stdout, "本机清理已完成，控制机未确认收到清理回执。")
 	}
 	_, err := fmt.Fprintf(rt.stdout, "已退出集群 %s · 节点 %s (%s)，本机已恢复单节点独立代理模式。\n", id.ClusterID, id.NodeName, formatHostOrDash(localHost))
 	return err
@@ -1791,7 +1915,10 @@ func (rt meshRuntime) loadRolloutSummary() (mesh.RolloutSummary, error) {
 	if err != nil {
 		return mesh.RolloutSummary{}, err
 	}
-	return buildClusterRolloutSummary(meshDir, cpSrv.CompiledSnapshot(), mesh.ManagedRecords(st, revoked))
+	summary, err := buildClusterRolloutSummary(meshDir, cpSrv.CompiledSnapshot(), mesh.ManagedRecords(st, revoked))
+	cleanup, cleanupErr := mesh.StaticCleanupStatus(meshDir)
+	summary.StaticCleanup = cleanup
+	return summary, errors.Join(err, cleanupErr)
 }
 
 func writeCompiledPreview(out io.Writer, c mesh.CompiledCluster, hosts map[string]string) error {
@@ -1812,6 +1939,9 @@ func writeCompiledPreview(out io.Writer, c mesh.CompiledCluster, hosts map[strin
 			protos = []string{"none"}
 		}
 		ups := make([]string, 0, len(ns.Upstreams))
+		for _, u := range ns.StaticUpstreams {
+			ups = append(ups, "static/"+u.Name+"@"+u.SecretRef)
+		}
 		for _, u := range ns.Upstreams {
 			ups = append(ups, u.Name)
 		}
@@ -1893,6 +2023,16 @@ func (rt meshRuntime) cmdRolloutStatus(opts meshCLIOptions) error {
 
 func writeRolloutText(out io.Writer, s mesh.RolloutSummary) error {
 	var b strings.Builder
+	for _, c := range s.StaticCleanup {
+		status := "远端未确认"
+		if c.Reported {
+			status = "已收到业务清理回执"
+		}
+		fmt.Fprintf(&b, "静态上游 · %s 已撤权 · %s · 待供应商停用确认 %v\n", c.Name, status, c.Pending)
+		if len(c.SharedWith) != 0 {
+			fmt.Fprintf(&b, "  共享凭据待轮换 · 受影响入口 %s\n", strings.Join(c.SharedWith, ", "))
+		}
+	}
 	stateLabel := "未完全收敛"
 	if s.Converged {
 		stateLabel = "已全网收敛"
@@ -1903,6 +2043,9 @@ func writeRolloutText(out io.Writer, s mesh.RolloutSummary) error {
 		extra := ""
 		if n.Issue != "" {
 			extra = " · " + n.Issue
+		}
+		if n.StaticAssigned > 0 {
+			extra += fmt.Sprintf(" · 集群静态上游 %d/%d", n.StaticReady, n.StaticAssigned)
 		}
 		fmt.Fprintf(&b, "  %-6s %-15s %-4s %-5s %-8s proto=%-9s gen=%d/%d up=%-5s phase=%s%s\n",
 			n.NodeName, formatHostOrDash(n.Host), n.Region, n.Role, n.LeaseState, strings.Join(n.Protocols, ","), n.AppliedGen, n.DesiredGen, n.UpstreamsReady, n.Phase, extra)
@@ -2217,6 +2360,7 @@ func (rt meshRuntime) cmdNodeKick(opts meshCLIOptions) error {
 		rec = kicked
 		if kicked.NodeID != "" {
 			localCommitted = true
+			err = errors.Join(err, mesh.WithdrawStatic(meshDir, kicked.NodeID))
 		}
 		if err != nil {
 			return err
@@ -3045,6 +3189,7 @@ func (rt meshRuntime) cmdRevoke(opts meshCLIOptions) error {
 		rec = revoked
 		if revoked.NodeID != "" {
 			localCommitted = true
+			err = errors.Join(err, mesh.WithdrawStatic(meshDir, revoked.NodeID))
 		}
 		if err != nil {
 			return err
@@ -3220,8 +3365,36 @@ func (rt meshRuntime) cmdRunAgent(opts meshCLIOptions) error {
 	evLog := mesh.NewEventLog(filepath.Join(meshDir, "events.jsonl"))
 	consecutiveFailures := 0
 	lastErrKind := ""
+	var expiry *time.Timer
+	defer func() {
+		if expiry != nil {
+			expiry.Stop()
+		}
+	}()
+	scheduleExpiry := func() {
+		if expiry != nil {
+			expiry.Stop()
+		}
+		lease, err := mesh.LoadStaticLease(meshDir)
+		if err != nil {
+			return
+		}
+		// Wake the privileged reconciler even if the next heartbeat stalls.
+		// It independently checks the current, signed lease before acting.
+		expiry = time.AfterFunc(time.Until(time.Unix(lease.Until, 0)), func() {
+			if ctx.Err() == nil {
+				if err := mesh.TouchSyncTrigger(meshDir, "static-lease-deadline"); err != nil {
+					fmt.Fprintln(os.Stderr, "静态授权到期通知失败，等待定时协调")
+				}
+			}
+		})
+	}
+	scheduleExpiry()
 	runAgentStep := func() {
 		changed, renewed, stepErr := agent.Step(ctx)
+		if stepErr == nil {
+			scheduleExpiry()
+		}
 		if changed {
 			refreshInterval()
 		}

@@ -51,8 +51,12 @@ func (m service) expectedUnit(s selection) (string, error) {
 		return "", nil
 	}
 	version := s.version()
+	unit := unitText
+	if s.Static {
+		unit = strings.Replace(unit, "ExecStart=", "ExecStartPre=+"+xrayctlBinPath+" mesh _static-check\nExecStart=", 1)
+	}
 	if version == core.Version {
-		return unitText, nil
+		return unit, nil
 	}
 	if m.verifyPrevious == nil {
 		return "", errors.New("无法验证原核心")
@@ -60,7 +64,7 @@ func (m service) expectedUnit(s selection) (string, error) {
 	if err := m.verifyPrevious(version); err != nil {
 		return "", err
 	}
-	return strings.Replace(unitText, corePath, corePrefix+version, 1), nil
+	return strings.Replace(unit, corePath, corePrefix+version, 1), nil
 }
 
 func (m service) inspect() (serviceState, error) {
@@ -274,8 +278,19 @@ func (m service) activate(dir string, prior serviceState, next selection, b bund
 			return err
 		}
 	}
+	expected, err := m.expectedUnit(next)
+	if err != nil {
+		return err
+	}
+	if prior.loaded {
+		current, err := managedFile(m.unit)
+		if err != nil {
+			return err
+		}
+		upgrade = upgrade || current != expected
+	}
 	if !prior.loaded || upgrade {
-		if err = saveMode(m.unit, []byte(unitText), 0644); err != nil {
+		if err = saveMode(m.unit, []byte(expected), 0644); err != nil {
 			return err
 		}
 		if err = m.label(m.unit); err != nil {
@@ -448,7 +463,7 @@ func revisionConfig(dir string, s selection) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if s.Port != n.Port || s.UDPPort != n.udpPort() || s.SNI != n.SNI || s.Zone != n.Zone {
+	if s.Port != n.Port || s.UDPPort != n.udpPort() || s.SNI != n.SNI || s.Zone != n.Zone || s.Static != hasClusterStatic(n) {
 		return "", errors.New("修订与选参状态不一致")
 	}
 	b, err := n.render()

@@ -176,7 +176,7 @@ func VerifyCACertHash(cert *x509.Certificate, expected string) error {
 }
 
 // CreateNodeCSR builds a signed PKCS#10 CSR for a node.
-func CreateNodeCSR(priv ed25519.PrivateKey, nodeID, nodeName, role string) (string, error) {
+func CreateNodeCSR(priv ed25519.PrivateKey, nodeID, nodeName, role string, staticKey ...string) (string, error) {
 	tmpl := &x509.CertificateRequest{
 		Subject: pkix.Name{
 			CommonName:         nodeID,
@@ -184,11 +184,31 @@ func CreateNodeCSR(priv ed25519.PrivateKey, nodeID, nodeName, role string) (stri
 			OrganizationalUnit: []string{"role:" + role, "name:" + nodeName},
 		},
 	}
+	if len(staticKey) > 0 {
+		tmpl.Subject.SerialNumber = "static-v1:" + staticKey[0]
+	}
 	der, err := x509.CreateCertificateRequest(rand.Reader, tmpl, priv)
 	if err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der}))), nil
+}
+
+// Read only after ParseAndVerifyCSR has authenticated the request.
+func csrStaticKey(req string) string {
+	block, _ := pem.Decode([]byte(req))
+	if block == nil {
+		return ""
+	}
+	csr, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		return ""
+	}
+	key, ok := strings.CutPrefix(csr.Subject.SerialNumber, "static-v1:")
+	if !ok {
+		return ""
+	}
+	return key
 }
 
 // ParseAndVerifyCSR parses a PEM CSR, checks its signature, and returns the

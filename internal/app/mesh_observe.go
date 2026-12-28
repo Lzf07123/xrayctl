@@ -90,6 +90,10 @@ func (rt meshRuntime) observeCluster() (clusterView, error) {
 	view.RolloutSummary = mesh.BuildRolloutSummaryWithOptions(compiled, records, meta, mesh.RolloutSummaryOptions{
 		RemoteSubStoreRequired: mesh.IsRemoteSubStoreConfigured(dir, compiled.SubStore), SubMetaErr: metaErr,
 	})
+	view.RolloutSummary.StaticCleanup, err = mesh.StaticCleanupStatus(dir)
+	if err != nil {
+		return clusterView{}, err
+	}
 	view.collectAlerts(meta, metaErr)
 	return view, nil
 }

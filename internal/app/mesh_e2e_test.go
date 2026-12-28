@@ -931,6 +931,214 @@ func TestMeshSpecHistoryAndRecovery(t *testing.T) {
 	}
 }
 
+func TestClusterStaticControllerEntryLifecycle(t *testing.T) {
+	rt, manager, _ := newMockMeshRuntime(t, "203.0.113.10", "HK")
+	run := func(args ...string) string {
+		t.Helper()
+		out, err := runMeshCapture(t, rt, "", args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(out, "synthetic-password") {
+			t.Fatal("private upstream escaped into command output")
+		}
+		return out
+	}
+	run("init", "--role", "entry")
+	base, err := load(rt.statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base.Static = true
+	manager.previousUnit, err = rt.dep.service.expectedUnit(base)
+	if err != nil || !strings.Contains(manager.previousUnit, "mesh _static-check") {
+		t.Fatal("static unit is missing its startup guard")
+	}
+	dir := t.TempDir()
+	secret := filepath.Join(dir, "upstream")
+	if err := os.WriteFile(secret, []byte("socks5://test:synthetic-password@1.1.1.1:1080"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	run("static", "import", "--ref", "us-v1", "--file", secret, "--json")
+	file := filepath.Join(dir, "cluster.yaml")
+	const declaration = `apiVersion: xrayctl/v1
+kind: ClusterSpec
+staticUpstreams:
+  - {name: US-ISP, protocol: socks5, secretRef: us-v1}
+subscriptions:
+  - name: only
+    format: uri
+    routes:
+      - kind: static
+        entry: {nodes: [HK01], protocol: vless}
+        upstreams: [US-ISP]
+`
+	if err := os.WriteFile(file, []byte(declaration), 0600); err != nil {
+		t.Fatal(err)
+	}
+	run("apply", "--file", file, "--dry-run", "--json")
+	run("apply", "--file", file, "--json")
+	s, err := load(rt.statePath)
+	if err != nil || !s.Static || s.Revision == base.Revision {
+		t.Fatalf("controller entry failed to apply, %v", err)
+	}
+	if err := checkStaticStart(rt.statePath); err != nil {
+		t.Fatal(err)
+	}
+	n, err := readNode(filepath.Dir(rt.statePath), s.Revision)
+	if err != nil || n.directMode() != directOff || len(n.paths()) != 1 || len(n.Upstreams) != 1 || !n.Upstreams[0].isClusterStatic() {
+		t.Fatal("expected one isolated static route")
+	}
+	if _, err := n.editUpstream("upstream detach", "US-ISP", ""); err == nil {
+		t.Fatal("allowed converting a cluster credential to local")
+	}
+	starts := manager.starts
+	run("apply", "--file", file)
+	if starts != manager.starts {
+		t.Fatal("unchanged assignment restarted the service")
+	}
+	run("leave", "--apply", "--json")
+	after, err := load(rt.statePath)
+	if err != nil || after.Static || after.Previous == s.Revision {
+		t.Fatal("leave preserved an active static assignment or rollback pointer")
+	}
+	standalone, err := readNode(filepath.Dir(rt.statePath), after.Revision)
+	if err != nil || hasClusterStatic(standalone) || standalone.directMode() != directOff {
+		t.Fatal("leave restored direct egress or kept a static upstream")
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(rt.statePath), "revisions", s.Revision)); !os.IsNotExist(err) {
+		t.Fatal("leave retained a revision containing the third-party credential")
+	}
+}
+
+func TestStaticWorkerDeliveryAndRetirement(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cp, _, _ := newMockMeshRuntime(t, "203.0.113.10", "HK")
+	if _, err := runMeshCapture(t, cp, "", "init", "--role", "none"); err != nil {
+		t.Fatal(err)
+	}
+	dir := cp.meshDir()
+	id, err := mesh.LoadAgentIdentity(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(t.TempDir(), "issuer.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		_ = mesh.ServeIssuerUnixSocket(ctx, socket, listener, &mesh.RootIssuer{MeshDir: dir}, 0)
+	}()
+	srv, err := mesh.NewAgentControlPlane(dir, mesh.NewUnixSocketIssuerClient(socket), id.CACertPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := mesh.ListenAndServeControlPlane(ctx, 0, "", "", id.CACertPEM, srv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp4", ln.Addr().String())
+	}
+	tokenJSON, err := runMeshCapture(t, cp, "", "token", "create", "--role", "entry", "--uses", "2", "--json")
+	var token struct {
+		Value string `json:"join_token"`
+	}
+	if err != nil || json.Unmarshal([]byte(tokenJSON), &token) != nil || token.Value == "" {
+		t.Fatal("cannot create test membership")
+	}
+	join := func(host, tag string) meshRuntime {
+		t.Helper()
+		rt, mgr, _ := newMockMeshRuntime(t, host, tag)
+		rt.dialOverride = func(mesh.ControlPlaneEndpoint) (mesh.DialFunc, func(), error) { return dial, func() {}, nil }
+		if _, err := runMeshCapture(t, rt, token.Value+"\n", "join", "--token-stdin", "--role", "entry"); err != nil {
+			t.Fatal(err)
+		}
+		s, err := load(rt.statePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Static = true
+		mgr.previousUnit, err = rt.dep.service.expectedUnit(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rt
+	}
+	sg := join("203.0.113.11", "SG")
+	tw := join("203.0.113.12", "TW")
+	secret := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(secret, []byte("https://test:synthetic-password@1.1.1.1:443"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runMeshCapture(t, cp, "", "static", "import", "--ref", "test-v1", "--file", secret); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "cluster.yaml")
+	const spec = `apiVersion: xrayctl/v1
+kind: ClusterSpec
+staticUpstreams:
+  - {name: ISP, protocol: https, secretRef: test-v1}
+subscriptions:
+  - name: static-only
+    format: uri
+    routes:
+      - kind: static
+        entry: {nodes: [SG01, TW01], protocol: vless}
+        upstreams: [ISP]
+`
+	if err := os.WriteFile(file, []byte(spec), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runMeshCapture(t, cp, "", "apply", "--file", file); err != nil {
+		t.Fatal(err)
+	}
+	for _, rt := range []meshRuntime{sg, tw} {
+		ag, err := mesh.NewNodeAgent(rt.meshDir(), dial)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ag.Close()
+		if _, _, err := ag.Step(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := rt.dep.reconcileMeshNode(rt.statePath, true, true, nil); err != nil || res.Phase != mesh.PhaseConverged || res.DirectAllowed {
+			t.Fatalf("static worker failed to converge, phase=%s, err=%v", res.Phase, err)
+		}
+		if _, _, err := ag.Step(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkStaticStart(rt.statePath); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := runMeshCapture(t, sg, "", "leave", "--apply"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runMeshCapture(t, cp, "", "node", "kick", "TW01", "--apply"); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := mesh.StaticCleanupStatus(dir)
+	if err != nil || len(rows) != 2 || rows[0].Name != "SG01" || !rows[0].Reported || rows[1].Reported || len(rows[1].Pending) != 1 {
+		t.Fatalf("cleanup confirmation did not distinguish leave from kick, err=%v rows=%+v", err, rows)
+	}
+	// Simulate the kicked worker losing its lease while offline. No valid new
+	// target or controller contact is needed to remove the business credentials.
+	if err := os.Remove(mesh.StaticLeasePath(tw.meshDir())); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkStaticStart(tw.statePath); err == nil {
+		t.Fatal("permitted startup without a lease")
+	}
+	if res, err := tw.dep.reconcileMeshNode(tw.statePath, true, false, nil); err != nil || res.DirectAllowed || res.EgressMode != mesh.EgressBlocked {
+		t.Fatalf("offline cleanup failed, mode=%s err=%v", res.EgressMode, err)
+	}
+}
+
 func TestMeshCompletion3LevelAndDynamic(t *testing.T) {
 	cpRT, _, _ := newMockMeshRuntime(t, "203.0.113.10", "HK")
 	if _, err := runMeshCapture(t, cpRT, "", "init", "--role", "entry"); err != nil {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -167,10 +168,14 @@ func (d deployment) prepareTargetNode(dir string, old selection, prior serviceSt
 		}
 	}
 	if r.clearMesh {
+		n.StaticBlocked = current.Mesh != nil && current.Mesh.StaticDirectGuard
 		n.Mesh = nil
 	} else if r.meshConfig != nil {
+		n.StaticBlocked = false
 		cp := *r.meshConfig
 		n.Mesh = &cp
+	} else if r.allowDirect && n.Mesh == nil {
+		n.StaticBlocked = false
 	}
 	clearUpstreams := r.edit == "upstream clear"
 	if prune || clearUpstreams || r.upstreamName != "" || r.meshUpstreamsSet {
@@ -182,7 +187,7 @@ func (d deployment) prepareTargetNode(dir string, old selection, prior serviceSt
 			n.Upstreams, err = sortedUpstreams(slices.Clone(r.meshUpstreams))
 		} else if clearUpstreams {
 			if r.includeManaged {
-				n.Upstreams = nil
+				n.Upstreams = slices.DeleteFunc(slices.Clone(current.Upstreams), func(up upstream) bool { return !up.isClusterStatic() })
 			} else {
 				// Preserve cluster-managed upstreams by default; only remove static upstreams.
 				var kept []upstream
@@ -206,7 +211,7 @@ func (d deployment) prepareTargetNode(dir string, old selection, prior serviceSt
 		return empty, nil, errors.New("--no-direct 需要至少一个上游，不能关闭唯一出口")
 	}
 	n.AllowDirect = len(n.Upstreams) > 0 && !r.noDirect && (n.AllowDirect || r.allowDirect)
-	if n.Mesh != nil && (n.Mesh.NoProxy || n.Mesh.DenyDirect) {
+	if n.StaticBlocked || n.Mesh != nil && (n.Mesh.NoProxy || n.Mesh.DenyDirect || n.Mesh.StaticDirectGuard) {
 		n.AllowDirect = false
 	}
 	if r.noDirect && n.directMode() != directOff {
@@ -266,11 +271,29 @@ func (d deployment) resolveEndpoint(old selection, prior serviceState, owned int
 				}
 			}
 		}
+		if hasClusterStatic(*n) {
+			n.Links = maps.Clone(n.Links)
+			for _, up := range n.Upstreams {
+				if !up.isClusterStatic() {
+					continue
+				}
+				for _, proto := range []string{vless, hy2} {
+					key := linkKey(proto, up.Name)
+					delete(r.restoredLinks, key)
+					if !slices.ContainsFunc(current.Upstreams, func(old upstream) bool {
+						return old.isClusterStatic() && old.Name == up.Name && old.StaticGrant == up.StaticGrant && old.permits(proto)
+					}) {
+						delete(n.Links, key)
+					}
+				}
+			}
+		}
 		if err = n.prepareLinks(*r); err != nil {
 			return selection{}, nil, err
 		}
 	}
 	s.UDPPort = n.udpPort()
+	s.Static = hasClusterStatic(*n)
 	if n.Hy2 != nil {
 		if n.Hy2.Cert != "" || !r.dry {
 			if _, err := n.Hy2.checkCertificate(); err != nil {
@@ -328,6 +351,11 @@ func (d deployment) up(r request) (node, error) {
 		return empty, e
 	}
 	defer unlock()
+	if !r.clearMesh {
+		if err := checkLeavePending(r.path); err != nil {
+			return empty, err
+		}
+	}
 	old, e := load(r.path)
 	if e != nil {
 		return empty, e
@@ -380,6 +408,9 @@ func (d deployment) up(r request) (node, error) {
 			e = writePlan(r.preview, r.jsonPlan, prior, old, current, n, changes, report)
 		}
 		return n, e
+	}
+	if e = validateStaticDeployment(r.path, n); e != nil {
+		return empty, e
 	}
 	if n.UUID == "" {
 		id, e := newIdentity()

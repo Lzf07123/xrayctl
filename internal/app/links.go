@@ -35,6 +35,9 @@ func (n node) paths() []route {
 			continue
 		}
 		for _, up := range n.Upstreams {
+			if !up.permits(protocol) {
+				continue
+			}
 			paths = append(paths, route{protocol, up.Name, up.protocol()})
 		}
 		if n.directMode() != directOff {
@@ -176,7 +179,7 @@ func (n *node) prepareLinks(r request) error {
 		return nil
 	}
 	paths := n.paths()
-	if len(paths) == 0 && n.Mesh != nil && (n.Mesh.NoProxy || n.Mesh.DenyDirect) {
+	if len(paths) == 0 && n.directMode() == directOff {
 		n.Links = nil
 		return nil
 	}

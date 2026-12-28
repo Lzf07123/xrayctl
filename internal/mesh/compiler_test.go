@@ -7,6 +7,86 @@ import (
 	"time"
 )
 
+func TestStaticOnlySubscription(t *testing.T) {
+	const raw = `apiVersion: xrayctl/v1
+kind: ClusterSpec
+staticUpstreams:
+  - {name: US-ISP, protocol: socks5, secretRef: us-v3}
+  - {name: JP-ISP, protocol: https, secretRef: jp-v1}
+subscriptions:
+  - name: static-only
+    format: uri
+    routes:
+      - kind: static
+        entry: {nodes: [HK01, SG01], protocol: vless}
+        upstreams: [US-ISP]
+      - kind: static
+        entry: {nodes: [SG01], protocols: [vless, hy2]}
+        upstreams: [JP-ISP]
+`
+	for _, invalid := range []string{
+		strings.Replace(raw, "nodes: [HK01, SG01]", "regions: [HK]", 1),
+		strings.Replace(raw, "[US-ISP]", "[missing]", 1),
+		strings.Replace(raw, "us-v3", "../secret", 1),
+		strings.Replace(raw, "kind: static", "kind: static\n        includeStatic: [US-ISP]", 1),
+	} {
+		if _, err := ParseClusterSpec([]byte(invalid)); err == nil {
+			t.Fatal("accepted invalid static assignment")
+		}
+	}
+	spec, err := ParseClusterSpec([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	records := []ClusterNodeRecord{
+		{NodeID: "node-hk", NodeName: "HK01", Role: RoleEntry, LeaseState: LeaseReady},
+		{NodeID: "node-sg", NodeName: "SG01", Role: RoleEntry, LeaseState: LeaseReady},
+	}
+	c, err := Compile(spec, "cluster", records, nil, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hk, sg := c.NodeSpecs["node-hk"], c.NodeSpecs["node-sg"]
+	sub := c.Subscriptions["static-only"]
+	if len(hk.StaticUpstreams) != 1 || len(sg.StaticUpstreams) != 2 || len(sub.DesiredRoutes) != 4 ||
+		hk.AllowDirect || sg.AllowDirect || hk.Hy2.Enabled || !sg.Hy2.Enabled {
+		t.Fatal("incorrect static-only fanout, protocols or direct policy")
+	}
+	if us, ok := sg.StaticTarget("US-ISP"); !ok || us.Hy2 || !us.VLESS {
+		t.Fatal("cross-route protocol grant")
+	}
+	for _, want := range sub.DesiredRoutes {
+		k := want.Key
+		i := 0
+		if k.EntryNodeID == sg.NodeID {
+			i = 1
+		}
+		rec := &records[i]
+		rec.Status.PublishedRoutes = append(rec.Status.PublishedRoutes, PublishedRoute{
+			EntryNodeID: rec.NodeID, EntryProtocol: k.EntryProtocol, ExitKey: k.ExitKey, ExitKind: ClusterStatic,
+			ExitProtocol: k.ExitProtocol, StaticRef: want.StaticRef, StaticGrant: want.StaticGrant,
+			Host: "entry.example.com", Port: 443, UUID: want.Label, Auth: want.Label, DisplayName: want.Label,
+		})
+	}
+	agg, err := AggregateSubscription(sub, records)
+	if err != nil || len(agg.Routes) != 4 || strings.Contains(string(agg.Content), "us-v3") {
+		t.Fatalf("static subscription aggregation failed, routes=%d err=%v", len(agg.Routes), err)
+	}
+	records[0].Status.PublishedRoutes[0].StaticRef = "us-v2"
+	agg, err = AggregateSubscription(sub, records)
+	if err != nil || len(agg.Routes) != 3 || len(agg.MissingRoutes) != 1 {
+		t.Fatal("published a stale credential version")
+	}
+	records[0].DesiredSpec = hk
+	records[0].LeaseState = LeaseOffline
+	st := ClusterState{ClusterID: "cluster", Nodes: map[string]ClusterNodeRecord{hk.NodeID: records[0], sg.NodeID: records[1]}}
+	spec.Subscriptions[0].Enabled = boolPtr(false)
+	removed, err := CompileState(spec, st, nil, 2)
+	if err != nil || !removed.NodeSpecs[hk.NodeID].StaticDirectGuard || removed.NodeSpecs[hk.NodeID].AllowDirect {
+		t.Fatalf("offline withdrawal lost direct deny policy, %v", err)
+	}
+}
+
 func TestClusterSpecStrictValidation(t *testing.T) {
 	duplicateRegion := strings.Replace(ClusterExampleYAML, "HK: entry", "HK: entry\n    hk: exit", 1)
 	if _, err := ParseClusterSpec([]byte(duplicateRegion)); err == nil || !strings.Contains(err.Error(), "归一化后重复") {

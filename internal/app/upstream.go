@@ -23,6 +23,10 @@ import (
 
 // Store only the connection parameters, never the source file or its fragment.
 type upstream struct {
+	StaticGrant                uint64 `json:",omitempty"`
+	StaticRef                  string `json:",omitempty"`
+	StaticVLESS                bool   `json:",omitempty"`
+	StaticHy2                  bool   `json:",omitempty"`
 	Name, Host                 string
 	Port                       int
 	UUID, SNI, Public, ShortID string
@@ -39,7 +43,28 @@ type upstream struct {
 	ResolvedIP                 string `json:",omitempty"` // Pinned public IPv4 for domain-based mesh upstreams (SEC-10)
 }
 
-func (up upstream) isManaged() bool { return up.Source == "mesh" }
+func (up upstream) isClusterStatic() bool { return up.Source == mesh.ClusterStatic }
+func (up upstream) isManaged() bool       { return up.Source == "mesh" || up.isClusterStatic() }
+
+func (up upstream) permits(protocol string) bool {
+	return !up.isClusterStatic() || protocol == vless && up.StaticVLESS || protocol == hy2 && up.StaticHy2
+}
+
+func (up upstream) staticProtocol() string {
+	if up.protocol() == socks {
+		return "socks5"
+	}
+	return up.displayProtocol()
+}
+
+func (up upstream) staticTarget() mesh.StaticTarget {
+	return mesh.StaticTarget{
+		StaticDefinition: mesh.StaticDefinition{Name: up.Name, Protocol: up.staticProtocol(), SecretRef: up.StaticRef},
+		Grant:            up.StaticGrant,
+		VLESS:            up.StaticVLESS,
+		Hy2:              up.StaticHy2,
+	}
+}
 
 // dialAddress returns the pinned public IPv4 address for domain-based managed
 // upstreams so Xray-core never re-resolves DNS to private/internal IPs at runtime.
@@ -51,6 +76,9 @@ func (up upstream) dialAddress() string {
 }
 
 func (up upstream) sourceKind() string {
+	if up.isClusterStatic() {
+		return mesh.ClusterStatic
+	}
 	if up.isManaged() {
 		return "mesh"
 	}
@@ -170,6 +198,9 @@ func (n node) editUpstream(action, name, path string) ([]upstream, error) {
 	if action != "upstream add" && index < 0 {
 		return nil, errors.New("没有该上游，请用 upstream list 查看名称")
 	}
+	if index >= 0 && n.Upstreams[index].isClusterStatic() {
+		return nil, errors.New("集群静态上游只能通过控制机修改或撤销")
+	}
 	if index >= 0 && n.Upstreams[index].isManaged() && (action == "upstream update" || action == "upstream remove") {
 		peerRef := n.Upstreams[index].PeerName
 		if peerRef == "" {
@@ -248,7 +279,7 @@ func (d deployment) failedUpstreams(version string, n node) ([]string, error) {
 	}
 	var removed []string
 	for _, up := range n.Upstreams {
-		if failures[up.Name] != 2 {
+		if up.isClusterStatic() || failures[up.Name] != 2 {
 			continue
 		}
 		if up.isProxy() {
@@ -297,7 +328,7 @@ func (n node) hasUpstream(name string) bool {
 }
 
 func (n node) directMode() string {
-	if n.Mesh != nil && (n.Mesh.NoProxy || n.Mesh.DenyDirect) {
+	if n.StaticBlocked || n.Mesh != nil && (n.Mesh.NoProxy || n.Mesh.DenyDirect || n.Mesh.StaticDirectGuard) {
 		return directOff
 	}
 	if len(n.Upstreams) == 0 {
@@ -588,7 +619,7 @@ func probeUpstream(ctx context.Context, up upstream) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	conn, err := dialValidatedUpstream(ctx, up.Host, up.Port, false)
+	conn, err := dialValidatedUpstream(ctx, up.dialAddress(), up.Port, false)
 	if err != nil {
 		return fmt.Errorf("上游 %s TCP 连接失败，%w", up.Name, err)
 	}

@@ -162,6 +162,9 @@ func (rt meshRuntime) applyDeclaration(t mesh.RootTrust, id mesh.AgentIdentity, 
 		return out, err
 	}
 	defer release()
+	if err := checkLeavePending(rt.statePath); err != nil {
+		return out, err
+	}
 	// A sync may have advanced the accepted generation while we waited.
 	freshTrust, err := controlTrust(dir)
 	if err != nil {
@@ -182,6 +185,17 @@ func (rt meshRuntime) applyDeclaration(t mesh.RootTrust, id mesh.AgentIdentity, 
 		}
 		if stored.Digest != p.next.Digest {
 			return out, errors.New("回滚来源已变化")
+		}
+		for nodeID, ns := range p.after.NodeSpecs {
+			if len(ns.StaticUpstreams) > 0 && stored.Nodes[nodeID].Name != ns.NodeName {
+				return out, errors.New("历史静态上游授权与当前节点身份不符，请通过 mesh apply 重新授权")
+			}
+			for _, target := range ns.StaticUpstreams {
+				active, ok := p.state.Nodes[nodeID].DesiredSpec.StaticTarget(target.Name)
+				if !ok || active.SecretRef != target.SecretRef || active.Grant != target.Grant {
+					return out, errors.New("历史静态上游授权已撤销或轮换，请通过 mesh apply 重新授权")
+				}
+			}
 		}
 	}
 	// A missing, stale or invalid local signed spec must also be repaired.

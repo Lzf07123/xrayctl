@@ -263,6 +263,26 @@ func meshSubcommands() []cmdSpec {
 				{Name: "json", Desc: "以 JSON 输出本机策略", Kind: compBool},
 			}},
 		}},
+		{Name: "static", Desc: "管理集群静态上游凭据", Subcmds: []cmdSpec{
+			{Name: "import", Desc: "导入版本化私有链接", Flags: []flagSpec{
+				{Name: "ref", Desc: "凭据版本", Kind: compString},
+				{Name: "file", Desc: "私有链接文件", Kind: compFile},
+				{Name: "json", Desc: "以 JSON 输出导入结果", Kind: compBool},
+			}},
+			{Name: "key", Desc: "查看本机静态上游接收公钥", Flags: []flagSpec{
+				{Name: "json", Desc: "以 JSON 输出公钥", Kind: compBool},
+			}},
+			{Name: "bind", Desc: "为升级节点绑定接收公钥", Flags: []flagSpec{
+				{Name: "node", Desc: "节点编号", Kind: compDynamic, Dynamic: "mesh-node"},
+				{Name: "key", Desc: "接收公钥", Kind: compString},
+				{Name: "json", Desc: "以 JSON 输出绑定结果", Kind: compBool},
+			}},
+			{Name: "retire", Desc: "登记供应商停用旧版本", Flags: []flagSpec{
+				{Name: "ref", Desc: "凭据版本", Kind: compString},
+				{Name: "apply", Desc: "确认已停用并移除副本", Kind: compBool},
+				{Name: "json", Desc: "以 JSON 输出登记结果", Kind: compBool},
+			}},
+		}},
 		{Name: "sub", Desc: "管理外部 Sub-Store 私有凭据与无损推送", Subcmds: []cmdSpec{
 			{Name: "set", Desc: "安全导入 0600 substore.secret.yaml 凭据", Flags: []flagSpec{
 				{Name: "file", Desc: "0600 私有凭据文件路径", Kind: compFile},

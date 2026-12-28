@@ -270,6 +270,15 @@ func (d deployment) resolve(path string, t transaction) error {
 	}
 	if !done && !t.Preparing {
 		if t.serviceChange() {
+			if t.Old.Static {
+				n, readErr := readNode(filepath.Dir(path), t.Old.Revision)
+				if readErr != nil {
+					return readErr
+				}
+				if validateStaticDeployment(path, n) != nil {
+					t.Active = false
+				}
+			}
 			err = d.service.restore(filepath.Dir(path), t)
 		}
 		restoreFailed := err != nil

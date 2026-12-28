@@ -78,9 +78,26 @@ func ManagedRecords(st ClusterState, revoked []string) []ClusterNodeRecord {
 }
 
 func CompileState(spec ClusterSpec, st ClusterState, revoked []string, gen uint64) (CompiledCluster, error) {
-	c, err := CompileWithRevoked(spec, st.ClusterID, ManagedRecords(st, revoked), st.ControlPlanes, gen, revoked)
+	records := ManagedRecords(st, revoked)
+	c, err := CompileWithRevoked(spec, st.ClusterID, records, st.ControlPlanes, gen, revoked)
 	if err != nil {
 		return CompiledCluster{}, err
+	}
+	// Persist static grant changes while a member is offline. Never put it into
+	// the live exit pool or publish its routes until the heartbeat resumes.
+	for _, rec := range records {
+		if rec.LeaseState != LeaseOffline || len(spec.StaticUpstreams) == 0 && len(rec.DesiredSpec.StaticUpstreams) == 0 {
+			continue
+		}
+		rec.LeaseState = LeaseReady
+		offline, err := CompileWithRevoked(spec, st.ClusterID, []ClusterNodeRecord{rec}, st.ControlPlanes, gen, revoked)
+		if err != nil {
+			return CompiledCluster{}, err
+		}
+		ns := offline.NodeSpecs[rec.NodeID]
+		if len(ns.StaticUpstreams) != 0 || len(rec.DesiredSpec.StaticUpstreams) != 0 {
+			c.NodeSpecs[rec.NodeID] = ns
+		}
 	}
 	// A heartbeat or refreshed endpoint can change a target without an
 	// explicit policy edit. Never sign two contents at the same generation.

@@ -11,6 +11,108 @@ import (
 	"time"
 )
 
+func TestStaticLeaseRecipientAndWithdrawal(t *testing.T) {
+	dir, worker, other := t.TempDir(), t.TempDir(), t.TempDir()
+	ca, err := GenerateClusterCA()
+	if err != nil {
+		t.Fatal(err)
+	}
+	setupControlKeys(t, dir, ca)
+	if err := InitRevokedStore(filepath.Join(dir, "revoked.json")); err != nil {
+		t.Fatal(err)
+	}
+	keys, err := LoadControlKeys(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := StaticPublicKey(worker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := BindStaticKey(dir, "node-sg", "SG01", pub); err != nil {
+		t.Fatal(err)
+	}
+	const value = "synthetic-test-value"
+	if err := ImportStatic(dir, "us-v1", "socks5", value, []byte(value)); err != nil {
+		t.Fatal(err)
+	}
+	if err := ImportStatic(dir, "us-v1", "socks5", "changed", []byte("changed")); err == nil {
+		t.Fatal("overwrote an immutable version")
+	}
+	d := StaticDefinition{Name: "US", Protocol: "socks5", SecretRef: "us-v1"}
+	spec := ClusterSpec{
+		APIVersion: APIVersion, Kind: KindClusterSpec, StaticUpstreams: []StaticDefinition{d},
+		Subscriptions: []SubscriptionSpec{{Name: "only", Routes: []RouteRule{{
+			Kind: "static", Entry: SelectorSpec{Nodes: []string{"SG01"}, Protocol: ProtoVLESS}, Upstreams: []string{d.Name},
+		}}}},
+	}
+	rec := ClusterNodeRecord{NodeID: "node-sg", NodeName: "SG01", Role: RoleEntry, LeaseState: LeaseReady}
+	st := ClusterState{ClusterID: ca.ClusterID, SpecGen: 1, Nodes: map[string]ClusterNodeRecord{rec.NodeID: rec}}
+	c, err := CompileState(spec, st, nil, st.SpecGen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ns := c.NodeSpecs[rec.NodeID]
+	if err := SignNodeSpec(&ns, keys.SpecCert, keys.SpecKey); err != nil {
+		t.Fatal(err)
+	}
+	rec.DesiredSpec = ns
+	st.Nodes[rec.NodeID] = rec
+	if err := PrepareStatic(dir, spec, st, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, root := range []string{dir, worker, other} {
+		if err := os.MkdirAll(filepath.Join(root, "agent"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const declaration = `apiVersion: xrayctl/v1
+kind: ClusterSpec
+staticUpstreams:
+  - {name: US, protocol: socks5, secretRef: us-v1}
+subscriptions:
+  - name: only
+    routes:
+      - kind: static
+        entry: {nodes: [SG01], protocol: vless}
+        upstreams: [US]
+`
+	if err := WriteFileAtomic(filepath.Join(dir, "cluster.yaml"), []byte(declaration), 0600); err != nil {
+		t.Fatal(err)
+	}
+	l, err := IssueStaticLease(dir, ns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(MarshalPrettyJSON(st)), value) || l.Verify(ns, time.Unix(l.Until, 0)) == nil {
+		t.Fatal("secret in agent state or expired grant accepted")
+	}
+	if _, err := StaticPublicKey(other); err != nil {
+		t.Fatal(err)
+	}
+	for _, root := range []string{worker, other} {
+		if err := WriteFileAtomic(StaticLeasePath(root), MarshalPrettyJSON(l), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := OpenStatic(worker, ns, false, time.Now()); err != nil || got[d.Name] != value {
+		t.Fatalf("recipient did not receive assigned secret, %v", err)
+	}
+	if _, err := OpenStatic(other, ns, false, time.Now()); err == nil {
+		t.Fatal("another node decrypted the lease")
+	}
+	if err := WithdrawStatic(dir, rec.NodeID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := IssueStaticLease(dir, ns); err == nil {
+		t.Fatal("renewed an already withdrawn grant")
+	}
+	rows, err := StaticCleanupStatus(dir)
+	if err != nil || len(rows) != 1 || rows[0].Reported || !slices.Equal(rows[0].Pending, []string{"us-v1"}) {
+		t.Fatal("withdrawal lost provider rotation or claimed remote cleanup")
+	}
+}
+
 func TestTemplatesMatchRootExamples(t *testing.T) {
 	root := filepath.Join("..", "..")
 	for file, embedded := range map[string]string{

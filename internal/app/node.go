@@ -29,16 +29,17 @@ const flow = "xtls-rprx-vision"
 const mlkemParam = "support-x25519mlkem768"
 
 type meshNodeConfig struct {
-	ClusterID   string `json:"cluster_id"`
-	NodeID      string `json:"node_id"`
-	NodeName    string `json:"node_name"`
-	Role        string `json:"role,omitempty"`
-	ControlPort int    `json:"control_port,omitempty"`
-	ControlUUID string `json:"control_uuid,omitempty"`
-	ExitUUID    string `json:"exit_uuid,omitempty"`
-	ExitHy2Auth string `json:"exit_hy2_auth,omitempty"`
-	NoProxy     bool   `json:"no_proxy,omitempty"`
-	DenyDirect  bool   `json:"deny_direct,omitempty"`
+	ClusterID         string `json:"cluster_id"`
+	NodeID            string `json:"node_id"`
+	NodeName          string `json:"node_name"`
+	Role              string `json:"role,omitempty"`
+	ControlPort       int    `json:"control_port,omitempty"`
+	ControlUUID       string `json:"control_uuid,omitempty"`
+	ExitUUID          string `json:"exit_uuid,omitempty"`
+	ExitHy2Auth       string `json:"exit_hy2_auth,omitempty"`
+	NoProxy           bool   `json:"no_proxy,omitempty"`
+	DenyDirect        bool   `json:"deny_direct,omitempty"`
+	StaticDirectGuard bool   `json:"static_direct_guard,omitempty"`
 }
 
 type node struct {
@@ -49,9 +50,10 @@ type node struct {
 	// uses Tag to keep its resolved label after dropping the route list.
 	Tag string `json:",omitempty"`
 	// Each CLI tag is a single line and can contain spaces.
-	Tags        string     `json:",omitempty"`
-	Upstreams   []upstream `json:",omitempty"`
-	AllowDirect bool       `json:",omitempty"`
+	Tags          string     `json:",omitempty"`
+	Upstreams     []upstream `json:",omitempty"`
+	AllowDirect   bool       `json:",omitempty"`
+	StaticBlocked bool       `json:",omitempty"`
 	// A removed default relay owned the original UUID. Do not grant it
 	// direct access when direct service is later toggled back on.
 	RetiredDefault bool `json:",omitempty"`
@@ -311,20 +313,27 @@ func (n node) render() (bundle, error) {
 	if err := n.checkRoutes(); err != nil {
 		return bundle{}, err
 	}
-	if len(n.Upstreams) == 0 && n.Hy2 == nil && n.Mesh == nil {
+	if len(n.Upstreams) == 0 && n.Hy2 == nil && n.Mesh == nil && !n.StaticBlocked {
 		users = []object{{"id": n.UUID, "flow": flow}}
 		outbounds = []object{{"protocol": "freedom"}}
 	} else {
 		// An unmatched user must never fall through to any authorized exit.
 		outbounds = []object{{"protocol": "blackhole"}}
-		addRoute := func(name, tag string, outbound object) {
+		addRoute := func(up upstream, tag string, outbound object) {
+			name := up.Name
 			email := tag + "@xrayctl.local"
-			users = append(users, object{"id": n.entry(name).UUID, "flow": flow, "email": email})
-			emails := []string{email}
-			if n.Hy2 != nil {
+			var emails []string
+			if up.permits(vless) {
+				users = append(users, object{"id": n.entry(name).UUID, "flow": flow, "email": email})
+				emails = append(emails, email)
+			}
+			if n.Hy2 != nil && up.permits(hy2) {
 				hyEmail := "hy2-" + email
 				hyUsers = append(hyUsers, object{"auth": n.Links[linkKey(hy2, name)].Auth, "email": hyEmail})
 				emails = append(emails, hyEmail)
+			}
+			if len(emails) == 0 {
+				return
 			}
 			outbound["tag"] = tag
 			outbounds = append(outbounds, outbound)
@@ -335,10 +344,10 @@ func (n node) render() (bundle, error) {
 				if up.Public != "" && up.Public == public {
 					return bundle{}, errors.New("上游使用了当前入口的 REALITY 公钥")
 				}
-				addRoute(up.Name, "exit-"+strconv.Itoa(i+1), up.outbound())
+				addRoute(up, "exit-"+strconv.Itoa(i+1), up.outbound())
 			}
 			if n.directMode() != directOff {
-				addRoute(directRoute, "direct", object{"protocol": "freedom"})
+				addRoute(upstream{Name: directRoute}, "direct", object{"protocol": "freedom"})
 			}
 		}
 		if n.Mesh != nil {

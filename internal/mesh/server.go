@@ -60,14 +60,19 @@ type BootstrapResponse struct {
 }
 
 type HeartbeatRequest struct {
-	Status   NodeStatus `json:"status"`
-	Draining bool       `json:"draining,omitempty"`
+	LeaveProof    *StaticLeaveProof `json:"static_leave_proof,omitempty"`
+	StaticLeaving string            `json:"static_leaving,omitempty"`
+	StaticReceipt string            `json:"static_receipt,omitempty"`
+	StaticDigest  string            `json:"static_digest,omitempty"`
+	Status        NodeStatus        `json:"status"`
+	Draining      bool              `json:"draining,omitempty"`
 }
 
 type HeartbeatResponse struct {
-	Spec       NodeSpec  `json:"spec"`
-	DesiredGen uint64    `json:"desired_gen"`
-	ServerTime time.Time `json:"server_time"`
+	Lease      *StaticLease `json:"static_lease,omitempty"`
+	Spec       NodeSpec     `json:"spec"`
+	DesiredGen uint64       `json:"desired_gen"`
+	ServerTime time.Time    `json:"server_time"`
 }
 
 type RenewRequest struct {
@@ -259,6 +264,9 @@ func (r *RootIssuer) IssueBootstrap(_ context.Context, req IssuerBootstrapReques
 			}
 			result.Targets = &targets
 		}
+		if key := csrStaticKey(req.CSRPEM); key != "" {
+			return BindStaticKey(r.MeshDir, nodeID, req.AssignedName, key)
+		}
 		return nil
 	}); err != nil {
 		return IssuerBootstrapResult{}, err
@@ -344,6 +352,7 @@ func IssuerHTTPHandler(issuer *RootIssuer) http.Handler {
 	mux.HandleFunc("GET /issuer/certificate", issuer.handleSigning)
 	mux.HandleFunc("POST /issuer/handshake", issuer.handleSigning)
 	mux.HandleFunc("POST /issuer/targets", issuer.handleSigning)
+	mux.HandleFunc("POST /issuer/static", issuer.handleSigning)
 	mux.HandleFunc("/issuer/has-active", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -1890,7 +1899,13 @@ func sanitizeWorkerHeartbeatStatus(rec ClusterNodeRecord, status *NodeStatus) er
 			if pr.EntryProtocol != ProtoVLESS && pr.EntryProtocol != ProtoHy2 {
 				continue
 			}
-			if pr.ExitKind != "direct" && pr.ExitKind != "mesh" && pr.ExitKind != "static" {
+			if pr.ExitKind == ClusterStatic {
+				v, ok := rec.DesiredSpec.StaticTarget(pr.ExitKey)
+				if !ok || v.Grant != pr.StaticGrant || v.SecretRef != pr.StaticRef || v.Protocol != pr.ExitProtocol ||
+					pr.EntryProtocol == ProtoVLESS && !v.VLESS || pr.EntryProtocol == ProtoHy2 && !v.Hy2 {
+					continue
+				}
+			} else if pr.ExitKind != "direct" && pr.ExitKind != "mesh" && pr.ExitKind != "static" {
 				continue
 			}
 			if pr.Port < 1 || pr.Port > 65535 || ValidateHostForMesh(pr.Host, false) != nil {
@@ -1959,6 +1974,26 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	if rec.StaticLeaving != "" && (!req.Draining || rec.StaticLeaving != req.StaticLeaving) ||
+		req.StaticReceipt != "" && req.StaticReceipt != rec.StaticLeaving ||
+		req.StaticLeaving != "" && (!req.Draining || !req.LeaveProof.valid(s.state.ClusterID, certNodeID, req.StaticLeaving, req.StaticReceipt != "")) ||
+		rec.StaticReceipt != "" && req.StaticReceipt != rec.StaticReceipt {
+		unlock()
+		writeJSONError(w, http.StatusForbidden, "节点正在退群或清理回执不匹配")
+		return
+	}
+	if req.StaticLeaving != "" {
+		if rec.LeaveProof != nil && req.LeaveProof.Digest != rec.LeaveProof.Digest {
+			unlock()
+			writeJSONError(w, http.StatusForbidden, "清理回执与退群授权清单不符")
+			return
+		}
+		rec.LeaveProof = req.LeaveProof
+		rec.StaticLeaving = req.StaticLeaving
+	}
+	if req.StaticReceipt != "" {
+		rec.StaticReceipt = req.StaticReceipt
+	}
 	// Only allow setting Region once if control-plane record had no region yet.
 	if rec.Region == "" && req.Status.Region != "" {
 		if norm := NormalizeRegion(req.Status.Region); norm != "" {
@@ -1986,8 +2021,14 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 	needRecompile := prevMetaChanged
 	if req.Draining || req.Status.Draining {
 		rec.LeaseState = LeaseRemoved
-		rec.DrainingSince = now
+		if rec.DrainingSince.IsZero() {
+			rec.DrainingSince = now
+		}
 		rec.Status.PublishedRoutes = nil
+		rec.Status.ExitEndpoints = nil
+		if rec.StaticLeaving != "" {
+			rec.DesiredSpec = NodeSpec{Maintenance: rec.DesiredSpec.Maintenance}
+		}
 		needRecompile = true
 		ev = &Event{
 			Timestamp: now, Level: "info", Type: "NodeDraining",
@@ -2057,7 +2098,26 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 		cb(stateCopy, compiledCopy)
 	}
 
+	var lease *StaticLease
+	if len(rec.DesiredSpec.StaticUpstreams) > 0 && rec.LeaseState == LeaseReady {
+		var l StaticLease
+		var issueErr error
+		if s.remoteSigner != nil {
+			issueErr = s.remoteSigner.doJSON(r.Context(), http.MethodPost, "/issuer/static", rec.DesiredSpec, &l)
+		} else {
+			l, issueErr = IssueStaticLease(s.MeshDir, rec.DesiredSpec)
+		}
+		if issueErr != nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "无法签发静态上游授权")
+			return
+		}
+		if req.StaticDigest == l.Digest {
+			l.Box = nil
+		}
+		lease = &l
+	}
 	writeJSON(w, http.StatusOK, HeartbeatResponse{
+		Lease:      lease,
 		Spec:       rec.DesiredSpec,
 		DesiredGen: desiredGen,
 		ServerTime: now,
@@ -2086,7 +2146,7 @@ func (s *ControlPlaneServer) handleSpec(w http.ResponseWriter, r *http.Request) 
 	}
 	rec, ok := s.state.Nodes[certNodeID]
 	s.mu.Unlock()
-	if !ok {
+	if !ok || rec.StaticLeaving != "" {
 		writeJSONError(w, http.StatusNotFound, "节点未在集群注册")
 		return
 	}
@@ -2120,7 +2180,7 @@ func (s *ControlPlaneServer) handleRenew(w http.ResponseWriter, r *http.Request)
 	}
 	rec, ok := s.state.Nodes[certNodeID]
 	s.mu.Unlock()
-	if !ok {
+	if !ok || rec.StaticLeaving != "" {
 		writeJSONError(w, http.StatusNotFound, "节点未在集群注册")
 		return
 	}

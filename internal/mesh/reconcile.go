@@ -10,6 +10,7 @@ import (
 
 // LocalUpstreamSnapshot describes an upstream currently configured on a node.
 type LocalUpstreamSnapshot struct {
+	Static   StaticTarget
 	Name     string
 	Host     string
 	Port     int
@@ -65,6 +66,8 @@ type PlannedUpstream struct {
 
 // ReconcilePlan captures the exact diff computed by PlanLocalReconcile.
 type ReconcilePlan struct {
+	StaticChanged     bool
+	StaticWithdrawn   bool
 	Hy2Action         ReconcileHy2Action
 	Hy2PortMode       string
 	Hy2FallbackRange  string
@@ -143,13 +146,29 @@ func PlanLocalReconcile(
 	// 1. Separate existing static vs managed upstreams.
 	staticNames := make(map[string]bool)
 	existingManagedByKey := make(map[string]LocalUpstreamSnapshot) // peerID|proto
+	staticCount := 0
 	for _, up := range snap.Upstreams {
-		if up.Source != "mesh" {
+		if up.Source == ClusterStatic {
+			staticCount++
+			next, ok := spec.StaticTarget(up.Name)
+			if !ok || next != up.Static {
+				plan.StaticChanged = true
+				if !ok || next.Grant != up.Static.Grant || next.SecretRef != up.Static.SecretRef ||
+					!next.VLESS && up.Static.VLESS || !next.Hy2 && up.Static.Hy2 {
+					plan.StaticWithdrawn = true
+				}
+			}
+		} else if up.Source != "mesh" {
 			plan.KeptStatic = append(plan.KeptStatic, up)
 			staticNames[up.Name] = true
 		} else {
 			existingManagedByKey[up.PeerID+"|"+up.Protocol] = up
 		}
+	}
+	plan.StaticChanged = plan.StaticChanged || staticCount != len(spec.StaticUpstreams)
+	plan.HasChanges = plan.HasChanges || plan.StaticChanged
+	for _, target := range spec.StaticUpstreams {
+		staticNames[target.Name] = true
 	}
 
 	// 2. Protocol derivation (Hy2 enable / disable / self-signed cert auto-renew / freeze).
@@ -321,7 +340,7 @@ func PlanLocalReconcile(
 		if policy.AllowDirect != nil {
 			wantDirect = *policy.AllowDirect
 		}
-		totalAfter := len(plan.KeptStatic) + len(plan.ManagedUpstreams)
+		totalAfter := len(plan.KeptStatic) + len(plan.ManagedUpstreams) + len(spec.StaticUpstreams)
 		if len(snap.Upstreams) > 0 && totalAfter == 0 && !wantDirect && !plan.NoProxy {
 			var retainable []LocalUpstreamSnapshot
 			var revokedRemoved []LocalUpstreamSnapshot
@@ -402,10 +421,13 @@ func PlanLocalReconcile(
 	if policy.AllowDirect != nil && !plan.NoProxy {
 		plan.TargetAllowDirect = *policy.AllowDirect
 	}
-	if !plan.NoProxy && !plan.TargetAllowDirect && len(plan.KeptStatic)+len(plan.ManagedUpstreams) == 0 {
+	if spec.StaticDirectGuard {
+		plan.TargetAllowDirect = false
+	}
+	if !plan.NoProxy && !plan.TargetAllowDirect && len(plan.KeptStatic)+len(plan.ManagedUpstreams)+len(spec.StaticUpstreams) == 0 {
 		plan.DenyDirect = true
 	}
-	if plan.TargetAllowDirect != snap.AllowDirect && (len(plan.KeptStatic)+len(plan.ManagedUpstreams) > 0) {
+	if plan.TargetAllowDirect != snap.AllowDirect && (len(plan.KeptStatic)+len(plan.ManagedUpstreams)+len(spec.StaticUpstreams) > 0) {
 		plan.HasChanges = true
 	}
 
@@ -432,7 +454,7 @@ func PlanLocalReconcile(
 	entryRevoked := snap.Role != "" && spec.Role != "" && CanConsumeUpstreams(snap.Role) && !CanConsumeUpstreams(spec.Role)
 	// With no upstreams direct is implicit unless the node explicitly blocks it.
 	directRevoked := !plan.TargetAllowDirect && !snap.NoProxy && !snap.DenyDirect && (snap.AllowDirect || len(snap.Upstreams) == 0)
-	securityUrgent := plan.ExitRevoked || entryRevoked || directRevoked || plan.RevokedRemoved ||
+	securityUrgent := plan.StaticWithdrawn || plan.ExitRevoked || entryRevoked || directRevoked || plan.RevokedRemoved ||
 		(plan.DenyDirect && !snap.DenyDirect) || (plan.NoProxy && !snap.NoProxy)
 	if plan.HasChanges && !securityUrgent && !snap.LastRestartAt.IsZero() && spec.Maintenance.RestartCooldown.Duration > 0 {
 		if now.Sub(snap.LastRestartAt) < spec.Maintenance.RestartCooldown.Duration {

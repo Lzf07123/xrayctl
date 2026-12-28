@@ -15,6 +15,7 @@ import (
 )
 
 type selection struct {
+	Static          bool   `json:"cluster_static,omitempty"`
 	Schema          string `json:"schema"`
 	Port            int    `json:"port"`
 	SNI             string `json:"sni"`

@@ -115,6 +115,9 @@ func planSpec(dir string, t mesh.RootTrust, spec mesh.ClusterSpec) (specPlan, er
 	}
 	p.state = st
 	p.records = mesh.ManagedRecords(st, revoked)
+	if err := mesh.PrepareStatic(dir, spec, st, revoked, false); err != nil {
+		return p, err
+	}
 	current, err := currentDeclaration(dir)
 	if err != nil {
 		return p, err
@@ -259,6 +262,13 @@ func (p *specPlan) commit(dir string, id mesh.AgentIdentity, data []byte, source
 		}
 	}
 	if !p.changed && !p.targetsChanged && !p.repair {
+		if len(p.next.Spec.StaticUpstreams) > 0 {
+			revoked, err := mesh.RevokedIDs(dir)
+			if err != nil {
+				return false, err
+			}
+			return true, mesh.PrepareStatic(dir, p.next.Spec, p.state, revoked, true)
+		}
 		return true, nil
 	}
 	raw, err := stageTargets(dir, p.state, p.after, id)
@@ -286,6 +296,13 @@ func (p *specPlan) commit(dir string, id mesh.AgentIdentity, data []byte, source
 			}
 			return e == nil && mesh.SpecDigest(current) == p.next.Digest, errors.Join(err, e)
 		}
+	}
+	revoked, err := mesh.RevokedIDs(dir)
+	if err != nil {
+		return p.changed, err
+	}
+	if err = mesh.PrepareStatic(dir, p.next.Spec, p.state, revoked, true); err != nil {
+		return p.changed, err
 	}
 	if err = persistTargets(dir, raw, p.after.NodeSpecs[id.NodeID]); err != nil {
 		return p.changed, err
@@ -336,6 +353,9 @@ func recoverSpec(dir string, t mesh.RootTrust, id mesh.AgentIdentity) error {
 	}
 	raw, err := stageTargets(dir, st, c, id)
 	if err != nil {
+		return err
+	}
+	if err = mesh.PrepareStatic(dir, cur, st, revoked, true); err != nil {
 		return err
 	}
 	if err = persistTargets(dir, raw, c.NodeSpecs[t.NodeID]); err != nil {

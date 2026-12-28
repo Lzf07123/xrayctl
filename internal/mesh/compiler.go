@@ -115,6 +115,9 @@ func intPtr(v int) *int    { return &v }
 // ValidateAndDefaultClusterSpec normalizes optional defaults and enforces all
 // static schema, range, selector, and Hy2 format security rules.
 func ValidateAndDefaultClusterSpec(spec *ClusterSpec) error {
+	if err := validateStatic(spec); err != nil {
+		return err
+	}
 	if spec.APIVersion != APIVersion {
 		return fmt.Errorf("不支持的 apiVersion %q，当前仅支持 %q", spec.APIVersion, APIVersion)
 	}
@@ -291,14 +294,18 @@ func ValidateAndDefaultClusterSpec(spec *ClusterSpec) error {
 		for j := range sub.Routes {
 			rule := &sub.Routes[j]
 			rule.Kind = strings.ToLower(strings.TrimSpace(rule.Kind))
-			if rule.Kind != "direct" && rule.Kind != "relay" {
-				return fmt.Errorf("订阅 %s routes[%d].kind %q 无效（仅支持 direct 或 relay）", sub.Name, j, rule.Kind)
+			if rule.Kind != "direct" && rule.Kind != "relay" && rule.Kind != "static" {
+				return fmt.Errorf("订阅 %s routes[%d].kind %q 无效（仅支持 direct、relay 或 static）", sub.Name, j, rule.Kind)
 			}
 			if err := validateSelector(&rule.Entry, false); err != nil {
 				return fmt.Errorf("订阅 %s routes[%d].entry 无效，%w", sub.Name, j, err)
 			}
 			entryProtos := rule.Entry.ResolvedProtocols()
 			ruleUsesHy2 := slices.Contains(entryProtos, ProtoHy2)
+			if rule.Kind == "static" {
+				subUsesHy2Entry = subUsesHy2Entry || ruleUsesHy2
+				continue
+			}
 			if rule.Kind == "direct" {
 				if rule.Exit != nil {
 					return fmt.Errorf("订阅 %s routes[%d] 为 direct 类型，禁止配置 exit", sub.Name, j)
@@ -542,6 +549,8 @@ func ResolveRole(spec *ClusterSpec, region, requestedRole string, allowedRoles [
 // --- Compilation output ---
 
 type DesiredRouteEntry struct {
+	StaticGrant    uint64           `json:"static_grant,omitempty"`
+	StaticRef      string           `json:"static_ref,omitempty"`
 	Key            SemanticRouteKey `json:"key"`
 	EntryNodeName  string           `json:"entry_node_name"`
 	ExitNodeName   string           `json:"exit_node_name,omitempty"`
@@ -706,6 +715,10 @@ func CompileWithRevoked(spec ClusterSpec, clusterID string, records []ClusterNod
 	relayEdges := make(map[string]map[string]bool)
 	matchedRelayEntry := make(map[string]bool, len(active))
 
+	defs := make(map[string]StaticDefinition)
+	for _, def := range spec.StaticUpstreams {
+		defs[def.Name] = def
+	}
 	for _, sub := range spec.Subscriptions {
 		compiled.SubOrder = append(compiled.SubOrder, sub.Name)
 		csub := CompiledSubscription{Spec: sub}
@@ -726,6 +739,30 @@ func CompileWithRevoked(spec ClusterSpec, clusterID string, records []ClusterNod
 		for _, rule := range sub.Routes {
 			entryProtos := rule.Entry.ResolvedProtocols()
 			switch rule.Kind {
+			case "static":
+				for _, rec := range active {
+					if !CanConsumeUpstreams(rec.Role) || !matchesSelector(rec, rule.Entry) {
+						continue
+					}
+					ns := nodeSpecs[rec.NodeID]
+					matchedRelayEntry[rec.NodeID] = true
+					for _, name := range rule.Upstreams {
+						def := defs[name]
+						t := ns.addStatic(rec.DesiredSpec, def, entryProtos)
+						for _, ep := range entryProtos {
+							addDesiredRoute(DesiredRouteEntry{
+								Key:           SemanticRouteKey{EntryNodeID: rec.NodeID, EntryProtocol: ep, ExitKind: ClusterStatic, ExitKey: name, ExitProtocol: def.Protocol},
+								EntryNodeName: rec.NodeName,
+								ExitNodeName:  name,
+								Subscription:  sub.Name,
+								StaticGrant:   t.Grant,
+								StaticRef:     def.SecretRef,
+								Label:         fmt.Sprintf("%s(%s)->cluster_static:%s", rec.NodeName, ep, name),
+							})
+						}
+					}
+					nodeSpecs[rec.NodeID] = ns
+				}
 			case "direct":
 				for _, entryRec := range active {
 					if !matchesSelector(entryRec, rule.Entry) {
@@ -891,6 +928,17 @@ func CompileWithRevoked(spec ClusterSpec, clusterID string, records []ClusterNod
 		slices.SortFunc(ups, func(a, b DesiredUpstream) int {
 			return strings.Compare(a.Name, b.Name)
 		})
+		if len(ns.StaticUpstreams) > 0 {
+			slices.SortFunc(ns.StaticUpstreams, func(a, b StaticTarget) int { return strings.Compare(a.Name, b.Name) })
+			if len(ns.StaticUpstreams)+len(ups) > maxCap {
+				return compiled, fmt.Errorf("入口 %s 托管上游超过上限 %d", ns.NodeName, maxCap)
+			}
+			for _, up := range ups {
+				if _, ok := ns.StaticTarget(up.Name); ok {
+					return compiled, fmt.Errorf("入口 %s 集群出口与静态上游 %s 同名", ns.NodeName, up.Name)
+				}
+			}
+		}
 		if len(ups) > maxCap {
 			compiled.Warnings = append(compiled.Warnings, fmt.Sprintf("节点 %s 派生托管上游数 (%d) 超过上限 %d，已按字典序截断", ns.NodeName, len(ups), maxCap))
 			ups = ups[:maxCap]
@@ -914,7 +962,8 @@ func CompileWithRevoked(spec ClusterSpec, clusterID string, records []ClusterNod
 
 		// Single-node guarantee: only grant fallback direct egress when a non-none
 		// node has 0 upstreams AND is not bound as a relay-only entry in ClusterSpec.
-		if !ns.NoProxy && len(ns.Upstreams) == 0 && !matchedRelayEntry[nodeID] {
+		ns.StaticDirectGuard = !ns.AllowDirect && (len(ns.StaticUpstreams) > 0 || byID[nodeID].DesiredSpec.StaticDirectGuard)
+		if !ns.NoProxy && !ns.StaticDirectGuard && len(ns.Upstreams) == 0 && !matchedRelayEntry[nodeID] {
 			ns.AllowDirect = true
 		}
 		if !ns.NoProxy {

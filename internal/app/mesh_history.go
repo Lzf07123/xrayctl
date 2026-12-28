@@ -80,6 +80,9 @@ func describeNode(n mesh.NodeSpec) specNode {
 		n.Hy2 = mesh.DesiredHy2{}
 	}
 	n.Upstreams = slices.Clone(n.Upstreams)
+	for _, v := range n.StaticUpstreams {
+		row.Upstreams = append(row.Upstreams, "static/"+v.Name+"@"+v.SecretRef)
+	}
 	for i, u := range n.Upstreams {
 		row.Upstreams = append(row.Upstreams, u.Name)
 		n.Upstreams[i].PeerGen = 0

@@ -131,6 +131,9 @@ func AggregateSubscription(csub CompiledSubscription, records []ClusterNodeRecor
 		} else {
 			pr, ok = bySemantic[want.Key]
 		}
+		if want.Key.ExitKind == ClusterStatic && (pr.StaticGrant != want.StaticGrant || pr.StaticRef != want.StaticRef || pr.StaticGrant == 0) {
+			ok = false
+		}
 		if !ok {
 			agg.MissingRoutes = append(agg.MissingRoutes, want.Label)
 			continue

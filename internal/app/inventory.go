@@ -53,6 +53,9 @@ func showInventory(path, action string, jsonOutput bool, out io.Writer) error {
 		}
 		for _, up := range routes.Upstreams {
 			src := ""
+			if up.Source == mesh.ClusterStatic {
+				src = " [cluster_static]"
+			}
 			if up.Source == "mesh" {
 				src = " [mesh]"
 				if up.PeerStatus != "" {

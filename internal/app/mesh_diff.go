@@ -54,6 +54,9 @@ func (rt meshRuntime) cmdValidate(opts meshCLIOptions) error {
 		if err != nil {
 			return err
 		}
+		if err := mesh.ValidateStaticMembers(spec, records); err != nil {
+			return err
+		}
 		c, err := mesh.Compile(spec, "simulation", records, nil, 0)
 		if err != nil {
 			return err

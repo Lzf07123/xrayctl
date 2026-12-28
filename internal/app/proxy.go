@@ -236,7 +236,7 @@ func parseProxy(u *url.URL) (upstream, error) {
 }
 
 func (up upstream) proxyOutbound() object {
-	settings := object{"address": up.Host, "port": up.Port}
+	settings := object{"address": up.dialAddress(), "port": up.Port}
 	if up.User != "" {
 		settings["user"], settings["pass"] = up.User, up.Pass
 	}
@@ -287,7 +287,7 @@ func verifyPinnedCert(rawCerts [][]byte, sni, pin string) error {
 func probeProxy(ctx context.Context, up upstream) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	conn, err := dialValidatedUpstream(ctx, up.Host, up.Port, true)
+	conn, err := dialValidatedUpstream(ctx, up.dialAddress(), up.Port, !up.isManaged())
 	if err != nil {
 		return fmt.Errorf("上游 %s %w", up.Name, errProxyUnreachable)
 	}

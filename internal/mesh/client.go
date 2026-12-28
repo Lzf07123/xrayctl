@@ -3,6 +3,7 @@ package mesh
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
@@ -315,8 +316,21 @@ func (a *NodeAgent) Step(ctx context.Context) (specChanged bool, renewed bool, e
 		status.SeenHash = prevSpec.DesiredHash
 	}
 
-	resp, err := a.client.Heartbeat(ctx, HeartbeatRequest{Status: status})
+	previousLease, _ := LoadStaticLease(a.MeshDir)
+	digest := ""
+	if len(previousLease.Box) > 0 {
+		digest = fmt.Sprintf("%x", sha256.Sum256(previousLease.Box))
+	}
+	resp, err := a.client.Heartbeat(ctx, HeartbeatRequest{Status: status, StaticDigest: digest})
 	if err != nil {
+		if previousLease.Until != 0 && previousLease.Until <= a.now().Unix() {
+			triggerErr := TouchSyncTrigger(a.MeshDir, "static-lease-expired")
+			removeErr := os.Remove(StaticLeasePath(a.MeshDir))
+			if os.IsNotExist(removeErr) {
+				removeErr = nil
+			}
+			return false, false, errors.Join(err, triggerErr, removeErr)
+		}
 		return false, false, err
 	}
 
@@ -329,6 +343,27 @@ func (a *NodeAgent) Step(ctx context.Context) (specChanged bool, renewed bool, e
 	if prevSpec.NodeID == a.id.NodeID && prevSpec.ClusterID == a.id.ClusterID && prevSpec.NodeName == a.id.NodeName &&
 		VerifyNodeSpecSignature(prevSpec, a.id.CACertPEM, time.Now()) == nil {
 		if err := resp.Spec.CheckGeneration(prevSpec.DesiredGen, prevSpec.DesiredHash); err != nil {
+			return false, false, err
+		}
+	}
+	if len(resp.Spec.StaticUpstreams) > 0 {
+		if resp.Lease == nil {
+			return false, false, errors.New("未收到静态上游授权")
+		}
+		if len(resp.Lease.Box) == 0 {
+			resp.Lease.Box = previousLease.Box
+		}
+		if err := resp.Lease.Verify(resp.Spec, a.now()); err != nil {
+			return false, false, err
+		}
+		if err := WriteFileAtomic(StaticLeasePath(a.MeshDir), MarshalPrettyJSON(resp.Lease), 0600); err != nil {
+			return false, false, err
+		}
+	} else if err := os.Remove(StaticLeasePath(a.MeshDir)); err != nil && !os.IsNotExist(err) {
+		return false, false, err
+	}
+	if resp.Lease != nil && previousLease.Until <= a.now().Unix() && resp.Spec.DesiredHash == prevSpec.DesiredHash {
+		if err := TouchSyncTrigger(a.MeshDir, "static-lease-restored"); err != nil {
 			return false, false, err
 		}
 	}
@@ -410,6 +445,10 @@ func (a *NodeAgent) Step(ctx context.Context) (specChanged bool, renewed bool, e
 // SendDraining notifies the control plane that this node is leaving/uninstalling
 // so peers remove it immediately without waiting for offlineGrace.
 func (a *NodeAgent) SendDraining(ctx context.Context) error {
+	return a.SendLeave(ctx, "", nil, false)
+}
+
+func (a *NodeAgent) SendLeave(ctx context.Context, tx string, targets []StaticTarget, clean bool) error {
 	if a.client == nil {
 		return errors.New("客户端未初始化")
 	}
@@ -418,6 +457,17 @@ func (a *NodeAgent) SendDraining(ctx context.Context) error {
 	status.NodeName = a.id.NodeName
 	status.Role = a.id.Role
 	status.Draining = true
-	_, err := a.client.Heartbeat(ctx, HeartbeatRequest{Status: status, Draining: true})
+	req := HeartbeatRequest{Status: status, Draining: true, StaticLeaving: tx}
+	if tx != "" {
+		proof, err := signStaticLeave(a.id, tx, targets, clean)
+		if err != nil {
+			return err
+		}
+		req.LeaveProof = proof
+	}
+	if clean {
+		req.StaticReceipt = tx
+	}
+	_, err := a.client.Heartbeat(ctx, req)
 	return err
 }

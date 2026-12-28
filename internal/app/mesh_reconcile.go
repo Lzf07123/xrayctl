@@ -69,6 +69,7 @@ func buildLocalNodeSnapshot(n node, id mesh.AgentIdentity, lastRestart time.Time
 	}
 	for _, up := range n.Upstreams {
 		snap.Upstreams = append(snap.Upstreams, mesh.LocalUpstreamSnapshot{
+			Static:   up.staticTarget(),
 			Name:     up.Name,
 			Host:     up.Host,
 			Port:     up.Port,
@@ -156,7 +157,10 @@ func buildPublishedRoutes(n node, id mesh.AgentIdentity) []mesh.PublishedRoute {
 			pr.ExitKind = "direct"
 			pr.ExitKey = directRoute
 		} else if up, ok := upByName[p.name]; ok {
-			if up.isManaged() {
+			if up.isClusterStatic() {
+				pr.ExitKind, pr.ExitKey, pr.ExitNodeName = mesh.ClusterStatic, up.Name, up.Name
+				pr.StaticGrant, pr.StaticRef, pr.ExitProtocol = up.StaticGrant, up.StaticRef, up.staticProtocol()
+			} else if up.isManaged() {
 				pr.ExitKind = "mesh"
 				pr.ExitKey = up.PeerID
 				pr.ExitNodeName = up.PeerName
@@ -275,7 +279,7 @@ func buildNodeStatus(
 		Hy2ExpiresAt:     hy2Exp,
 		Hy2FallbackPort:  hy2FallbackPort,
 		Hy2Frozen:        hy2Frozen,
-		UpstreamsDesired: len(spec.Upstreams),
+		UpstreamsDesired: len(spec.Upstreams) + len(spec.StaticUpstreams),
 		UpstreamsReady:   readyManaged,
 		UpstreamIssues:   upstreamIssues,
 		LocalHealthOK:    localHealthOK,
@@ -462,6 +466,7 @@ func enforceCurrentMeshAuthOnRollback(statePath string, current node, target *no
 	}
 	role := spec.Role
 	target.Mesh.Role = role
+	target.Mesh.StaticDirectGuard = spec.StaticDirectGuard
 	target.Mesh.NoProxy = spec.NoProxy || role == mesh.RoleNone
 
 	// Enforce current exit authorization & never resurrect revoked/rotated historical exit credentials.
@@ -483,6 +488,12 @@ func enforceCurrentMeshAuthOnRollback(statePath string, current node, target *no
 	canConsume := !target.Mesh.NoProxy && (role == "" || mesh.CanConsumeUpstreams(role))
 	kept := make([]upstream, 0, len(target.Upstreams))
 	for _, up := range target.Upstreams {
+		if up.isClusterStatic() {
+			want, ok := spec.StaticTarget(up.Name)
+			if !canConsume || !ok || want != up.staticTarget() || !slices.Contains(current.Upstreams, up) {
+				return errors.New("历史修订包含已失效的集群静态上游，拒绝回滚")
+			}
+		}
 		if up.isManaged() {
 			if !canConsume || revokedSet[up.PeerID] {
 				continue
@@ -510,6 +521,9 @@ func enforceCurrentMeshAuthOnRollback(statePath string, current node, target *no
 // events, prunes excess automatic revisions, and (on control plane) updates
 // self state and publishes verified subscriptions to external Sub-Store.
 func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown bool, subClient *mesh.SubStoreClient) (meshSyncResult, error) {
+	if err := checkLeavePending(statePath); err != nil {
+		return meshSyncResult{}, err
+	}
 	meshDir := meshDirForState(statePath)
 	now := time.Now().UTC()
 	trust, id, spec, err := loadVerifiedMeshTrustAndSpec(meshDir, now)
@@ -544,12 +558,21 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 	if err != nil {
 		return meshSyncResult{}, err
 	}
+	var staticLinks map[string]string
+	var leaseErr error
+	if len(spec.StaticUpstreams) > 0 {
+		staticLinks, leaseErr = mesh.OpenStatic(meshDir, spec, trust.IsControlPlane, now)
+	}
 	effectiveRole := id.Role
 	if spec.Role != "" && mesh.ValidNodeRole(spec.Role) {
 		effectiveRole = spec.Role
 	}
 	snap := buildLocalNodeSnapshot(current, id, syncMeta.LastRestartAt)
 	plan := mesh.PlanLocalReconcile(snap, spec, policy, &tombstones, now)
+	if leaseErr != nil {
+		plan.HasChanges, plan.StaticWithdrawn, plan.DeferRestart = true, hasClusterStatic(current), false
+		plan.Warnings = append(plan.Warnings, "静态上游授权缺失、过期或校验失败，停止使用相关线路")
+	}
 
 	res := meshSyncResult{
 		NodeName:      id.NodeName,
@@ -562,6 +585,17 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		Hy2Action:     string(plan.Hy2Action),
 		Warnings:      slices.Clone(plan.Warnings),
 		Changed:       plan.HasChanges,
+	}
+	for _, u := range spec.StaticUpstreams {
+		res.ManagedUpstreams = append(res.ManagedUpstreams, u.Name)
+		if !slices.ContainsFunc(current.Upstreams, func(old upstream) bool { return old.isClusterStatic() && old.staticTarget() == u }) {
+			res.AddedOrChanged = append(res.AddedOrChanged, u.Name)
+		}
+	}
+	for _, up := range current.Upstreams {
+		if _, ok := spec.StaticTarget(up.Name); up.isClusterStatic() && (!ok || leaseErr != nil) {
+			res.RemovedManaged = append(res.RemovedManaged, up.Name)
+		}
 	}
 	for _, u := range plan.ManagedUpstreams {
 		res.ManagedUpstreams = append(res.ManagedUpstreams, u.FinalName)
@@ -621,6 +655,9 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		aligned = false
 	}
 	if aligned {
+		if err := resumeStaticPurge(statePath); err != nil {
+			return res, err
+		}
 		res.Applied = true
 		newStatus := buildNodeStatus(current, s.version(), id, spec, spec.DesiredGen, spec.DesiredHash, mesh.PhaseConverged, "converged", "", nil, 0, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
 		if err := mesh.SaveAgentStatus(meshDir, newStatus); err != nil {
@@ -664,6 +701,7 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		meshCfg.NoProxy = plan.NoProxy
 		meshCfg.DenyDirect = plan.DenyDirect
 	}
+	meshCfg.StaticDirectGuard = spec.StaticDirectGuard
 	if !plan.ExposeExit || plan.NoProxy {
 		if meshCfg.ExitUUID != "" || meshCfg.ExitHy2Auth != "" {
 			plan.HasChanges = true
@@ -769,6 +807,37 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		finalUpstreams = append(finalUpstreams, up)
 	}
 
+	for _, target := range spec.StaticUpstreams {
+		var up upstream
+		var e error
+		switch {
+		case leaseErr != nil:
+			e = errors.New("使用授权无效")
+		case !policy.AutoEnabled() && !slices.ContainsFunc(current.Upstreams, func(old upstream) bool {
+			return old.isClusterStatic() && old.staticTarget() == target
+		}):
+			e = errors.New("本机已禁用自动分配")
+		case target.Hy2 && plan.Hy2Action == mesh.Hy2Frozen && current.Hy2 == nil && !target.VLESS:
+			e = errors.New("Hy2 入口被冻结")
+		case policy.MaxUpstreams > 0 && len(finalUpstreams)-len(plan.KeptStatic) >= policy.MaxUpstreams:
+			e = errors.New("超出本机托管上游限制")
+		default:
+			up, e = d.prepareStaticRoute(current, target, staticLinks[target.Name])
+		}
+		if e == nil {
+			_, e = sortedUpstreams(append(slices.Clone(finalUpstreams), up))
+		}
+		if e != nil {
+			res.IsolatedPeers = append(res.IsolatedPeers, target.Name)
+			upstreamIssues = append(upstreamIssues, fmt.Sprintf("静态上游 %s 已隔离 (%s)", target.Name, e))
+			continue
+		}
+		finalUpstreams = append(finalUpstreams, up)
+		if !slices.Contains(current.Upstreams, up) {
+			verifyOnly = append(verifyOnly, up.Name)
+		}
+	}
+
 	// SEC-01: Re-verify final egress security policy AFTER all preflight,
 	// filtering, and cap enforcement. Never silently expose direct egress when
 	// TargetAllowDirect is false and all upstreams failed preflight or were dropped.
@@ -787,7 +856,7 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 				break
 			}
 		}
-		mustTightenNow := hasRevokedCurrent || plan.ExitRevoked || current.directMode() != directOff ||
+		mustTightenNow := plan.StaticWithdrawn || hasRevokedCurrent || plan.ExitRevoked || current.directMode() != directOff ||
 			plan.Hy2Action != mesh.Hy2Keep || (current.Mesh != nil && current.Mesh.Role != effectiveRole)
 		// If current deployment already satisfies no-direct, has non-revoked upstreams,
 		// and has no security tightening pending, refuse to commit a 0-upstream wipe.
@@ -871,6 +940,14 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 
 	// Run transactional deployment.up(), briefly retrying transient lock_busy
 	// contention when foreground CLI and background xrayctl-sync overlap.
+	if plan.StaticWithdrawn || plan.StaticChanged {
+		if err := markStaticPurge(statePath); err != nil {
+			if plan.StaticWithdrawn && d.service.ctl != nil {
+				err = errors.Join(err, d.service.run("stop"))
+			}
+			return res, err
+		}
+	}
 	var updated node
 	var upErr error
 	for attempt := 0; attempt < 4; attempt++ {
@@ -883,6 +960,9 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		}
 	}
 	if upErr != nil {
+		if plan.StaticWithdrawn && d.service.ctl != nil && classifySyncError(upErr) != "lock_busy" {
+			upErr = errors.Join(upErr, d.service.run("stop"))
+		}
 		reason := classifySyncError(upErr)
 		if reason == "lock_busy" {
 			// Another xrayctl process is holding the state lock; do not misreport
@@ -898,6 +978,9 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 				return res, nil
 			}
 			return res, upErr
+		}
+		if plan.StaticChanged && !plan.StaticWithdrawn {
+			upErr = errors.Join(upErr, resumeStaticPurge(statePath))
 		}
 		// Deployment rolled back and preserved the previous revision.
 		// Never advance applied_gen; report structured Failed status!
@@ -929,6 +1012,9 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 	}
 
 	// Commit succeeded! Persist tombstones, sync meta, and prune excess auto revisions.
+	if err := resumeStaticPurge(statePath); err != nil {
+		return res, err
+	}
 	res.Applied = true
 	_ = mesh.SaveTombstoneStore(tombPath, tombstones)
 	if updated.id() != current.id() {
@@ -1104,6 +1190,16 @@ func publishControlPlaneSubscriptions(
 	} else {
 		st = cpSrv.StateSnapshot()
 	}
+	revoked, err := mesh.RevokedIDs(meshDir)
+	if err != nil {
+		pushErrors["_compile"] = mesh.SanitizeMessage(err.Error())
+		return nil, pushErrors
+	}
+	if err := mesh.ReconcileStaticRetirement(meshDir, st, revoked); err != nil {
+		pushErrors["_static_cleanup"] = "无法清理已撤销的静态上游分发记录"
+	} else if err := fixMeshOwnership(meshDir); err != nil {
+		pushErrors["_permissions"] = mesh.SanitizeMessage(err.Error())
+	}
 	specPath := filepath.Join(meshDir, "cluster.yaml")
 	spec, err := mesh.LoadClusterSpecFile(specPath)
 	if err != nil {
@@ -1121,11 +1217,6 @@ func publishControlPlaneSubscriptions(
 			pushErrors["_spec"] = err.Error()
 			return nil, pushErrors
 		}
-	}
-	revoked, err := mesh.RevokedIDs(meshDir)
-	if err != nil {
-		pushErrors["_compile"] = mesh.SanitizeMessage(err.Error())
-		return nil, pushErrors
 	}
 	records := mesh.ManagedRecords(st, revoked)
 	compiled, err := mesh.CompileState(spec, st, revoked, st.SpecGen)
@@ -1161,6 +1252,28 @@ func publishControlPlaneSubscriptions(
 	}
 
 	metaUpdateErr := mesh.UpdateSubPushMetaMap(meshDir, func(metaMap map[string]mesh.SubPushMeta) error {
+		for name, old := range metaMap {
+			if !old.HasClusterStatic || onlySub != "" && onlySub != name {
+				continue
+			}
+			sub, exists := compiled.Subscriptions[name]
+			if exists && sub.Spec.IsEnabled() && mesh.SubscriptionExt(old.Format) == mesh.SubscriptionExt(sub.Spec.Format) {
+				continue
+			}
+			if old.Subscription != name || !routeName.MatchString(name) || strings.EqualFold(name, "meta") {
+				return errors.New("订阅快照名称无效，拒绝清理")
+			}
+			if err := removeFile(filepath.Join(meshDir, "subscriptions", name+"."+mesh.SubscriptionExt(old.Format))); err != nil {
+				return err
+			}
+			if !exists || !sub.Spec.IsEnabled() {
+				old.State, old.HasClusterStatic = mesh.SubStateDisabled, false
+				metaMap[name] = old
+				if old.RemoteEnabled {
+					pushErrors[name] = "本地快照已撤下，远端旧链接尚未确认清除"
+				}
+			}
+		}
 		for _, name := range compiled.SubOrder {
 			if onlySub != "" && name != onlySub {
 				continue
@@ -1188,6 +1301,7 @@ func publishControlPlaneSubscriptions(
 				continue
 			}
 			meta := metaMap[name]
+			meta.HasClusterStatic = slices.ContainsFunc(csub.Spec.Routes, func(r mesh.RouteRule) bool { return r.Kind == "static" })
 			meta.Subscription = agg.Name
 			meta.Format = agg.Format
 			meta.SubRevision = agg.SubRevision

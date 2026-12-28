@@ -409,7 +409,7 @@ func fixMeshOwnership(meshDir string) error {
 	for _, name := range []string{
 		"ca.key.json", mesh.ControlKeysFile, "tokens.json", "tokens.json.lock", "revoked.json.lock", "revoked.json.bak",
 		"substore.secret.yaml", "local_policy.json", "tombstones.json", "sync_meta.json", "root_trust.json",
-		"leave_tx.json",
+		"leave_tx.json", mesh.StaticKeyFile, "static-vault.json", "static-purge.pending",
 	} {
 		errs = errors.Join(errs, safeChownChmodRegular(filepath.Join(meshDir, name), 0, 0, 0600))
 	}
@@ -424,7 +424,7 @@ func fixMeshOwnership(meshDir string) error {
 	} else {
 		errs = errors.Join(errs, safeChownChmodDir(agentDir, uid, gid, 0700))
 		for _, name := range []string{
-			"identity.json", "spec.json", "status.json",
+			"identity.json", "spec.json", "status.json", "static-lease.json",
 			"cluster_state.json", "cluster_state.json.lock", "sync.trigger",
 		} {
 			errs = errors.Join(errs, safeChownChmodRegular(filepath.Join(agentDir, name), uid, gid, 0600))

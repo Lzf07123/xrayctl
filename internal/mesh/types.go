@@ -524,11 +524,12 @@ func AllocateNodeName(explicitName, region string, hintNum int, used map[string]
 // --- YAML ClusterSpec schema ---
 
 type ClusterSpec struct {
-	APIVersion    string             `yaml:"apiVersion" json:"apiVersion"`
-	Kind          string             `yaml:"kind" json:"kind"`
-	Nodes         NodesConfig        `yaml:"nodes,omitempty" json:"nodes,omitempty"`
-	SubStore      SubStoreConfig     `yaml:"substore,omitempty" json:"substore,omitempty"`
-	Subscriptions []SubscriptionSpec `yaml:"subscriptions" json:"subscriptions"`
+	StaticUpstreams []StaticDefinition `yaml:"staticUpstreams,omitempty" json:"staticUpstreams,omitempty"`
+	APIVersion      string             `yaml:"apiVersion" json:"apiVersion"`
+	Kind            string             `yaml:"kind" json:"kind"`
+	Nodes           NodesConfig        `yaml:"nodes,omitempty" json:"nodes,omitempty"`
+	SubStore        SubStoreConfig     `yaml:"substore,omitempty" json:"substore,omitempty"`
+	Subscriptions   []SubscriptionSpec `yaml:"subscriptions" json:"subscriptions"`
 }
 
 type NodesConfig struct {
@@ -605,6 +606,7 @@ func (s SubscriptionSpec) IsEnabled() bool {
 }
 
 type RouteRule struct {
+	Upstreams     []string        `yaml:"upstreams,omitempty" json:"upstreams,omitempty"`
 	Kind          string          `yaml:"kind" json:"kind"`
 	Entry         SelectorSpec    `yaml:"entry" json:"entry"`
 	Exit          *SelectorSpec   `yaml:"exit,omitempty" json:"exit,omitempty"`
@@ -712,25 +714,27 @@ const (
 )
 
 type NodeSpec struct {
-	ClusterID      string                 `json:"cluster_id"`
-	NodeID         string                 `json:"node_id"`
-	NodeName       string                 `json:"node_name"`
-	Role           string                 `json:"role"`
-	DesiredGen     uint64                 `json:"desired_gen"`
-	DesiredHash    string                 `json:"desired_hash"`
-	ControlPlanes  []ControlPlaneEndpoint `json:"control_planes,omitempty"`
-	Maintenance    MaintenanceConfig      `json:"maintenance"`
-	Hy2            DesiredHy2             `json:"hy2"`
-	AllowDirect    bool                   `json:"allow_direct"`
-	DirectPolicy   string                 `json:"direct_policy,omitempty"`
-	NoProxy        bool                   `json:"no_proxy,omitempty"`
-	ExposeExit     bool                   `json:"expose_exit,omitempty"`
-	ExposeHy2Exit  bool                   `json:"expose_hy2_exit,omitempty"`
-	Upstreams      []DesiredUpstream      `json:"upstreams,omitempty"`
-	RevokedPeerIDs []string               `json:"revoked_peer_ids,omitempty"`
-	SubMemberships []string               `json:"sub_memberships,omitempty"`
-	Signature      string                 `json:"signature,omitempty"`
-	SigningCertPEM string                 `json:"signing_cert_pem,omitempty"`
+	StaticUpstreams   []StaticTarget         `json:"static_upstreams,omitempty"`
+	StaticDirectGuard bool                   `json:"static_direct_guard,omitempty"`
+	ClusterID         string                 `json:"cluster_id"`
+	NodeID            string                 `json:"node_id"`
+	NodeName          string                 `json:"node_name"`
+	Role              string                 `json:"role"`
+	DesiredGen        uint64                 `json:"desired_gen"`
+	DesiredHash       string                 `json:"desired_hash"`
+	ControlPlanes     []ControlPlaneEndpoint `json:"control_planes,omitempty"`
+	Maintenance       MaintenanceConfig      `json:"maintenance"`
+	Hy2               DesiredHy2             `json:"hy2"`
+	AllowDirect       bool                   `json:"allow_direct"`
+	DirectPolicy      string                 `json:"direct_policy,omitempty"`
+	NoProxy           bool                   `json:"no_proxy,omitempty"`
+	ExposeExit        bool                   `json:"expose_exit,omitempty"`
+	ExposeHy2Exit     bool                   `json:"expose_hy2_exit,omitempty"`
+	Upstreams         []DesiredUpstream      `json:"upstreams,omitempty"`
+	RevokedPeerIDs    []string               `json:"revoked_peer_ids,omitempty"`
+	SubMemberships    []string               `json:"sub_memberships,omitempty"`
+	Signature         string                 `json:"signature,omitempty"`
+	SigningCertPEM    string                 `json:"signing_cert_pem,omitempty"`
 }
 
 // CheckGeneration permits re-signing an identical target, including generation zero.
@@ -909,6 +913,8 @@ func (k SemanticRouteKey) String() string {
 // PublishedRoute represents a verified active client route reported back to the
 // control plane. It never carries server private keys or third-party proxy passwords.
 type PublishedRoute struct {
+	StaticGrant   uint64 `json:"static_grant,omitempty"`
+	StaticRef     string `json:"static_ref,omitempty"`
 	EntryNodeID   string `json:"entry_node_id"`
 	EntryNodeName string `json:"entry_node_name"`
 	EntryRole     string `json:"entry_role"`
@@ -1030,21 +1036,24 @@ type NodeStatus struct {
 }
 
 type ClusterNodeRecord struct {
-	NodeID           string     `json:"node_id"`
-	NodeName         string     `json:"node_name"`
-	Region           string     `json:"region,omitempty"`
-	Tags             []string   `json:"tags,omitempty"`
-	Role             string     `json:"role"`
-	IsControlPlane   bool       `json:"is_control_plane,omitempty"`
-	LeaseState       LeaseState `json:"lease_state"`
-	JoinedAt         time.Time  `json:"joined_at"`
-	LastHeartbeat    time.Time  `json:"last_heartbeat"`
-	MissedHeartbeats int        `json:"missed_heartbeats,omitempty"`
-	OfflineSince     time.Time  `json:"offline_since,omitempty"`
-	DrainingSince    time.Time  `json:"draining_since,omitempty"`
-	StateGen         uint64     `json:"state_gen"`
-	Status           NodeStatus `json:"status"`
-	DesiredSpec      NodeSpec   `json:"desired_spec"`
+	LeaveProof       *StaticLeaveProof `json:"static_leave_proof,omitempty"`
+	StaticLeaving    string            `json:"static_leaving,omitempty"`
+	StaticReceipt    string            `json:"static_receipt,omitempty"`
+	NodeID           string            `json:"node_id"`
+	NodeName         string            `json:"node_name"`
+	Region           string            `json:"region,omitempty"`
+	Tags             []string          `json:"tags,omitempty"`
+	Role             string            `json:"role"`
+	IsControlPlane   bool              `json:"is_control_plane,omitempty"`
+	LeaseState       LeaseState        `json:"lease_state"`
+	JoinedAt         time.Time         `json:"joined_at"`
+	LastHeartbeat    time.Time         `json:"last_heartbeat"`
+	MissedHeartbeats int               `json:"missed_heartbeats,omitempty"`
+	OfflineSince     time.Time         `json:"offline_since,omitempty"`
+	DrainingSince    time.Time         `json:"draining_since,omitempty"`
+	StateGen         uint64            `json:"state_gen"`
+	Status           NodeStatus        `json:"status"`
+	DesiredSpec      NodeSpec          `json:"desired_spec"`
 }
 
 type ClusterState struct {
