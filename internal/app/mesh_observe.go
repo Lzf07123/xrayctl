@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -90,7 +91,7 @@ func (rt meshRuntime) observeCluster() (clusterView, error) {
 	view.RolloutSummary = mesh.BuildRolloutSummaryWithOptions(compiled, records, meta, mesh.RolloutSummaryOptions{
 		RemoteSubStoreRequired: mesh.IsRemoteSubStoreConfigured(dir, compiled.SubStore), SubMetaErr: metaErr,
 	})
-	view.RolloutSummary.StaticCleanup, err = mesh.StaticCleanupStatus(dir)
+	err = attachSecurityCleanup(dir, &view.RolloutSummary, meta, metaErr)
 	if err != nil {
 		return clusterView{}, err
 	}
@@ -98,8 +99,76 @@ func (rt meshRuntime) observeCluster() (clusterView, error) {
 	return view, nil
 }
 
+func attachSecurityCleanup(dir string, s *mesh.RolloutSummary, meta map[string]mesh.SubPushMeta, metaErr error) error {
+	rows, err := mesh.StaticCleanupStatus(dir)
+	if err != nil {
+		return err
+	}
+	s.StaticCleanup, s.SecurityCleanup = rows, "Complete"
+	if _, err := os.Lstat(filepath.Join(dir, "static-purge.pending")); !os.IsNotExist(err) {
+		trust, e := mesh.LoadRootTrust(dir)
+		if e != nil {
+			return e
+		}
+		for i := range s.Nodes {
+			if s.Nodes[i].NodeID == trust.NodeID {
+				s.Nodes[i].StaticPurgePending = true
+			}
+		}
+	}
+	for _, node := range s.Nodes {
+		if node.StaticPurgePending {
+			s.SecurityCleanup = "Pending"
+		}
+	}
+	for _, r := range rows {
+		if !r.Reported || len(r.Pending) > 0 {
+			s.SecurityCleanup = "Pending"
+		}
+	}
+	for name, m := range meta {
+		for _, r := range m.Retirements {
+			if r.ConfirmedAt.IsZero() {
+				if name != r.Subscription || !routeName.MatchString(name) {
+					return errors.New("远端退役记录异常")
+				}
+				s.RemoteRetirements = append(s.RemoteRetirements, r)
+				s.SecurityCleanup = "Pending"
+			}
+		}
+	}
+	slices.SortFunc(s.RemoteRetirements, func(a, b mesh.RemoteRetirement) int {
+		if a.Subscription == b.Subscription {
+			return strings.Compare(a.TargetID, b.TargetID)
+		}
+		return strings.Compare(a.Subscription, b.Subscription)
+	})
+	if metaErr != nil {
+		s.SecurityCleanup = "Unknown"
+	}
+	return nil
+}
+
 func (v *clusterView) collectAlerts(meta map[string]mesh.SubPushMeta, metaErr error) {
+	for _, r := range v.StaticCleanup {
+		if len(r.Pending) != 0 {
+			message := fmt.Sprintf("供应商凭据待轮换并确认停用 %v", r.Pending)
+			if len(r.SharedWith) > 0 {
+				message += "，共享入口 " + strings.Join(r.SharedWith, ", ")
+			}
+			v.alerts = append(v.alerts, clusterAlert{"critical", "static_rotation_pending", r.Name, message})
+		}
+		if !r.Reported {
+			v.alerts = append(v.alerts, clusterAlert{"warning", "static_cleanup_unconfirmed", r.Name, "尚未收到匹配的静态凭据清理回执"})
+		}
+	}
+	for _, r := range v.RemoteRetirements {
+		v.alerts = append(v.alerts, clusterAlert{"warning", "remote_retirement_pending", r.Subscription, "旧订阅目标待确认，请核对 mesh sub status"})
+	}
 	for _, n := range v.Nodes {
+		if n.StaticPurgePending {
+			v.alerts = append(v.alerts, clusterAlert{"critical", "static_purge_pending", n.NodeName, "静态凭据磁盘清理尚未完成，请检查到期检查服务与协调日志"})
+		}
 		switch n.Phase {
 		case mesh.PhaseOffline:
 			v.alerts = append(v.alerts, clusterAlert{"critical", "node_offline", n.NodeName, "节点已离线，请检查心跳和控制面连接"})

@@ -39,7 +39,7 @@ func (s *NodeSpec) addStatic(prev NodeSpec, d StaticDefinition, protos []string)
 	i := slices.IndexFunc(s.StaticUpstreams, func(u StaticTarget) bool { return u.Name == d.Name })
 	if i < 0 {
 		grant := prev.DesiredGen + 1
-		if old, ok := prev.StaticTarget(d.Name); ok {
+		if old, ok := prev.StaticTarget(d.Name); ok && old.StaticDefinition == d {
 			grant = old.Grant
 		}
 		i = len(s.StaticUpstreams)

@@ -22,14 +22,16 @@ import (
 )
 
 const (
-	meshUserName      = "_xrayctl-mesh"
-	meshAgentUnit     = "xrayctl-mesh.service"
-	meshIssuerSocket  = "xrayctl-mesh-issuer.socket"
-	meshIssuerService = "xrayctl-mesh-issuer.service"
-	meshSyncService   = "xrayctl-sync.service"
-	meshSyncPath      = "xrayctl-sync.path"
-	meshSyncTimer     = "xrayctl-sync.timer"
-	xrayctlBinPath    = "/usr/local/bin/xrayctl"
+	meshUserName       = "_xrayctl-mesh"
+	meshAgentUnit      = "xrayctl-mesh.service"
+	meshIssuerSocket   = "xrayctl-mesh-issuer.socket"
+	meshIssuerService  = "xrayctl-mesh-issuer.service"
+	meshSyncService    = "xrayctl-sync.service"
+	meshSyncPath       = "xrayctl-sync.path"
+	meshSyncTimer      = "xrayctl-sync.timer"
+	staticGuardTimer   = "xrayctl-static-guard.timer"
+	staticGuardService = "xrayctl-static-guard.service"
+	xrayctlBinPath     = "/usr/local/bin/xrayctl"
 )
 
 const meshAgentUnitText = `[Unit]
@@ -149,7 +151,34 @@ Unit=xrayctl-sync.service
 WantedBy=timers.target
 `
 
+const staticGuardTimerText = `[Unit]
+Description=Check the signed static upstream lease independently of mesh sync
+
+[Timer]
+OnBootSec=5s
+OnUnitInactiveSec=10s
+AccuracySec=1s
+Unit=xrayctl-static-guard.service
+
+[Install]
+WantedBy=timers.target
+`
+
+const staticGuardServiceText = `[Unit]
+Description=Stop xrayctl on invalid static leases and retry cleanup
+
+[Service]
+Type=oneshot
+ExecStart=` + xrayctlBinPath + ` mesh _static-guard
+UMask=0077
+ProtectHome=yes
+PrivateTmp=yes
+TimeoutStartSec=60
+`
+
 var allMeshUnits = []string{
+	staticGuardTimer,
+	staticGuardService,
 	meshAgentUnit,
 	meshIssuerSocket,
 	meshIssuerService,
@@ -220,12 +249,14 @@ func (m meshSystemd) installUnits(isControlPlane bool) error {
 		return nil
 	}
 	files := map[string]string{
-		meshAgentUnit:   meshAgentUnitText,
-		meshSyncService: meshSyncServiceText,
-		meshSyncPath:    meshSyncPathText,
-		meshSyncTimer:   meshSyncTimerText,
+		meshAgentUnit:      meshAgentUnitText,
+		meshSyncService:    meshSyncServiceText,
+		meshSyncPath:       meshSyncPathText,
+		meshSyncTimer:      meshSyncTimerText,
+		staticGuardTimer:   staticGuardTimerText,
+		staticGuardService: staticGuardServiceText,
 	}
-	enableUnits := []string{meshAgentUnit, meshSyncPath, meshSyncTimer}
+	enableUnits := []string{staticGuardTimer, meshAgentUnit, meshSyncPath, meshSyncTimer}
 	if isControlPlane {
 		files[meshIssuerSocket] = meshIssuerSocketText
 		files[meshIssuerService] = meshIssuerServiceText
@@ -409,7 +440,7 @@ func fixMeshOwnership(meshDir string) error {
 	for _, name := range []string{
 		"ca.key.json", mesh.ControlKeysFile, "tokens.json", "tokens.json.lock", "revoked.json.lock", "revoked.json.bak",
 		"substore.secret.yaml", "local_policy.json", "tombstones.json", "sync_meta.json", "root_trust.json",
-		"leave_tx.json", mesh.StaticKeyFile, "static-vault.json", "static-purge.pending",
+		"leave_tx.json", mesh.StaticKeyFile, mesh.StaticVaultKey, "static-vault.json", "static-purge.pending", "static-safety.json", "static-safety.lock",
 	} {
 		errs = errors.Join(errs, safeChownChmodRegular(filepath.Join(meshDir, name), 0, 0, 0600))
 	}

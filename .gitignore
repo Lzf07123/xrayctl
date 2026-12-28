@@ -20,6 +20,28 @@
 .env.*
 
 # Cluster secrets and runtime state
+xrayctl-upstreams/
+static-vault.json
+static-vault.key
+static-vault.lock
+static.key.lock
+static-lease.json
+static-purge.pending
+static-safety.json
+static-safety.lock
+static-cleanup.json
+mesh-retirement-*.json
+mesh-backup-audit.jsonl
+backup-manifest.json
+.mesh-tmp-*
+spec.pending
+spec.lock
+tombstones.json
+sync_meta.json
+events.jsonl
+agent/spec.json
+agent/status.json
+agent/sync.trigger
 substore.secret.yaml
 substore.secret.yml
 ca.key.json

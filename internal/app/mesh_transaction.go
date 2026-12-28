@@ -301,7 +301,9 @@ func (p *specPlan) commit(dir string, id mesh.AgentIdentity, data []byte, source
 	if err != nil {
 		return p.changed, err
 	}
-	if err = mesh.PrepareStatic(dir, p.next.Spec, p.state, revoked, true); err != nil {
+	nextState := p.state
+	nextState.SpecGen = p.after.DesiredGen
+	if err = mesh.PrepareStatic(dir, p.next.Spec, nextState, revoked, true); err != nil {
 		return p.changed, err
 	}
 	if err = persistTargets(dir, raw, p.after.NodeSpecs[id.NodeID]); err != nil {

@@ -622,6 +622,24 @@ subscriptions:
 	// 7. Verify uninstall --purge --apply leaves ZERO residue on a joined mesh node!
 	// Write mock mesh unit files into testManager's unit directory first.
 	unitDir := filepath.Dir(twRT.dep.service.unit)
+	// An unsafe unit path must stop purge before the identity or journal
+	// disappears. Resolving it should let the same command resume.
+	blocked := filepath.Join(unitDir, staticGuardTimer)
+	if err := os.Mkdir(blocked, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := twRT.dep.uninstallWithOptions(uninstallOptions{path: twRT.statePath, apply: true, purge: true, out: io.Discard, coreDir: t.TempDir()}); err == nil {
+		t.Fatal("purge ignored a mesh unit removal failure")
+	}
+	if tx, ok, err := loadLeaveTx(twRT.statePath); err != nil || !ok || !tx.Purging || tx.Reported || tx.StoppedAt.IsZero() {
+		t.Fatal("interrupted purge lost its stage or claimed cleanup")
+	}
+	if _, err := mesh.LoadAgentIdentity(twRT.meshDir()); err != nil {
+		t.Fatal("interrupted purge removed the identity before unit cleanup")
+	}
+	if err := os.Remove(blocked); err != nil {
+		t.Fatal(err)
+	}
 	for _, u := range allMeshUnits {
 		if err := os.WriteFile(filepath.Join(unitDir, u), []byte("[Unit]\n"), 0644); err != nil {
 			t.Fatal(err)
@@ -997,6 +1015,56 @@ subscriptions:
 	if starts != manager.starts {
 		t.Fatal("unchanged assignment restarted the service")
 	}
+	if err := os.WriteFile(secret, []byte("socks5://test:synthetic-password2@1.1.1.1:1080"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	run("static", "import", "--ref", "us-v2", "--file", secret)
+	if err := os.WriteFile(file, []byte(strings.ReplaceAll(declaration, "us-v1", "us-v2")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	run("apply", "--file", file)
+	view, err := rt.observeCluster()
+	if err != nil || len(view.StaticCleanup) != 1 || !view.StaticCleanup[0].Reported || view.StaticCleanup[0].Withdrawn ||
+		!slices.Equal(view.StaticCleanup[0].Pending, []string{"us-v1"}) || view.SecurityCleanup != "Pending" {
+		t.Fatalf("rotation did not track the previous grant separately, %v", err)
+	}
+	if !strings.Contains(run("metrics"), "xrayctl_mesh_static_rotation_pending 1") {
+		t.Fatal("missing rotation metric")
+	}
+	run("static", "retire", "--ref", "us-v1", "--apply")
+	if out := run("rollout", "status", "--json"); !strings.Contains(out, `"security_cleanup": "Complete"`) {
+		t.Fatal("confirmed rotation still pending")
+	}
+	rotated, err := load(rt.statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := readNode(filepath.Dir(rt.statePath), rotated.Revision)
+	if err != nil || len(next.Upstreams) != 1 || next.Upstreams[0].StaticGrant == n.Upstreams[0].StaticGrant || n.clientEntry(n.paths()[0]).UUID == next.clientEntry(next.paths()[0]).UUID {
+		t.Fatal("reused static grant or client after rotation")
+	}
+	target := strings.Repeat("a", 32)
+	if err := mesh.UpdateSubPushMetaMap(rt.meshDir(), func(meta map[string]mesh.SubPushMeta) error {
+		m := meta["only"]
+		m.LastPushedTargetID, m.RemoteEnabled, m.LastPushAt = target, true, time.Now().UTC()
+		meta["only"] = m
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	run("apply", "--file", file)
+	run("sub", "clear", "--apply")
+	run("sub", "retire", "--subscription", "only", "--target-id", target)
+	if alerts, err := runMeshCapture(t, rt, "", "alerts", "--json"); err == nil || !strings.Contains(alerts, "remote_retirement_pending") {
+		t.Fatal("preview or credential cleanup lost remote retirement")
+	}
+	if _, err := runMeshCapture(t, rt, "", "sub", "retire", "--subscription", "only", "--target-id", "wrong", "--apply"); err == nil {
+		t.Fatal("unmatched remote confirmation accepted")
+	}
+	run("sub", "retire", "--subscription", "only", "--target-id", target, "--apply")
+	if !strings.Contains(run("metrics"), "xrayctl_mesh_remote_retirement_pending 0") {
+		t.Fatal("remote confirmation not reflected")
+	}
 	run("leave", "--apply", "--json")
 	after, err := load(rt.statePath)
 	if err != nil || after.Static || after.Previous == s.Revision {
@@ -1008,6 +1076,37 @@ subscriptions:
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(rt.statePath), "revisions", s.Revision)); !os.IsNotExist(err) {
 		t.Fatal("leave retained a revision containing the third-party credential")
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(rt.statePath), "revisions", rotated.Revision)); !os.IsNotExist(err) {
+		t.Fatal("leave retained rotated revision")
+	}
+	if backups := run("backup", "list", "--json"); !strings.Contains(backups, "review_at") || strings.Contains(backups, "static-vault") {
+		t.Fatal("invalid backup inventory")
+	}
+	backups, err := filepath.Glob(filepath.Join(filepath.Dir(rt.statePath), "mesh-leave-backup-*"))
+	if err != nil || len(backups) != 1 {
+		t.Fatal("expected a controlled backup")
+	}
+	for _, name := range []string{"static-vault.json", mesh.StaticVaultKey, mesh.StaticKeyFile, "agent/static-lease.json"} {
+		if _, err := os.Lstat(filepath.Join(backups[0], name)); !os.IsNotExist(err) {
+			t.Fatal("backup retained credential material")
+		}
+	}
+	name := filepath.Base(backups[0])
+	run("backup", "destroy", "--name", name)
+	extra := filepath.Join(backups[0], "unmanaged")
+	if err := os.WriteFile(extra, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runMeshCapture(t, rt, "", "backup", "destroy", "--name", name, "--apply"); err == nil {
+		t.Fatal("backup destroy accepted unrelated files")
+	}
+	if err := os.Remove(extra); err != nil {
+		t.Fatal(err)
+	}
+	run("backup", "destroy", "--name", name, "--apply")
+	if _, err := os.Lstat(backups[0]); !os.IsNotExist(err) {
+		t.Fatal("confirmed backup removal failed")
 	}
 }
 
@@ -1134,8 +1233,35 @@ subscriptions:
 	if err := checkStaticStart(tw.statePath); err == nil {
 		t.Fatal("permitted startup without a lease")
 	}
+	unlock, err := acquire(tw.statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = tw.dep.guardStatic(tw.statePath, false)
+	unlock()
+	safety, readErr := loadStaticSafety(tw.meshDir())
+	if err != nil || readErr != nil || !safety.Pending || safety.Until.IsZero() || safety.StoppedAt.IsZero() || !safety.CleanedAt.IsZero() {
+		t.Fatalf("lease guard did not stop independently of deployment lock, %v %v", err, readErr)
+	}
 	if res, err := tw.dep.reconcileMeshNode(tw.statePath, true, false, nil); err != nil || res.DirectAllowed || res.EgressMode != mesh.EgressBlocked {
 		t.Fatalf("offline cleanup failed, mode=%s err=%v", res.EgressMode, err)
+	}
+	if s, err := loadStaticSafety(tw.meshDir()); err != nil || s.Pending || s.CleanedAt.Before(safety.StoppedAt) {
+		t.Fatal("offline cleanup did not record disk cleanup after stop")
+	}
+	if _, err := runMeshCapture(t, tw, "", "leave", "--force", "--apply"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(tw.meshDir()); !os.IsNotExist(err) {
+		t.Fatal("forced leave retained identity")
+	}
+	ledgers, err := filepath.Glob(filepath.Join(filepath.Dir(tw.statePath), "mesh-retirement-*.json"))
+	if err != nil || len(ledgers) != 1 {
+		t.Fatal("lost unconfirmed forced leave record")
+	}
+	b, err := os.ReadFile(ledgers[0])
+	if err != nil || !bytes.Contains(b, []byte("test-v1")) || bytes.Contains(b, []byte("synthetic-password")) {
+		t.Fatal("invalid forced leave record")
 	}
 }
 

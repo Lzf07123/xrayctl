@@ -1815,6 +1815,9 @@ func (s *ControlPlaneServer) authenticateMTLS(r *http.Request) (nodeID string, l
 }
 
 func sanitizeWorkerHeartbeatStatus(rec ClusterNodeRecord, status *NodeStatus) error {
+	if p := status.StaticSync; p != nil && (len(p.PublicKey) != ed25519.PublicKeySize || len(p.Signature) != ed25519.SignatureSize) {
+		return errors.New("静态清理回执格式无效")
+	}
 	status.Software = status.Software.Validated()
 	if status.UptimeSeconds < 0 || status.UptimeSeconds > 100*365*86400 {
 		status.UptimeSeconds = 0

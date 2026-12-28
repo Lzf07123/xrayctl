@@ -281,7 +281,7 @@ func (d deployment) resolveEndpoint(old selection, prior serviceState, owned int
 					key := linkKey(proto, up.Name)
 					delete(r.restoredLinks, key)
 					if !slices.ContainsFunc(current.Upstreams, func(old upstream) bool {
-						return old.isClusterStatic() && old.Name == up.Name && old.StaticGrant == up.StaticGrant && old.permits(proto)
+						return old.isClusterStatic() && old.Name == up.Name && old.StaticGrant == up.StaticGrant && old.StaticRef == up.StaticRef && old.permits(proto)
 					}) {
 						delete(n.Links, key)
 					}

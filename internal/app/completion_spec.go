@@ -263,6 +263,16 @@ func meshSubcommands() []cmdSpec {
 				{Name: "json", Desc: "以 JSON 输出本机策略", Kind: compBool},
 			}},
 		}},
+		{Name: "backup", Desc: "管理控制机退群灾备", Subcmds: []cmdSpec{
+			{Name: "list", Desc: "查看清单与复核期限", Flags: []flagSpec{
+				{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
+			}},
+			{Name: "destroy", Desc: "删除指定受控备份", Flags: []flagSpec{
+				{Name: "name", Desc: "单个备份目录名", Kind: compString},
+				{Name: "apply", Desc: "确认删除", Kind: compBool},
+				{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
+			}},
+		}},
 		{Name: "static", Desc: "管理集群静态上游凭据", Subcmds: []cmdSpec{
 			{Name: "import", Desc: "导入版本化私有链接", Flags: []flagSpec{
 				{Name: "ref", Desc: "凭据版本", Kind: compString},
@@ -299,6 +309,12 @@ func meshSubcommands() []cmdSpec {
 				{Name: "subscription", Desc: "仅同步指定订阅名", Kind: compDynamic, Dynamic: "mesh-sub"},
 				{Name: "apply", Desc: "执行无损推送", Kind: compBool},
 				{Name: "force", Desc: "强制忽略指纹缓存推送", Kind: compBool},
+				{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
+			}},
+			{Name: "retire", Desc: "确认旧订阅目标已退役", Flags: []flagSpec{
+				{Name: "subscription", Desc: "旧订阅名", Kind: compString},
+				{Name: "target-id", Desc: "旧目标指纹", Kind: compString},
+				{Name: "apply", Desc: "登记管理员确认", Kind: compBool},
 				{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
 			}},
 			{Name: "clear", Desc: "预览或清理本地 Sub-Store 凭据与状态", Flags: []flagSpec{

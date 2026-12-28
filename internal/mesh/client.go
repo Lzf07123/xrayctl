@@ -306,6 +306,11 @@ func (a *NodeAgent) Step(ctx context.Context) (specChanged bool, renewed bool, e
 	status.NodeID = a.id.NodeID
 	status.NodeName = a.id.NodeName
 	status.Role = a.id.Role
+	_, purgeErr := os.Lstat(filepath.Join(a.MeshDir, "static-purge.pending"))
+	status.StaticPurgePending = !os.IsNotExist(purgeErr)
+	if status.StaticPurgePending {
+		status.StaticSync = nil
+	}
 	if _, exp, cerr := NeedsCertRenewal(a.id.ClientCertPEM, a.now()); cerr == nil {
 		status.CertExpiresAt = exp
 	}

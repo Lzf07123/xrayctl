@@ -34,8 +34,20 @@ jobs:
               "ca.key.json", "tokens.json", "root_trust.json",
               "substore.secret.yaml", "substore.secret.yml",
               "identity.json", "revoked.json.bak",
+              "control.keys.json", "static-vault.json", "static-vault.lock",
+              "static-lease.json", "static.key.lock", "static-purge.pending",
+              "static-safety.json", "static-safety.lock", "static-cleanup.json",
+              "cluster_state.json", "server.json", "node.json", "client.json",
+              "mesh-leave.pending", "mesh-backup-audit.jsonl", "backup-manifest.json",
+              "spec.pending", "sync_meta.json", "tombstones.json", "events.jsonl",
           }
-          bad = [p for p in tracked if p.rsplit("/", 1)[-1] in forbidden_names]
+          def sensitive(p):
+              name = p.rsplit("/", 1)[-1]
+              return (name in forbidden_names or name.endswith((".key", ".pem", ".uri"))
+                      or name.startswith((".mesh-tmp-", "mesh-retirement-"))
+                      or any(d.startswith("mesh-leave-backup-") or d in {"agent", "subscriptions", "revisions", "xrayctl-upstreams"}
+                             for d in p.split("/")[:-1]))
+          bad = [p for p in tracked if sensitive(p)]
           if bad:
               print(f"ERROR: sensitive runtime files tracked in git: {bad}", file=sys.stderr)
               sys.exit(1)

@@ -103,13 +103,27 @@ func (rt meshRuntime) cmdStatic(action string, o meshCLIOptions) error {
 				return errors.New("当前 YAML 仍引用该版本，请先移除引用或完成轮换")
 			}
 		}
+		var affected []string
+		holders, err := mesh.StaticHolders(dir)
+		if err != nil {
+			return err
+		}
+		for _, h := range holders {
+			if slices.Contains(h.Pending, o.id) {
+				affected = append(affected, h.Name)
+			}
+		}
 		if err := mesh.RetireStatic(dir, o.id, o.apply); err != nil {
 			return err
 		}
+		result["affected_nodes"] = affected
 		result["ref"], result["applied"] = o.id, o.apply
 		msg = "仅预览 · 确认供应商已停用并断开旧会话后，加 --apply 删除旧凭据副本"
 		if o.apply {
 			msg = "已登记供应商停用确认并移除旧凭据副本"
+		}
+		if len(affected) > 0 {
+			msg += " · 涉及入口 " + strings.Join(affected, ", ")
 		}
 	}
 	if o.jsonOutput {
@@ -177,6 +191,9 @@ func resumeStaticPurge(path string) error {
 	if err := purgeStaticHistory(path, nil); err != nil {
 		return err
 	}
+	if err := finishStaticSafety(meshDirForState(path)); err != nil {
+		return err
+	}
 	return removeFile(marker)
 }
 
@@ -185,6 +202,11 @@ func checkLeavePending(path string) error {
 		return nil
 	} else if err != nil {
 		return err
+	}
+	if tx, ok, err := loadLeaveTx(path); err != nil {
+		return err
+	} else if ok && tx.Purging {
+		return errors.New("卸载尚未完成，请继续 uninstall --purge --apply")
 	}
 	return errors.New("退群尚未完成，请继续 mesh leave --apply")
 }
@@ -212,9 +234,6 @@ func removeLeaveBackup(path, backup string) error {
 // so reachable members can fetch the withdrawal before the tunnel is removed.
 func (rt meshRuntime) withdrawStaticBeforeLeave(t mesh.RootTrust, id mesh.AgentIdentity, tx leaveTransaction) error {
 	dir := rt.meshDir()
-	if err := mesh.WriteFileAtomic(filepath.Join(tx.BackupDir, "static-cleanup.json"), asJSON(tx.StaticHolders), 0600); err != nil {
-		return err
-	}
 	spec, err := currentDeclaration(dir)
 	if err != nil {
 		return err
@@ -378,7 +397,7 @@ func purgeStaticHistory(path string, leaving *leaveTransaction) error {
 			return err
 		}
 		sameMember := leaving != nil && prev.Mesh != nil && prev.Mesh.ClusterID == leaving.ClusterID && prev.Mesh.NodeID == leaving.NodeID
-		if !staleStatic(prev, active) && !(sameMember && (leaving.LeaveID != "" || len(leaving.StaticHolders) != 0)) {
+		if !staleStatic(prev, active) && !(sameMember && (leaving.LeaveID != "" || len(leaving.StaticHolders) != 0 || len(leaving.StaticTargets) != 0)) {
 			continue
 		}
 		if err := verifyRevision(dir, id, staged); err != nil {

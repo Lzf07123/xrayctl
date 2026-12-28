@@ -113,6 +113,8 @@ sudo /usr/local/bin/xrayctl status
 
 使用 v1.9 的[集群静态上游](cluster-static.md)前，请确认控制机和入口运行的是新版 Mesh 服务。旧版升级的入口需执行 `mesh static key`，由控制机核对公钥并执行 `mesh static bind`。新版新入群的成员在注册时自动绑定。
 
+升级到 v1.9.1 后，在控制机和各成员机分别执行 `sudo /usr/local/bin/xrayctl upstream sync --apply` 安装独立的静态授权检查定时器。用 `mesh status --json` 核对 `xrayctl-static-guard.timer` 已启用且运行中。控制机首次协调或更新凭据库时会加密旧库，升级前请核对原始凭据的受保护备份。旧版程序无法读取新库。
+
 **从使用 Xray-core 26.11.9 的旧版本（v0.5–v1.6 早期构建）更新到内置 Xray-core 26.12.22 的新版**时，先将新版 CLI 安装到原管理程序路径（或在新目录解压完整包），执行 `sudo /usr/local/bin/xrayctl status --json=false` 核对当前 `version`（`26.11.9`）与 `bundled_version`（`26.12.22`）。已有节点在未迁移核心前不会自动重启服务，如需将运行中的 Xray-core 升级至 `26.12.22`，请按下方[迁移核心](#迁移核心)执行 `plan` 与 `up --upgrade-core`。升级时 Hysteria2 默认关闭，启用前请查看[应急入口配置](operations.md#hysteria2-应急入口)。自动化脚本请留意 [status 的 zone_active 和 bundled_version 字段](operations.md#检查连接)。
 
 从 v0.6 起，写操作会留下普通文件 `selection.json.lock`。进程退出时内核自动释放锁，日常操作中文件保留是正常现象；仅在执行 `uninstall --purge --apply` 且状态目录内无其他异常或未知残留时才会一并移除该锁文件与 `/var/lib/xrayctl`。请统一使用新版管理节点，旧版会把该文件视为锁冲突。若同名路径是 v0.5 遗留的**目录**，请先检查是否仍有进程运行，并核对服务配置、选参状态及防火墙规则。新版不会接管旧目录，也无法恢复旧版没有记录的变更。

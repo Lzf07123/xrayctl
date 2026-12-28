@@ -30,6 +30,24 @@ func (v clusterView) writeMetrics(out io.Writer) error {
 	fmt.Fprintf(&b, "xrayctl_mesh_desired_generation %d\n", v.DesiredGen)
 	gauge("converged")
 	fmt.Fprintf(&b, "xrayctl_mesh_converged %d\n", metricBool(v.Converged))
+	gauge("security_cleanup_complete")
+	fmt.Fprintf(&b, "xrayctl_mesh_security_cleanup_complete %d\n", metricBool(v.SecurityCleanup == "Complete"))
+	unconfirmed := 0
+	refs := make(map[string]bool)
+	for _, r := range v.StaticCleanup {
+		if !r.Reported {
+			unconfirmed++
+		}
+		for _, ref := range r.Pending {
+			refs[ref] = true
+		}
+	}
+	gauge("static_cleanup_unconfirmed")
+	fmt.Fprintf(&b, "xrayctl_mesh_static_cleanup_unconfirmed %d\n", unconfirmed)
+	gauge("static_rotation_pending")
+	fmt.Fprintf(&b, "xrayctl_mesh_static_rotation_pending %d\n", len(refs))
+	gauge("remote_retirement_pending")
+	fmt.Fprintf(&b, "xrayctl_mesh_remote_retirement_pending %d\n", len(v.RemoteRetirements))
 	gauge("nodes")
 	fmt.Fprintf(&b, "xrayctl_mesh_nodes %d\n", v.TotalNodes)
 	gauge("node_info")
@@ -77,7 +95,13 @@ func (v clusterView) writeMetrics(out io.Writer) error {
 	gauge("alerts")
 	fmt.Fprintf(&b, "xrayctl_mesh_alerts %d\n", len(v.alerts))
 	gauge("alert")
+	seen := make(map[[3]string]bool)
 	for _, a := range v.alerts {
+		key := [3]string{a.Severity, a.Code, a.Target}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		fmt.Fprintf(&b, "xrayctl_mesh_alert{severity=%q,code=%q,target=%q} 1\n", a.Severity, a.Code, a.Target)
 	}
 	_, err := io.WriteString(out, b.String())

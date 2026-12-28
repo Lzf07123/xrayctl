@@ -1,7 +1,6 @@
 package app
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -76,6 +75,7 @@ type cleanupDirItem struct {
 }
 
 type cleanupReport struct {
+	Retirement      *leaveTransaction       `json:"retirement,omitempty"`
 	OK              bool                    `json:"ok"`
 	Applied         bool                    `json:"applied"`
 	Mode            string                  `json:"mode"`
@@ -156,6 +156,13 @@ func (d deployment) uninstallWithOptions(opts uninstallOptions) error {
 
 	unlock := func() {}
 	if opts.apply && dirExists {
+		if opts.purge {
+			unlockSpec, err := defaultMeshRuntime(d, opts.path).lockControlMutation()
+			if err != nil {
+				return err
+			}
+			defer unlockSpec()
+		}
 		var err error
 		unlock, err = acquire(opts.path)
 		if err != nil {
@@ -378,7 +385,17 @@ func (d deployment) uninstallWithOptions(opts uninstallOptions) error {
 	meshDir := meshDirForState(opts.path)
 	_, meshStatErr := os.Lstat(meshDir)
 	meshExists := meshStatErr == nil
+	var retiring mesh.AgentIdentity
+	rt := defaultMeshRuntime(d, opts.path)
+	rt.systemd = meshSystemd{unitDir: filepath.Dir(d.service.unit), ctl: d.service.ctl, label: d.service.label}
 	if opts.purge && d.service.unit != "" && dirExists {
+		if meshStatErr != nil && !os.IsNotExist(meshStatErr) {
+			return meshStatErr
+		}
+		report.Retirement, retiring, err = rt.planRetirement(meshExists)
+		if err != nil {
+			return err
+		}
 		unknownDirEntries, revsDirExists, err = planStateDirCleanup(opts.path, dir, d.service.unit, revReport, &report)
 		if err != nil {
 			return err
@@ -412,23 +429,14 @@ func (d deployment) uninstallWithOptions(opts uninstallOptions) error {
 		return writeCleanupReport(opts.out, opts.jsonOutput, report)
 	}
 
-	// Best-effort draining notification BEFORE Phase 1/removeCore removes xrayctl-core,
-	// while the REALITY tunnel binary is still installed and verified.
-	if opts.purge && d.service.unit != "" && meshExists && filepath.Dir(d.service.unit) == "/etc/systemd/system" {
-		if id, idErr := mesh.LoadAgentIdentity(meshDir); idErr == nil && !id.IsControlPlane && len(id.ControlPlanes) > 0 {
-			rt := defaultMeshRuntime(d, opts.path)
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			if dial, cleanup, dErr := rt.dialControlPlane(ctx, id.ControlPlanes[0]); dErr == nil {
-				if ag, agErr := mesh.NewNodeAgent(meshDir, dial); agErr == nil {
-					_ = ag.SendDraining(ctx)
-					ag.Close()
-				}
-				cleanup()
-			}
-			cancel()
+	if tx := report.Retirement; tx != nil {
+		if err := rt.beginPurge(retiring, tx); err != nil {
+			return err
+		}
+		if !tx.Drained && !tx.IsControlPlane {
+			report.Warnings = append(report.Warnings, "控制机撤权未确认，请按原节点身份核查吊销状态")
 		}
 	}
-
 	// Phase 1: Transactional teardown of active service, managed ports, and state.
 	execDep := d
 	if needFirewall {
@@ -472,6 +480,12 @@ func (d deployment) uninstallWithOptions(opts uninstallOptions) error {
 	}
 
 	// Phase 2: Post-commit idempotent cleanup (revisions, pinned cores, empty dirs & lock).
+	if tx := report.Retirement; tx != nil && tx.StoppedAt.IsZero() {
+		tx.StoppedAt = time.Now().UTC()
+		if err := saveLeaveTx(opts.path, *tx); err != nil {
+			return err
+		}
+	}
 	var phase2Err error
 	if opts.purge && dirExists {
 		revReport.Resumed = 0
@@ -492,7 +506,29 @@ func (d deployment) uninstallWithOptions(opts uninstallOptions) error {
 		}
 	}
 
-	if removeCore {
+	if tx := report.Retirement; tx != nil && phase2Err == nil {
+		if revReport.Skipped > 0 {
+			phase2Err = errors.New("存在未经核实的修订，请核查后重试卸载，未发送清理回执")
+		} else if _, err := os.Lstat(filepath.Join(dir, "server.json")); !os.IsNotExist(err) {
+			phase2Err = errors.New("无法确认活动配置已经移除，未发送清理回执")
+		} else if _, err := rt.systemd.removeUnits(); err != nil {
+			phase2Err = fmt.Errorf("集群单元未移除，保留身份供重试，%w", err)
+		} else {
+			warning, err := rt.finishRetirement(retiring, tx)
+			if warning != nil {
+				report.Warnings = append(report.Warnings, "控制机尚未确认清理回执，请单独核查")
+			}
+			phase2Err = err
+			if err == nil {
+				for i := range report.Directories {
+					if report.Directories[i].Path == meshDir {
+						report.Directories[i].Action = "removed"
+					}
+				}
+			}
+		}
+	}
+	if removeCore && phase2Err == nil {
 		for _, c := range plannedCores {
 			ok, err := verifiedCore(c.path, c.hash)
 			if err != nil {
@@ -512,34 +548,7 @@ func (d deployment) uninstallWithOptions(opts uninstallOptions) error {
 	}
 
 	if opts.purge && d.service.unit != "" && dirExists && phase2Err == nil {
-		// Clean up cluster state & mesh systemd units if joined.
-		if meshExists {
-			ms := meshSystemd{unitDir: filepath.Dir(d.service.unit), ctl: d.service.ctl, label: d.service.label}
-			if _, rmErr := ms.removeUnits(); rmErr != nil {
-				report.Warnings = append(report.Warnings, fmt.Sprintf("部分集群托管单元移除告警（%v）", rmErr))
-			}
-			if err := os.RemoveAll(meshDir); err != nil {
-				phase2Err = errors.Join(phase2Err, fmt.Errorf("无法清理集群目录 %s，%w", meshDir, err))
-			} else {
-				for i := range report.Directories {
-					if report.Directories[i].Path == meshDir {
-						report.Directories[i].Action = "removed"
-					}
-				}
-			}
-		}
-		if phase2Err == nil {
-			cleanupStateDirectories(opts.path, dir, &unlock, revReport, unknownDirEntries, &report)
-			if meshExists {
-				// If state dir was retained (e.g. unknown files/skipped revisions),
-				// restore 0700 root:root so _xrayctl-mesh traversal bit is not left behind.
-				if _, statErr := os.Lstat(dir); statErr == nil {
-					if modeErr := restoreStandaloneStateDirMode(opts.path); modeErr != nil {
-						report.Warnings = append(report.Warnings, fmt.Sprintf("恢复状态目录权限 0700 失败（%v）", modeErr))
-					}
-				}
-			}
-		}
+		cleanupStateDirectories(opts.path, dir, &unlock, revReport, unknownDirEntries, &report)
 	}
 
 	if phase2Err != nil {
@@ -675,12 +684,13 @@ func planStateDirCleanup(statePath, dir, managedUnit string, revReport *cleanupR
 	}
 	base := filepath.Base(statePath)
 	allowed := map[string]bool{
-		base:              true,
-		base + ".pending": true,
-		base + ".lock":    true,
-		"server.json":     true,
-		"revisions":       true,
-		"mesh":            true,
+		"mesh-leave.pending": true,
+		base:                 true,
+		base + ".pending":    true,
+		base + ".lock":       true,
+		"server.json":        true,
+		"revisions":          true,
+		"mesh":               true,
 	}
 	if managedUnit != "" && filepath.Dir(managedUnit) == dir {
 		allowed[filepath.Base(managedUnit)] = true
@@ -853,6 +863,15 @@ func writeCleanupReport(out io.Writer, jsonOutput bool, report cleanupReport) er
 			b.WriteString("事务 · 已拆解中断的恢复记录与关联端口\n")
 		} else {
 			b.WriteString("事务 · 将拆解中断的恢复记录与关联端口\n")
+		}
+	}
+	if tx := report.Retirement; tx != nil {
+		fmt.Fprintf(&b, "集群退役 · %s · 持有凭据的节点 %d · 远端订阅待核查 %d\n", tx.NodeName, len(tx.StaticHolders), len(tx.RemoteRetirements))
+		for _, holder := range tx.StaticHolders {
+			fmt.Fprintf(&b, "  %s · 待供应商停用确认 %v\n", holder.Name, holder.Pending)
+		}
+		if report.Applied && !tx.IsControlPlane {
+			fmt.Fprintf(&b, "控制机撤权确认 %t · 清理回执送达 %t\n", tx.Drained, tx.Reported)
 		}
 	}
 	if report.Service != nil && report.Service.Status != "absent" {

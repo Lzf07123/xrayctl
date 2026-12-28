@@ -101,6 +101,7 @@ func (d *dashboardState) render(v clusterView, events []mesh.Event, width, heigh
 	} else {
 		line("Nodes %d/%d converged    Subscriptions %d/%d synced    Alerts %d", v.ConvergedCnt, v.TotalNodes, synced, enabled, len(v.alerts))
 	}
+	line("Security cleanup %s    Remote pending %d", v.SecurityCleanup, len(v.RemoteRetirements))
 	line("")
 	top := len(lines)
 	if d.page == 'd' && len(v.Nodes) > 0 {

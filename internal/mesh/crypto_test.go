@@ -36,6 +36,24 @@ func TestStaticLeaseRecipientAndWithdrawal(t *testing.T) {
 	if err := ImportStatic(dir, "us-v1", "socks5", value, []byte(value)); err != nil {
 		t.Fatal(err)
 	}
+	vaultFile := filepath.Join(dir, staticVaultFile)
+	if raw, err := os.ReadFile(vaultFile); err != nil || strings.Contains(string(raw), value) {
+		t.Fatal("vault is not sealed")
+	}
+	// A v1.9 vault must migrate even on an otherwise idempotent mutation.
+	legacy, err := readVault(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFileAtomic(vaultFile, MarshalPrettyJSON(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ImportStatic(dir, "us-v1", "socks5", value, []byte(value)); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(vaultFile); err != nil || strings.Contains(string(raw), value) {
+		t.Fatal("legacy vault remained in plaintext")
+	}
 	if err := ImportStatic(dir, "us-v1", "socks5", "changed", []byte("changed")); err == nil {
 		t.Fatal("overwrote an immutable version")
 	}
@@ -110,6 +128,22 @@ subscriptions:
 	rows, err := StaticCleanupStatus(dir)
 	if err != nil || len(rows) != 1 || rows[0].Reported || !slices.Equal(rows[0].Pending, []string{"us-v1"}) {
 		t.Fatal("withdrawal lost provider rotation or claimed remote cleanup")
+	}
+	if len(rows[0].Revocations) != 1 || rows[0].Revocations[0].Grant != ns.StaticUpstreams[0].Grant {
+		t.Fatal("withdrawal lost grant identity")
+	}
+	if err := RetireStatic(dir, "us-v1", true); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = StaticCleanupStatus(dir)
+	if err != nil || len(rows[0].Pending) > 0 || rows[0].Revocations[0].ConfirmedAt.IsZero() || rows[0].Reported {
+		t.Fatal("provider retirement must not imply a cleanup receipt")
+	}
+	if err := os.Remove(filepath.Join(dir, StaticVaultKey)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readVault(dir); err == nil {
+		t.Fatal("vault opened without its key")
 	}
 }
 

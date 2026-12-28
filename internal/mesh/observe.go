@@ -439,43 +439,46 @@ const (
 )
 
 type SubPushMeta struct {
-	HasClusterStatic   bool            `json:"has_cluster_static,omitempty"`
-	Subscription       string          `json:"subscription"`
-	Format             string          `json:"format"`
-	SubRevision        string          `json:"sub_revision"`
-	State              SubPublishState `json:"state,omitempty"`
-	RemoteEnabled      bool            `json:"remote_enabled,omitempty"`
-	TargetID           string          `json:"target_id,omitempty"`
-	LastPushedRev      string          `json:"last_pushed_rev,omitempty"`
-	LastPushedTargetID string          `json:"last_pushed_target_id,omitempty"`
-	LastPushAt         time.Time       `json:"last_push_at,omitempty"`
-	LastError          string          `json:"last_error,omitempty"`
-	RouteCount         int             `json:"route_count"`
-	DesiredCount       int             `json:"desired_count"`
-	MissingRoutes      []string        `json:"missing_routes,omitempty"`
-	EmptyGuarded       bool            `json:"empty_guarded,omitempty"`
+	Retirements        []RemoteRetirement `json:"retirements,omitempty"`
+	StaticTargetID     string             `json:"static_target_id,omitempty"`
+	HasClusterStatic   bool               `json:"has_cluster_static,omitempty"`
+	Subscription       string             `json:"subscription"`
+	Format             string             `json:"format"`
+	SubRevision        string             `json:"sub_revision"`
+	State              SubPublishState    `json:"state,omitempty"`
+	RemoteEnabled      bool               `json:"remote_enabled,omitempty"`
+	TargetID           string             `json:"target_id,omitempty"`
+	LastPushedRev      string             `json:"last_pushed_rev,omitempty"`
+	LastPushedTargetID string             `json:"last_pushed_target_id,omitempty"`
+	LastPushAt         time.Time          `json:"last_push_at,omitempty"`
+	LastError          string             `json:"last_error,omitempty"`
+	RouteCount         int                `json:"route_count"`
+	DesiredCount       int                `json:"desired_count"`
+	MissingRoutes      []string           `json:"missing_routes,omitempty"`
+	EmptyGuarded       bool               `json:"empty_guarded,omitempty"`
 }
 
 type RolloutNodeRow struct {
-	Software       SoftwareVersion `json:"software,omitzero"`
-	LastHeartbeat  time.Time       `json:"last_heartbeat,omitzero"`
-	UptimeSeconds  int64           `json:"uptime_seconds,omitempty"`
-	CertExpiresAt  time.Time       `json:"cert_expires_at,omitzero"`
-	NodeName       string          `json:"node_name"`
-	NodeID         string          `json:"node_id"`
-	Host           string          `json:"host,omitempty"`
-	Region         string          `json:"region,omitempty"`
-	Role           string          `json:"role"`
-	LeaseState     LeaseState      `json:"lease_state"`
-	Protocols      []string        `json:"protocols"`
-	DesiredGen     uint64          `json:"desired_gen"`
-	SeenGen        uint64          `json:"seen_gen"`
-	AppliedGen     uint64          `json:"applied_gen"`
-	UpstreamsReady string          `json:"upstreams_ready"`
-	StaticAssigned int             `json:"static_assigned,omitempty"`
-	StaticReady    int             `json:"static_ready,omitempty"`
-	Phase          SyncPhase       `json:"phase"`
-	Issue          string          `json:"issue,omitempty"`
+	StaticPurgePending bool            `json:"static_purge_pending,omitempty"`
+	Software           SoftwareVersion `json:"software,omitzero"`
+	LastHeartbeat      time.Time       `json:"last_heartbeat,omitzero"`
+	UptimeSeconds      int64           `json:"uptime_seconds,omitempty"`
+	CertExpiresAt      time.Time       `json:"cert_expires_at,omitzero"`
+	NodeName           string          `json:"node_name"`
+	NodeID             string          `json:"node_id"`
+	Host               string          `json:"host,omitempty"`
+	Region             string          `json:"region,omitempty"`
+	Role               string          `json:"role"`
+	LeaseState         LeaseState      `json:"lease_state"`
+	Protocols          []string        `json:"protocols"`
+	DesiredGen         uint64          `json:"desired_gen"`
+	SeenGen            uint64          `json:"seen_gen"`
+	AppliedGen         uint64          `json:"applied_gen"`
+	UpstreamsReady     string          `json:"upstreams_ready"`
+	StaticAssigned     int             `json:"static_assigned,omitempty"`
+	StaticReady        int             `json:"static_ready,omitempty"`
+	Phase              SyncPhase       `json:"phase"`
+	Issue              string          `json:"issue,omitempty"`
 }
 
 type RolloutSubRow struct {
@@ -496,19 +499,21 @@ type RolloutSubRow struct {
 }
 
 type RolloutSummary struct {
-	StaticCleanup []StaticCleanup  `json:"static_cleanup,omitempty"`
-	ClusterID     string           `json:"cluster_id"`
-	DesiredGen    uint64           `json:"desired_gen"`
-	Converged     bool             `json:"converged"`
-	TotalNodes    int              `json:"total_nodes"`
-	ConvergedCnt  int              `json:"converged_nodes"`
-	PendingCnt    int              `json:"pending_nodes"`
-	ApplyingCnt   int              `json:"applying_nodes"`
-	DegradedCnt   int              `json:"degraded_nodes"`
-	FailedCnt     int              `json:"failed_nodes"`
-	OfflineCnt    int              `json:"offline_nodes"`
-	Nodes         []RolloutNodeRow `json:"nodes"`
-	Subscriptions []RolloutSubRow  `json:"subscriptions"`
+	SecurityCleanup   string             `json:"security_cleanup"`
+	RemoteRetirements []RemoteRetirement `json:"remote_retirements,omitempty"`
+	StaticCleanup     []StaticCleanup    `json:"static_cleanup,omitempty"`
+	ClusterID         string             `json:"cluster_id"`
+	DesiredGen        uint64             `json:"desired_gen"`
+	Converged         bool               `json:"converged"`
+	TotalNodes        int                `json:"total_nodes"`
+	ConvergedCnt      int                `json:"converged_nodes"`
+	PendingCnt        int                `json:"pending_nodes"`
+	ApplyingCnt       int                `json:"applying_nodes"`
+	DegradedCnt       int                `json:"degraded_nodes"`
+	FailedCnt         int                `json:"failed_nodes"`
+	OfflineCnt        int                `json:"offline_nodes"`
+	Nodes             []RolloutNodeRow   `json:"nodes"`
+	Subscriptions     []RolloutSubRow    `json:"subscriptions"`
 }
 
 // RolloutSummaryOptions supplies control-plane context independent of
@@ -591,25 +596,26 @@ func BuildRolloutSummaryWithOptions(compiled CompiledCluster, records []ClusterN
 			}
 		}
 		summary.Nodes = append(summary.Nodes, RolloutNodeRow{
-			Software:       rec.Status.Software.Validated(),
-			LastHeartbeat:  rec.LastHeartbeat,
-			UptimeSeconds:  rec.Status.UptimeSeconds,
-			CertExpiresAt:  rec.Status.CertExpiresAt,
-			NodeName:       rec.NodeName,
-			NodeID:         rec.NodeID,
-			Host:           rec.Status.Host,
-			Region:         rec.Region,
-			Role:           rec.Role,
-			LeaseState:     rec.LeaseState,
-			Protocols:      protos,
-			DesiredGen:     rec.DesiredSpec.DesiredGen,
-			SeenGen:        rec.Status.SeenGen,
-			AppliedGen:     rec.Status.AppliedGen,
-			UpstreamsReady: fmt.Sprintf("%d/%d", readyUps+len(readyStatic), len(rec.DesiredSpec.Upstreams)+len(rec.DesiredSpec.StaticUpstreams)),
-			StaticAssigned: len(rec.DesiredSpec.StaticUpstreams),
-			StaticReady:    len(readyStatic),
-			Phase:          phase,
-			Issue:          SanitizeMessage(issue),
+			Software:           rec.Status.Software.Validated(),
+			LastHeartbeat:      rec.LastHeartbeat,
+			UptimeSeconds:      rec.Status.UptimeSeconds,
+			CertExpiresAt:      rec.Status.CertExpiresAt,
+			NodeName:           rec.NodeName,
+			NodeID:             rec.NodeID,
+			Host:               rec.Status.Host,
+			Region:             rec.Region,
+			Role:               rec.Role,
+			LeaseState:         rec.LeaseState,
+			Protocols:          protos,
+			DesiredGen:         rec.DesiredSpec.DesiredGen,
+			SeenGen:            rec.Status.SeenGen,
+			AppliedGen:         rec.Status.AppliedGen,
+			UpstreamsReady:     fmt.Sprintf("%d/%d", readyUps+len(readyStatic), len(rec.DesiredSpec.Upstreams)+len(rec.DesiredSpec.StaticUpstreams)),
+			StaticAssigned:     len(rec.DesiredSpec.StaticUpstreams),
+			StaticPurgePending: rec.Status.StaticPurgePending,
+			StaticReady:        len(readyStatic),
+			Phase:              phase,
+			Issue:              SanitizeMessage(issue),
 		})
 	}
 

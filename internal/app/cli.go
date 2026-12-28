@@ -22,7 +22,7 @@ import (
 	"xrayctl/internal/probe"
 )
 
-const cliVersion = "v1.9"
+const cliVersion = "v1.9.1"
 
 // Release builds set both values with -X, including when -buildvcs=false.
 var buildNumber = "dev"
@@ -560,6 +560,11 @@ func Run(args []string, source core.Source) error {
 			if !opts.internal {
 				if err := rt.upgradeControlKeys(); err != nil {
 					return err
+				}
+				if _, err := mesh.LoadRootTrust(rt.meshDir()); err == nil && path == defaultState {
+					if err := rt.systemd.ensureStaticGuard(); err != nil {
+						return err
+					}
 				}
 			}
 			unlock, err := rt.lockControlMutation()

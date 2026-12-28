@@ -521,6 +521,11 @@ func enforceCurrentMeshAuthOnRollback(statePath string, current node, target *no
 // events, prunes excess automatic revisions, and (on control plane) updates
 // self state and publishes verified subscriptions to external Sub-Store.
 func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown bool, subClient *mesh.SubStoreClient) (meshSyncResult, error) {
+	if apply && d.service.ctl != nil {
+		if err := d.guardStatic(statePath, false); err != nil {
+			return meshSyncResult{}, err
+		}
+	}
 	if err := checkLeavePending(statePath); err != nil {
 		return meshSyncResult{}, err
 	}
@@ -660,7 +665,7 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		}
 		res.Applied = true
 		newStatus := buildNodeStatus(current, s.version(), id, spec, spec.DesiredGen, spec.DesiredHash, mesh.PhaseConverged, "converged", "", nil, 0, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
-		if err := mesh.SaveAgentStatus(meshDir, newStatus); err != nil {
+		if err := saveReconciledStatus(meshDir, id, spec, &newStatus); err != nil {
 			return res, err
 		}
 		if err := fixMeshOwnership(meshDir); err != nil {
@@ -960,7 +965,7 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		}
 	}
 	if upErr != nil {
-		if plan.StaticWithdrawn && d.service.ctl != nil && classifySyncError(upErr) != "lock_busy" {
+		if plan.StaticWithdrawn && d.service.ctl != nil {
 			upErr = errors.Join(upErr, d.service.run("stop"))
 		}
 		reason := classifySyncError(upErr)
@@ -974,6 +979,9 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 			})
 			res.Warnings = append(res.Warnings, "状态锁正被另一进程占用，已自动延后重试")
 			res.ActiveRevision = current.id()
+			if plan.StaticWithdrawn {
+				return res, upErr
+			}
 			if !forceCooldown {
 				return res, nil
 			}
@@ -1062,7 +1070,7 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 	}
 
 	newStatus := buildNodeStatus(updated, s.version(), id, spec, spec.DesiredGen, spec.DesiredHash, phase, specReason, specMsg, upstreamIssues, hy2FallbackPort, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
-	if err := mesh.SaveAgentStatus(meshDir, newStatus); err != nil {
+	if err := saveReconciledStatus(meshDir, id, spec, &newStatus); err != nil {
 		return res, err
 	}
 	if err := fixMeshOwnership(meshDir); err != nil {
@@ -1090,6 +1098,22 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		}
 	}
 	return res, nil
+}
+
+func saveReconciledStatus(dir string, id mesh.AgentIdentity, spec mesh.NodeSpec, st *mesh.NodeStatus) error {
+	if !id.IsControlPlane && len(spec.StaticUpstreams) > 0 {
+		if err := rememberStaticDeadline(dir, spec); err != nil {
+			return err
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(dir, mesh.StaticKeyFile)); err == nil {
+		if err := st.SignStaticSync(id, spec); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return mesh.SaveAgentStatus(dir, *st)
 }
 
 func desiredToAppUpstream(pu mesh.PlannedUpstream) upstream {
@@ -1253,25 +1277,44 @@ func publishControlPlaneSubscriptions(
 
 	metaUpdateErr := mesh.UpdateSubPushMetaMap(meshDir, func(metaMap map[string]mesh.SubPushMeta) error {
 		for name, old := range metaMap {
-			if !old.HasClusterStatic || onlySub != "" && onlySub != name {
+			if onlySub != "" && onlySub != name {
+				continue
+			}
+			if !old.HasClusterStatic && old.StaticTargetID == "" {
+				// v1.9 cleared HasClusterStatic when it disabled a subscription.
+				if old.State == mesh.SubStateDisabled && old.LastPushedTargetID != "" {
+					old.RetireRemote()
+					metaMap[name] = old
+				}
 				continue
 			}
 			sub, exists := compiled.Subscriptions[name]
-			if exists && sub.Spec.IsEnabled() && mesh.SubscriptionExt(old.Format) == mesh.SubscriptionExt(sub.Spec.Format) {
-				continue
-			}
 			if old.Subscription != name || !routeName.MatchString(name) || strings.EqualFold(name, "meta") {
 				return errors.New("订阅快照名称无效，拒绝清理")
+			}
+			if old.StaticTargetID == "" {
+				old.StaticTargetID = old.LastPushedTargetID
+			}
+			active := exists && sub.Spec.IsEnabled()
+			var target string
+			if active && creds != nil {
+				if backend, ok := creds.Backends[sub.Spec.Backend]; ok {
+					target = mesh.ComputeSubTargetID(sub.Spec.Backend, sub.Spec.TargetKind, name, backend)
+				}
+			}
+			if !active || target != old.StaticTargetID || !slices.ContainsFunc(sub.Spec.Routes, func(r mesh.RouteRule) bool { return r.Kind == "static" }) {
+				old.RetireRemote()
+			}
+			metaMap[name] = old
+			if active && mesh.SubscriptionExt(old.Format) == mesh.SubscriptionExt(sub.Spec.Format) {
+				continue
 			}
 			if err := removeFile(filepath.Join(meshDir, "subscriptions", name+"."+mesh.SubscriptionExt(old.Format))); err != nil {
 				return err
 			}
 			if !exists || !sub.Spec.IsEnabled() {
-				old.State, old.HasClusterStatic = mesh.SubStateDisabled, false
+				old.State, old.HasClusterStatic, old.StaticTargetID = mesh.SubStateDisabled, false, ""
 				metaMap[name] = old
-				if old.RemoteEnabled {
-					pushErrors[name] = "本地快照已撤下，远端旧链接尚未确认清除"
-				}
 			}
 		}
 		for _, name := range compiled.SubOrder {
@@ -1361,6 +1404,18 @@ func publishControlPlaneSubscriptions(
 					meta.State = mesh.SubStatePending
 				} else {
 					meta.State = mesh.SubStateLocalOnly
+				}
+			}
+			if meta.State == mesh.SubStateVerified && meta.LastPushedTargetID != "" {
+				meta.StaticTargetID = ""
+				if meta.HasClusterStatic {
+					meta.StaticTargetID = meta.LastPushedTargetID
+				}
+				for i := range meta.Retirements {
+					r := &meta.Retirements[i]
+					if r.TargetID == meta.LastPushedTargetID && r.ConfirmedAt.IsZero() && meta.LastPushAt.After(r.RequestedAt) {
+						r.ConfirmedAt = meta.LastPushAt
+					}
 				}
 			}
 			metaMap[name] = meta

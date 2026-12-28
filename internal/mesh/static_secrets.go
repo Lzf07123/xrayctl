@@ -22,12 +22,14 @@ import (
 
 const StaticKeyFile = "static.key"
 const staticVaultFile = "static-vault.json"
+const StaticVaultKey = "static-vault.key"
 
 type staticSecret struct {
-	Protocol string
-	URI      string
-	Identity [sha256.Size]byte
-	Retired  bool
+	Protocol  string
+	URI       string
+	Identity  [sha256.Size]byte
+	Retired   bool
+	RetiredAt time.Time `json:",omitzero"`
 }
 
 type staticBinding struct {
@@ -40,12 +42,50 @@ type staticBinding struct {
 	Reported        bool
 	LastGrantDigest string
 	WithdrawnAt     time.Time
+	Revocations     []StaticRevocation `json:",omitempty"`
 }
 
 type staticVault struct {
+	legacy  bool
 	Cluster string
 	Secrets map[string]staticSecret
 	Members map[string]staticBinding
+}
+
+// A separate, non-exported installation key protects copies of the vault.
+// Reading an encrypted vault must never regenerate a missing key.
+func vaultCipher(dir string, create bool) (cipher.AEAD, error) {
+	path := filepath.Join(dir, StaticVaultKey)
+	key, err := ReadPrivateFileSafe(path, 32)
+	if os.IsNotExist(err) && create {
+		key = make([]byte, 32)
+		if _, err = rand.Read(key); err == nil {
+			err = WriteFileAtomic(path, key, 0600)
+		}
+	}
+	defer clear(key)
+	if err != nil || len(key) != 32 {
+		return nil, errors.New("静态凭据库密钥丢失、权限异常或长度错误")
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCMWithRandomNonce(block)
+}
+
+type vaultEnvelope struct {
+	Sealed []byte `json:"sealed_v1"`
+}
+
+func (v staticVault) context() []byte {
+	return []byte("xrayctl/static-vault/v1|" + v.Cluster)
+}
+
+func noStaticVault(dir string) bool {
+	_, vaultErr := os.Lstat(filepath.Join(dir, staticVaultFile))
+	_, keyErr := os.Lstat(filepath.Join(dir, StaticVaultKey))
+	return os.IsNotExist(vaultErr) && os.IsNotExist(keyErr)
 }
 
 // Only the controller's root process opens this file. References are never
@@ -56,12 +96,33 @@ func readVault(dir string) (staticVault, error) {
 		return staticVault{}, errors.New("静态凭据库仅限控制机")
 	}
 	v := staticVault{Cluster: t.ClusterID, Secrets: map[string]staticSecret{}, Members: map[string]staticBinding{}}
-	raw, err := ReadPrivateFileSafe(filepath.Join(dir, staticVaultFile), MaxMeshStateFileSize)
+	raw, err := ReadPrivateFileSafe(filepath.Join(dir, staticVaultFile), 2*MaxMeshStateFileSize)
 	if os.IsNotExist(err) {
+		if !noStaticVault(dir) {
+			return staticVault{}, errors.New("静态凭据库缺失，已保留本机密钥，请核查备份")
+		}
 		return v, nil
 	}
 	defer clear(raw)
-	if err != nil || json.Unmarshal(raw, &v) != nil || v.Cluster != t.ClusterID || v.Members == nil || v.Secrets == nil {
+	var envelope vaultEnvelope
+	if err != nil || json.Unmarshal(raw, &envelope) != nil {
+		return staticVault{}, errors.New("静态凭据库损坏或权限异常")
+	}
+	if envelope.Sealed != nil {
+		box, err := vaultCipher(dir, false)
+		if err != nil {
+			return staticVault{}, err
+		}
+		raw, err = box.Open(nil, nil, envelope.Sealed, v.context())
+		if err != nil {
+			return staticVault{}, errors.New("静态凭据库认证失败")
+		}
+		defer clear(raw)
+	} else {
+		v.legacy = true
+	}
+	v.Cluster, v.Members, v.Secrets = "", nil, nil
+	if len(raw) > MaxMeshStateFileSize || json.Unmarshal(raw, &v) != nil || v.Cluster != t.ClusterID || v.Members == nil || v.Secrets == nil {
 		return staticVault{}, errors.New("静态凭据库损坏、权限异常或集群不符")
 	}
 	return v, nil
@@ -84,13 +145,18 @@ func updateVault(dir string, edit func(*staticVault) error) error {
 	}
 	raw := MarshalPrettyJSON(v)
 	defer clear(raw)
-	if bytes.Equal(before, raw) {
+	if !v.legacy && bytes.Equal(before, raw) {
 		return nil
 	}
 	if len(raw) > MaxMeshStateFileSize {
 		return errors.New("静态凭据库超过容量限制")
 	}
-	return WriteFileAtomic(filepath.Join(dir, staticVaultFile), raw, 0600)
+	box, err := vaultCipher(dir, true)
+	if err != nil {
+		return err
+	}
+	envelope := vaultEnvelope{Sealed: box.Seal(nil, nil, raw, v.context())}
+	return WriteFileAtomic(filepath.Join(dir, staticVaultFile), MarshalPrettyJSON(envelope), 0600)
 }
 
 func ImportStatic(dir, ref, proto, link string, credentials []byte) error {
@@ -205,6 +271,7 @@ func sealStatic(ns NodeSpec, peer []byte, links map[string]string) ([]byte, erro
 
 func (v *staticVault) assign(ns NodeSpec) error {
 	p := v.Members[ns.NodeID]
+	p.recordRemoved(ns.StaticUpstreams, ns.DesiredGen, time.Now().UTC())
 	if len(ns.StaticUpstreams) == 0 {
 		if len(p.Box) > 0 {
 			p.Targets, p.Box = nil, nil
@@ -241,10 +308,8 @@ func (v *staticVault) assign(ns NodeSpec) error {
 // Only an administrative apply may expand a grant. Dry runs perform the same
 // validation and sealing against an in-memory copy, never persisting the result.
 func PrepareStatic(dir string, s ClusterSpec, st ClusterState, revoked []string, apply bool) error {
-	if len(s.StaticUpstreams) == 0 {
-		if _, err := os.Lstat(filepath.Join(dir, staticVaultFile)); os.IsNotExist(err) {
-			return nil
-		}
+	if len(s.StaticUpstreams) == 0 && noStaticVault(dir) {
+		return nil
 	}
 	records := ManagedRecords(st, revoked)
 	if err := ValidateStaticMembers(s, records); err != nil {
@@ -273,6 +338,7 @@ func PrepareStatic(dir string, s ClusterSpec, st ClusterState, revoked []string,
 			if !slices.ContainsFunc(records, func(rec ClusterNodeRecord) bool { return rec.NodeID == id }) {
 				v.withdraw(id)
 			} else if len(p.Targets) > 0 {
+				p.recordRemoved(nil, st.SpecGen, time.Now().UTC())
 				p.Targets, p.Box = nil, nil
 				v.Members[id] = p
 			}
@@ -299,12 +365,13 @@ func (v *staticVault) withdraw(id string) {
 	}
 	p.LastGrantDigest = staticGrantDigest(p.Targets)
 	p.WithdrawnAt = time.Now().UTC()
+	p.recordRemoved(nil, 0, p.WithdrawnAt)
 	p.Box, p.Key, p.Targets, p.Withdrawn = nil, nil, nil, true
 	v.Members[id] = p
 }
 
 func WithdrawStatic(dir, id string) error {
-	if _, err := os.Lstat(filepath.Join(dir, staticVaultFile)); os.IsNotExist(err) {
+	if noStaticVault(dir) {
 		return nil
 	}
 	return updateVault(dir, func(v *staticVault) error {
@@ -326,7 +393,9 @@ func RetireStatic(dir, ref string, apply bool) error {
 				}
 			}
 		}
-		v.Secrets[ref] = staticSecret{Retired: true, Protocol: old.Protocol}
+		if !old.Retired {
+			v.Secrets[ref] = staticSecret{Retired: true, RetiredAt: time.Now().UTC(), Protocol: old.Protocol}
+		}
 		return nil
 	}
 	if apply {
@@ -340,12 +409,44 @@ func RetireStatic(dir, ref string, apply bool) error {
 }
 
 type StaticCleanup struct {
-	SharedWith  []string  `json:"shared_with,omitempty"`
-	WithdrawnAt time.Time `json:"withdrawn_at,omitzero"`
-	NodeID      string    `json:"node_id"`
-	Name        string    `json:"name"`
-	Reported    bool      `json:"cleanup_reported"`
-	Pending     []string  `json:"provider_confirmation_pending"`
+	Targets     []StaticTarget     `json:"active_targets,omitempty"`
+	Revocations []StaticRevocation `json:"revocations,omitempty"`
+	Withdrawn   bool               `json:"withdrawn"`
+	SharedWith  []string           `json:"shared_with,omitempty"`
+	WithdrawnAt time.Time          `json:"withdrawn_at,omitzero"`
+	NodeID      string             `json:"node_id"`
+	Name        string             `json:"name"`
+	Reported    bool               `json:"cleanup_reported"`
+	Pending     []string           `json:"provider_confirmation_pending"`
+}
+
+type StaticRevocation struct {
+	Upstream    string    `json:"upstream,omitempty"`
+	Ref         string    `json:"ref"`
+	Grant       uint64    `json:"grant,omitempty"`
+	Generation  uint64    `json:"generation,omitempty"`
+	RevokedAt   time.Time `json:"revoked_at,omitzero"`
+	ReportedAt  time.Time `json:"reported_at,omitzero"`
+	Provider    string    `json:"provider,omitempty"`
+	ConfirmedAt time.Time `json:"confirmed_at,omitzero"`
+}
+
+func (p *staticBinding) recordRemoved(next []StaticTarget, generation uint64, now time.Time) {
+	for _, old := range p.Targets {
+		if slices.ContainsFunc(next, func(t StaticTarget) bool {
+			return t.StaticDefinition == old.StaticDefinition && t.Grant == old.Grant &&
+				(!old.Hy2 || t.Hy2) && (!old.VLESS || t.VLESS)
+		}) {
+			continue
+		}
+		r := StaticRevocation{
+			Upstream: old.Name, Ref: old.SecretRef, Grant: old.Grant, Generation: generation, RevokedAt: now,
+		}
+		if slices.ContainsFunc(next, func(t StaticTarget) bool { return t.SecretRef == old.SecretRef }) {
+			r.Provider = "still_authorized"
+		}
+		p.Revocations = append(p.Revocations, r)
+	}
 }
 
 func StaticCleanupStatus(dir string) ([]StaticCleanup, error) {
@@ -356,8 +457,8 @@ func StaticHolders(dir string) ([]StaticCleanup, error) {
 	return staticStatus(dir, false)
 }
 
-func staticStatus(dir string, withdrawnOnly bool) ([]StaticCleanup, error) {
-	if _, err := os.Lstat(filepath.Join(dir, staticVaultFile)); os.IsNotExist(err) {
+func staticStatus(dir string, revokedOnly bool) ([]StaticCleanup, error) {
+	if noStaticVault(dir) {
 		return nil, nil
 	}
 	v, err := readVault(dir)
@@ -366,12 +467,40 @@ func staticStatus(dir string, withdrawnOnly bool) ([]StaticCleanup, error) {
 	}
 	var out []StaticCleanup
 	for id, p := range v.Members {
-		if withdrawnOnly && !p.Withdrawn || len(p.Seen) == 0 {
+		if len(p.Seen) == 0 {
 			continue
 		}
-		row := StaticCleanup{NodeID: id, Name: p.Name, Reported: p.Reported, WithdrawnAt: p.WithdrawnAt}
-		affected := make(map[[sha256.Size]byte]bool)
+		row := StaticCleanup{NodeID: id, Name: p.Name, Withdrawn: p.Withdrawn, Reported: p.Reported, WithdrawnAt: p.WithdrawnAt, Revocations: slices.Clone(p.Revocations)}
+		// v1.9 retained references, but no historical grant or timestamp.
+		// Never invent those fields when upgrading an existing vault.
 		for _, ref := range p.Seen {
+			if !slices.ContainsFunc(p.Targets, func(t StaticTarget) bool { return t.SecretRef == ref }) &&
+				!slices.ContainsFunc(row.Revocations, func(r StaticRevocation) bool { return r.Ref == ref }) {
+				row.Revocations = append(row.Revocations, StaticRevocation{Ref: ref, RevokedAt: p.WithdrawnAt})
+			}
+		}
+		if revokedOnly && !p.Withdrawn && len(row.Revocations) == 0 {
+			continue
+		}
+		if !revokedOnly {
+			row.Targets = slices.Clone(p.Targets)
+		} else if !p.Withdrawn {
+			row.Reported = len(row.Revocations) > 0 && !slices.ContainsFunc(row.Revocations, func(r StaticRevocation) bool { return r.ReportedAt.IsZero() })
+		}
+		affected := make(map[[sha256.Size]byte]bool)
+		for i := range row.Revocations {
+			r := &row.Revocations[i]
+			secret := v.Secrets[r.Ref]
+			if secret.Retired {
+				r.Provider, r.ConfirmedAt = "confirmed", secret.RetiredAt
+			} else if r.Provider != "still_authorized" {
+				r.Provider = "pending"
+			}
+		}
+		for _, ref := range p.Seen {
+			if revokedOnly && !p.Withdrawn && !slices.ContainsFunc(row.Revocations, func(r StaticRevocation) bool { return r.Ref == ref && r.Provider == "pending" }) {
+				continue
+			}
 			if !v.Secrets[ref].Retired {
 				row.Pending = append(row.Pending, ref)
 				affected[v.Secrets[ref].Identity] = true
@@ -385,6 +514,7 @@ func staticStatus(dir string, withdrawnOnly bool) ([]StaticCleanup, error) {
 			}
 		}
 		slices.Sort(row.SharedWith)
+		slices.Sort(row.Pending)
 		out = append(out, row)
 	}
 	slices.SortFunc(out, func(a, b StaticCleanup) int {
@@ -430,10 +560,40 @@ func (p *StaticLeaveProof) valid(cluster, node, tx string, clean bool) bool {
 		NodeIDFromPublicKey(p.PublicKey) == node && ed25519.Verify(p.PublicKey, p.payload(cluster, node, tx, clean), p.Signature)
 }
 
+// A receipt covers the exact signed post-cleanup target. A heartbeat phase
+// or an unprivileged edit of cluster_state.json cannot acknowledge a purge.
+type StaticSyncProof struct {
+	PublicKey ed25519.PublicKey `json:"public_key"`
+	Signature []byte            `json:"signature"`
+}
+
+func syncPayload(ns NodeSpec) []byte {
+	return []byte(fmt.Sprintf("xrayctl/static-sync/v1|%s|%s|%d|%s", ns.ClusterID, ns.NodeID, ns.DesiredGen, ns.DesiredHash))
+}
+
+func (s *NodeStatus) SignStaticSync(id AgentIdentity, ns NodeSpec) error {
+	key, err := ParsePrivateKeyPEM(id.PrivateKeyPEM)
+	if err != nil {
+		return err
+	}
+	pub := key.Public().(ed25519.PublicKey)
+	if NodeIDFromPublicKey(pub) != ns.NodeID || id.ClusterID != ns.ClusterID {
+		return errors.New("静态清理回执身份不符")
+	}
+	s.StaticSync = &StaticSyncProof{PublicKey: pub, Signature: ed25519.Sign(key, syncPayload(ns))}
+	return nil
+}
+
+func (p *StaticSyncProof) valid(t RootTrust, id string, ns NodeSpec, now time.Time) bool {
+	return p != nil && len(p.PublicKey) == ed25519.PublicKeySize && ns.NodeID == id && ns.ClusterID == t.ClusterID &&
+		NodeIDFromPublicKey(p.PublicKey) == id && VerifyNodeSpecSignature(ns, t.CACertPEM, now) == nil &&
+		ed25519.Verify(p.PublicKey, syncPayload(ns), p.Signature)
+}
+
 // Cover automatic pruning and the unprivileged controller's draining path.
 // A lost receipt must not leave an indefinitely renewable client certificate.
 func ReconcileStaticRetirement(dir string, st ClusterState, revoked []string) error {
-	if _, err := os.Lstat(filepath.Join(dir, staticVaultFile)); os.IsNotExist(err) {
+	if noStaticVault(dir) {
 		return nil
 	}
 	trust, err := LoadRootTrust(dir)
@@ -478,9 +638,21 @@ func ReconcileStaticRetirement(dir string, st ClusterState, revoked []string) er
 					v.Members[id] = p
 				}
 			} else if ok && !CanConsumeUpstreams(rec.Role) && len(p.Targets) > 0 {
+				p.recordRemoved(nil, rec.DesiredSpec.DesiredGen, now)
 				p.Targets, p.Box = nil, nil
 				v.Members[id] = p
 			}
+			if len(p.Revocations) == 0 || !p.Reported && (p.Withdrawn || !ok || rec.Status.StaticPurgePending ||
+				!slices.Equal(p.Targets, rec.DesiredSpec.StaticUpstreams) || !rec.Status.StaticSync.valid(trust, id, rec.DesiredSpec, now)) {
+				continue
+			}
+			for i := range p.Revocations {
+				r := &p.Revocations[i]
+				if r.ReportedAt.IsZero() && (p.Reported || r.Generation != 0 && rec.DesiredSpec.DesiredGen >= r.Generation) {
+					r.ReportedAt = now
+				}
+			}
+			v.Members[id] = p
 		}
 		return nil
 	})

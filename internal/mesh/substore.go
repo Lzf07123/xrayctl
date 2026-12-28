@@ -416,6 +416,34 @@ func IsRemoteSubStoreConfigured(meshDir string, cfg SubStoreConfig) bool {
 	return err == nil || !os.IsNotExist(err)
 }
 
+type RemoteRetirement struct {
+	Subscription string    `json:"subscription"`
+	TargetID     string    `json:"target_id"`
+	RequestedAt  time.Time `json:"requested_at"`
+	ConfirmedAt  time.Time `json:"confirmed_at,omitzero"`
+}
+
+// Preserve the last verified static destination across failed pushes,
+// target changes and deletion of the local snapshot or credentials.
+func (m *SubPushMeta) RetireRemote() {
+	target := m.StaticTargetID
+	if target == "" && (m.HasClusterStatic || m.State == SubStateDisabled) {
+		target = m.LastPushedTargetID
+		if target == "" && m.RemoteEnabled {
+			target = m.TargetID
+		}
+	}
+	if target == "" {
+		return
+	}
+	for _, r := range m.Retirements {
+		if r.TargetID == target && (r.ConfirmedAt.IsZero() || !m.LastPushAt.After(r.ConfirmedAt)) {
+			return
+		}
+	}
+	m.Retirements = append(m.Retirements, RemoteRetirement{Subscription: m.Subscription, TargetID: target, RequestedAt: time.Now().UTC()})
+}
+
 func LoadSubPushMetaMap(meshDir string) (map[string]SubPushMeta, error) {
 	path := filepath.Join(meshDir, "subscriptions", "meta.json")
 	data, err := ReadFileSafe(path, MaxMeshStateFileSize)
@@ -486,7 +514,11 @@ func SaveSubPushMetaMap(meshDir string, m map[string]SubPushMeta) error {
 	if err := os.MkdirAll(subDir, 0700); err != nil {
 		return err
 	}
-	return WriteFileAtomic(filepath.Join(subDir, "meta.json"), MarshalPrettyJSON(m), 0600)
+	raw := MarshalPrettyJSON(m)
+	if len(raw) > MaxMeshStateFileSize {
+		return errors.New("订阅推送与退役记录超过容量限制")
+	}
+	return WriteFileAtomic(filepath.Join(subDir, "meta.json"), raw, 0600)
 }
 
 // UpdateSubPushMetaMap executes fn under an exclusive cross-process lock on subscriptions/meta.json.lock.
