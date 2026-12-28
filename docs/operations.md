@@ -1,6 +1,6 @@
 # 命令与故障处理
 
-[首页](../README.md) · [安装与升级](installation.md) · [状态与恢复机制](Xray-CLI-设计方案.md)
+[首页](../README.md) · [安装与升级](installation.md) · [集群静态上游与纯静态订阅](cluster-static.md)
 
 示例使用安装到 `/usr/local/bin/xrayctl` 的单文件程序。完整包请在解压目录使用 `./xrayctl`。用 `/usr/local/bin/xrayctl 子命令 --help` 查看参数。退出码 0 表示成功，非零表示失败。
 
@@ -13,6 +13,7 @@
 | `up` | 安装或更新节点，复用身份，补齐服务和防火墙状态 |
 | `list [--cluster]` | [列出当前入口或集群订阅的全部可导出线路](#节点管理)，不输出凭据 |
 | `upstream list` / `add` / `update` / `remove` / `detach` / `clear` / `policy` / `sync` | [查询、按名称增删改静态上游，或管理集群自动托管上游策略与协调对账](#节点管理) |
+| `mesh static import` / `key` / `bind` / `retire` | [由控制机导入第三方上游、绑定入口公钥、配置纯静态订阅和轮换凭据](cluster-static.md) |
 | `upstream prune [--apply]` | [一键清理不可用上游](#一键清理不可用上游)，默认预览，连续两次转发失败才移除 |
 | `mesh init \| token \| join \| leave \| validate \| diff \| apply \| history \| rollback \| rollout \| nodes \| node \| sub \| events \| status` | [集群自动发现、声明式协议编排、可观测闭环与外部 Sub-Store 无损推送](#集群自动发现与声明式编排) |
 | `tag list` / `add` / `remove` / `set` | [查询、追加、删除或替换入口标签](#节点管理) |
@@ -59,15 +60,17 @@
 | 添加上游并保留本机直出 | `xrayctl upstream add --name 台湾 --file /root/tw.uri --allow-direct --dry-run` |
 | 同名更换落地，保留入口链接 | `xrayctl upstream update --name 台湾 --file /root/new-tw.uri --dry-run` |
 | 删除指定上游 | `xrayctl upstream remove --name 台湾 --dry-run` |
-| 清空全部上游并恢复直连 | `xrayctl upstream clear --dry-run` |
+| 清空本机手工上游并预览直出变化 | `xrayctl upstream clear --dry-run` |
 | 追加或删除指定标签 | `xrayctl tag add --tag 专线 --dry-run`、`xrayctl tag remove --tag 专线 --dry-run` |
 | 替换全部标签或清空 | `xrayctl tag set --tag 香港 --tag 01 --dry-run`、`xrayctl tag set --tag "" --dry-run` |
 
-首次添加上游默认关闭直出，已有上游时保留直出设置。需要使用原入口凭据的上游可使用保留名 `--name default`。添加重名上游、更新或删除不存在的上游都会报错。如果删除最后一条上游会恢复原入口凭据的直出权限，请先用 `upstream clear --dry-run` 确认影响，再显式恢复直连。
+单机首次添加上游默认关闭直出，已有上游时保留直出设置。需要使用原入口凭据的本机上游可使用保留名 `--name default`。添加重名上游、更新或删除不存在的上游都会报错。删除最后一条手工上游前，用 `upstream clear --dry-run` 检查直出变化。集群分配的静态线路由控制机撤销，移除最后一条也不会自动恢复直出。
 
 标签操作可重复传入 `--tag`。删除时按完整标签匹配，任一标签不存在就取消整次变更。
 
 ## 一键清理不可用上游
+
+`upstream prune` 跳过来源为 `cluster_static` 的上游。请从控制机调整对应分配。
 
 | 操作 | 命令 |
 | --- | --- |
@@ -225,6 +228,8 @@ sudo /usr/local/bin/xrayctl export --format json --output ./client.json
 
 ## 服务端中转
 
+本节介绍入口机手工配置。若要在控制机统一分配并按订阅发布，请按[集群静态上游指南](cluster-static.md)操作。集群下发只允许公网目标，本地 WARP 等回环代理仍由入口机维护。
+
 每条线路通过独立的 VLESS UUID 或 Hy2 密码选择落地。先在各落地用 `export --output` 导出单条链接，安全传到入口服务器，或将第三方 SOCKS5/HTTP(S) 代理链接写入私有文件。文件必须是 root 所有的普通文件，建议权限 `0600`。支持以下上游格式：
 
 - xrayctl 导出的 VLESS + REALITY + Vision TCP 链接（兼容不带握手参数的旧链接）；
@@ -244,8 +249,8 @@ sudo /usr/local/bin/xrayctl export --format json --output ./client.json
 
 从旧修订执行 `list`、`export` 或 `--show-uri` 也使用新名称。历史修订的 `uri.txt` 和 `status` 仍反映该修订的原始名称。用 `plan` 预览、`up` 保存新名称，无需重新指定上游。仅改显示名会保留原凭据，健康服务无需重启。更改上游名称会改变线路身份。
 
-- **增删改与保留**　全部上游变更统一由 `upstream add`、`update`、`remove`、`clear` 和 `prune` 完成，执行 `up` 始终保留已有上游列表。名称区分大小写，支持中文、字母、数字和 `_.-`，须以字母或数字开头，最长 64 个字符。
-- **入口凭据**　仅添加普通命名上游时，开启直出可沿用原直连凭据。使用保留名 `default` 的 VLESS 上游会接管原入口凭据，直出改用独立凭据。Hy2 上游使用独立的应急凭据。移除 `default` 并保留其他上游时，继续使用独立直出身份。执行 `upstream clear` 会清空中转并恢复原入口凭据的直连权限。
+- **增删改与保留**　本机手工上游通过 `upstream add`、`update`、`remove`、`clear` 和 `prune` 管理，执行 `up` 保留已有上游列表。名称区分大小写，支持中文、字母、数字和 `_.-`，须以字母或数字开头，最长 64 个字符。
+- **入口凭据**　仅添加普通命名上游时，开启直出可沿用原直连凭据。使用保留名 `default` 的 VLESS 上游会接管原入口凭据，直出改用独立凭据。Hy2 上游使用独立的应急凭据。移除 `default` 并保留其他上游时，继续使用独立直出身份。`upstream clear` 不能解除集群静态上游的直出保护。
 - **链接有效期**　同名且协议不变时，更换落地保留入口链接，删除线路会停用它。删除后重新添加应急线路时需再次导出。直出开关随修订回滚。
 - **导出**　默认 `export`、`--show-uri` 与 `uri.txt` 只包含日常线路，每行一条，直出排在中转之后。用 `export --direct` 单独导出直出链接，或用 `export --upstream 日本` 选择中转。多条线路时导出 `--format json` 必须选择其一。修订内的 `client.json` 优先采用首条日常线路。若仅有应急线路，该文件保留第一条的配置供核心校验，`uri.txt` 为空，默认导出会报错。上游凭据只写入受保护的节点和服务端配置，历史修订也会保留它们。
 - **切换与故障**　`plan` 和 `--dry-run` 不连接上游。正式部署先在激活前对 VLESS 落地做 TCP 端口检查，对 SOCKS5/HTTP(S) 落地做原生协议握手与认证检查（最多同时检查 4 条，每条最多 5 秒，整批共用 15 秒）；随后由本机核心对 Hy2 与 SOCKS5/HTTP(S) 落地完成端到端转发预检。更新服务后按 `verify` 的并发数和时限验证转发。任一失败即取消其余检查，等待验证客户端退出后回退。运行期间落地故障不会切换到其他出口或直连。更改出站会重启服务，已有连接可能中断。
@@ -299,7 +304,18 @@ sudo /usr/local/bin/xrayctl recover
 
 确认后执行 `sudo /usr/local/bin/xrayctl recover --apply`，再用 `status` 核对结果。已提交的变更仅清理记录。未提交的变更会尝试恢复原服务和规则。首次部署失败还会核对并清理本次新增的修订和独立核心，保留原有文件及已启动的 firewalld。若本来没有节点，恢复后 `status` 提示没有部署记录是预期结果。
 
-恢复失败时保留记录，排除故障后可重试。请勿手工删除 `.pending`、锁或相关修订。断电、文件损坏或其他管理员并发更改都可能需要人工核对。若不再需要原节点、希望跳过旧服务重启直接彻底清理该中断变更及其关联端口，可先用 `sudo /usr/local/bin/xrayctl uninstall --resolve-pending [--purge]` 预览，确认后加 `--apply` 拆解。[查看文件位置与恢复过程](Xray-CLI-设计方案.md#文件与权限)。
+恢复失败时保留记录，排除故障后可重试。请勿手工删除 `.pending`、锁或相关修订。断电、文件损坏或其他管理员并发更改都可能需要人工核对。若不再需要原节点、希望跳过旧服务重启直接彻底清理该中断变更及其关联端口，可先用 `sudo /usr/local/bin/xrayctl uninstall --resolve-pending [--purge]` 预览，确认后加 `--apply` 拆解。
+
+### 状态文件与恢复范围
+
+默认目录为 `/var/lib/xrayctl/`。服务单元位于 `/etc/systemd/system/`，独立核心位于 `/usr/local/bin/xrayctl-core-<版本>`。
+
+| 相对路径 | 管理与恢复 |
+| --- | --- |
+| `selection.json`、`selection.json.pending`、`selection.json.lock` | 当前选参、未完成的本机变更与文件锁。用 `recover` 预览，状态不匹配时先排查 |
+| `server.json`、`revisions/<编号>/` | 运行配置与历史修订包含密钥和访问凭据。修订目录权限为 `0700`，敏感文件为 `0600`，清理中的 `.pruning-<编号>` 也可能含有凭据 |
+| `mesh/` | 集群信任、签发密钥、凭据库、订阅和节点状态。控制机的 `static-vault.json` 与入口的 `static.key` 仅供 root 使用，禁止公开或提交到仓库 |
+| `mesh-leave.pending` | 退群事务中断时，排除故障后继续 `mesh leave --apply`。控制机保留的 `mesh-leave-backup-*` 仍包含 CA 等敏感材料 |
 
 ## 清理与卸载
 
@@ -352,7 +368,7 @@ sudo /usr/local/bin/xrayctl uninstall --purge --apply
 
 ## 集群自动发现与声明式编排
 
-未入群单机 100% 沿用传统单节点用法；需要多机自动发现、跨节点协议编排与外部 Sub-Store 同步时，可使用 K8s 风格的控制面模型（详见[集群自动发现与声明式编排设计方案](集群自动发现与声明式编排设计方案.md)，仓库根目录提供完整注释模板 [cluster.example.yaml](../cluster.example.yaml) 与 [substore.secret.example.yaml](../substore.secret.example.yaml)，亦可通过 `xrayctl mesh spec init-template` 导出）。
+控制机通过 [cluster.example.yaml](../cluster.example.yaml) 编排直出、集群中转和第三方静态上游。外部 Sub-Store 使用[独立凭据文件](../substore.secret.example.yaml)。下列步骤演示首次建群，已有集群可直接阅读[静态上游分配与纯静态订阅](cluster-static.md)。
 
 **五步端到端运维流**：
 
@@ -382,7 +398,7 @@ sudo /usr/local/bin/xrayctl uninstall --purge --apply
 /usr/local/bin/xrayctl doctor --cluster
 ```
 
-新模板仅启用 `direct-nodes`，默认匹配 HK、SG、US。使用 Sub-Store 时请先建好同名本地订阅。仅本地使用可跳过 `mesh sub set` 和 `mesh sub test`。其他三份订阅在匹配节点就绪后按需启用，已有 YAML 不会自动更新。
+新模板仅启用 `direct-nodes`，默认匹配 HK、SG、US。使用 Sub-Store 时请先建好同名本地订阅。仅本地使用可跳过 `mesh sub set` 和 `mesh sub test`。示例 5 默认注释，避免首次应用时要求第三方凭据。已有 YAML 不会自动更新。
 
 `mesh sub test` 和 `mesh sub sync` 默认只处理启用的订阅。指定 `--subscription` 时，名称为空、不存在或已停用均返回非零，预览和正式同步采用相同规则。全部停用时批量操作也会提示没有可处理的订阅。
 
@@ -415,16 +431,24 @@ sudo /usr/local/bin/xrayctl uninstall --purge --apply
 
 历史存于控制机 `mesh/spec-history/`，仅 root 可读。若提交中断，保留 `spec.pending`，等待定时协调或重试原命令。若报告摘要冲突，请先检查现行声明、历史完整性和集群归属。发布失败后已提交的修订仍保留，可修复原因后重新应用并加 `--wait` 确认收敛。
 
-**托管上游、安全约束与本机覆盖**：
-- 集群托管上游在 `upstream list [--json]` 中标记 `source: "mesh"`、`peer_id` 与 `peer_status`，禁止直接 `upstream update` / `remove`；可通过 `upstream policy set --exclude-peer TW01` 排除、`upstream detach --name TW01` 转为静态接管，或 `mesh policy local --freeze-protocols` 冻结单机协议变更。
+### 托管上游与退群
+
+使用 `xrayctl upstream list --json` 区分来源。
+
+| `source` | 配置来源 | 变更方式 |
+| --- | --- | --- |
+| `static` | 入口手工添加，可用 `relay.includeStatic` 纳入订阅 | 本机 `upstream add / update / remove` |
+| `mesh` | `kind: relay` 引用集群出口 | 调整声明，也可用 `upstream policy set --exclude-peer TW01` 排除或 `upstream detach --name TW01` 转为本机管理 |
+| `cluster_static` | `kind: static` 引用控制机的 `staticUpstreams` | 在控制机修改声明或轮换凭据。本机禁止更新、删除和接管，`upstream clear`（含 `--include-managed`）及 `prune` 均跳过 |
+
 - **直出保护与出口权限回收**：当节点被配置为禁止本机直出且所有上游预检不可用或已被吊销时，协调器默认拒绝回退直出（进入 `blocked` 模式或保持原无直出配置并上报 `Degraded`）；节点通过 `mesh node set-role` 降级丧失出口角色后，协调器与历史版本 `rollback` 都会强制回收旧 `exit_uuid`/`exit_hy2_auth` 凭据。
 - **入群口令防泄露**：自动化场景推荐 `mesh token create --output /root/join.token --json`，指定 `--output` 时标准输出与 JSON 默认脱敏省略明文口令（`secret_redacted: true`），仅在显式追加 `--show-secret` 时回显明文并输出告警。
 - **Sub-Store 发布状态与全网收敛**：每份订阅独立追踪 `LocalOnly` / `Pending` / `Publishing` / `Verified` / `Failed` / `Disabled` 状态并绑定远端目标指纹 `target_id`；只有已启用的远端订阅均处于 `Verified` 且版本与目标一致时，整体 `rollout status` 与 `mesh apply --wait` 才判定收敛。
-- **集群网络出口加固建议**：集群自动分配的上游强制要求公网 IPv4/IPv6 并固定解析地址以防运行期 DNS 重绑定；建议同时在宿主机防火墙或云安全组禁止代理进程访问云元数据地址（`169.254.169.254`）与非预期内网网段。
-- `upstream clear` 默认仅清理静态上游、保留托管上游；如需连同托管上游一并清除请显式加 `--include-managed`。
+- 集群分配的上游使用公网 IPv4。域名至少要解析到一个公网 IPv4，全部解析结果都须通过公网地址校验。入口固定实际拨号地址。
+- `upstream clear` 默认仅清理本机手工上游，`--include-managed` 还会清理来源为 `mesh` 的上游。
 - `list --cluster [--subscription 订阅名] [--node 编号] [--role 角色]` 与 `export --cluster [--subscription 订阅名] [--format 格式]` 在控制机按订阅查看或导出已验证生效的集群线路。
 - 踢出/清理节点：控制机执行 `/usr/local/bin/xrayctl mesh node kick <节点编号> --apply`（或简写 `mesh kick <节点编号> --apply`）立即吊销其 mTLS 证书、移除节点记录并同步更新全网入口与 Sub-Store（`--json` 输出含 `local_committed`、`service_healthy`、`permissions_verified`、`cluster_converged`、`subscription_synced`、`partial_failure` 字段）；执行 `/usr/local/bin/xrayctl mesh node prune --apply` 一键清理已离线/已移除的僵尸节点记录（超过 `tombstoneTTL` 默认 168h 的记录也会自动清理）。
-- 事务化退群恢复单机模式：`/usr/local/bin/xrayctl mesh leave --apply` 会先创建受控加密域备份（`0700`）与退群事务记录，恢复单机配置并验证单机服务正常监听，再停用清理集群服务单元并最后清理集群状态；任一步失败均保留完整可恢复状态以便重试，控制机退群后自动保留 `0700` 备份目录供事后核查。`doctor --cluster` 同步校验 `root_trust.json`、`revoked.json`（及 `0600` 备份 `revoked.json.bak`）与 Sub-Store 发布元数据完整性。彻底卸载时 `uninstall --purge --apply` 会自动清理集群守护单元与 `/var/lib/xrayctl/mesh/` 目录。
+- 在成员机用 `mesh leave` 预览，确认后加 `--apply`。退群会恢复并验证单机配置，移除托管上游、相关历史修订及集群服务。遇到中断可重试。控制机退群会保留 `0700` 灾备目录，需限制访问。涉及第三方凭据时，请按[退群与轮换步骤](cluster-static.md#7-撤销分配轮换和退群)核对清理回执、共享入口及供应商停用状态。
 
 ## 独立选参
 

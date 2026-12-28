@@ -1,6 +1,6 @@
 # 安装与升级
 
-[首页](../README.md) · [命令与故障处理](operations.md) · [开发与发布](development.md)
+[首页](../README.md) · [命令与故障处理](operations.md) · [集群静态上游](cluster-static.md)
 
 ## 检查服务器
 
@@ -21,16 +21,16 @@ sudo firewall-cmd --get-active-zones
 
 ## 单文件程序
 
-按[首页的架构表和安装步骤](../README.md#1-选择安装文件)校验程序并安装到 `/usr/local/bin/xrayctl`。程序可以直接运行，无需 Bash 启动脚本。
+按[首页的架构表和安装步骤](../README.md#选择分发包)校验程序并安装到 `/usr/local/bin/xrayctl`。程序可以直接运行，无需 Bash 启动脚本。
 
 首次执行 `up` 时，程序会校验内置 ZIP 和其中的核心文件，将核心写入 `/usr/local/bin/xrayctl-core-26.12.22`。systemd 单独运行该核心。安装 CLI 本身不会启动服务或修改防火墙。内置核心的依赖版本、安全公告复核与 SBOM 说明见[核心依赖与安全公告说明](security-advisories.md)。
 
 ## RPM 安装包
 
-从[发布页](https://github.com/Lzf07123/xrayctl/releases)下载与 `uname -m` 对应的 `.rpm` 及同名 `.rpm.sha256` 文件。以下以 `v1.6-build.42` 为例，实际使用时请按附件名替换版本和构建编号。
+从[发布页](https://github.com/Lzf07123/xrayctl/releases)下载与 `uname -m` 对应的 `.rpm` 及同名 `.rpm.sha256` 文件。以下以 `v1.9-build.48` 为例，实际使用时请按附件名替换版本和构建编号。
 
 ```bash
-package="xrayctl-1.6-42.$(uname -m).rpm"
+package="xrayctl-1.9-48.$(uname -m).rpm"
 sha256sum -c "$package.sha256" &&
   sudo dnf install "./$package"
 /usr/local/bin/xrayctl version
@@ -40,17 +40,17 @@ sha256sum -c "$package.sha256" &&
 
 ## 完整包
 
-从[发布页](https://github.com/Lzf07123/xrayctl/releases)下载同一版本的完整包和 `.sha256` 文件。在空目录中校验并解压。以下示例使用 v1.6，其他版本请替换文件名。
+从[发布页](https://github.com/Lzf07123/xrayctl/releases)下载同一版本的完整包和 `.sha256` 文件。在空目录中校验并解压。以下示例使用 v1.9，其他版本请替换文件名。
 
 ```bash
-sha256sum -c xrayctl-rhel-v1.6.tar.gz.sha256 &&
-  tar -xzf xrayctl-rhel-v1.6.tar.gz &&
+sha256sum -c xrayctl-rhel-v1.9.tar.gz.sha256 &&
+  tar -xzf xrayctl-rhel-v1.9.tar.gz &&
   cd xrayctl &&
   sha256sum -c SHA256SUMS &&
   ./xrayctl version
 ```
 
-完整包里的 `./xrayctl` 是按架构选择程序的启动脚本。请保留它和 `bin/` 的相对位置。使用完整包时，将本文及[运维文档](operations.md)里的 `/usr/local/bin/xrayctl` 替换为解压目录下的 `./xrayctl`。源码检出目录只包含启动脚本和核心 ZIP，管理程序需要[自行构建](development.md#构建发布包)。
+完整包里的 `./xrayctl` 是按架构选择程序的启动脚本。请保留它和 `bin/` 的相对位置。使用完整包时，将本文及[运维文档](operations.md)里的 `/usr/local/bin/xrayctl` 替换为解压目录下的 `./xrayctl`。GitHub 自动生成的源码压缩包不含编译好的管理程序。
 
 已有相同版本的独立核心时，程序校验后复用。首次安装时若指定 `--archive`，优先使用该文件，校验失败会停止。否则单文件程序读取内嵌 ZIP，完整包使用管理程序同目录的原始 ZIP，后者缺失才会通过 HTTPS 下载。
 
@@ -107,9 +107,11 @@ sudo /usr/local/bin/xrayctl status
 
 ## 升级已有节点
 
-**已有 Mesh 集群升级到 v1.8.1** 时，先升级控制机，在控制机执行 `sudo /usr/local/bin/xrayctl upstream sync --apply`。首次手动同步会生成独立的 TLS 与配置签名密钥，重新签署节点目标，清除旧身份文件中的服务端私钥，并刷新签发器 Socket 和 Mesh 服务。控制面会短暂中断。请将 `mesh/control.keys.json` 连同根信任和 CA 文件一起安全备份，仅允许 root 访问。
+**已有 Mesh 集群先升级控制机，再逐台升级成员。** 从 v1.8.1 之前的版本升级时，在升级后的控制机执行 `sudo /usr/local/bin/xrayctl upstream sync --apply`。首次迁移会生成独立的 TLS 与配置签名密钥，重新签署节点目标，清除旧身份文件中的服务端私钥，并刷新签发器 Socket 和 Mesh 服务。控制面会短暂中断。请将 `mesh/control.keys.json` 连同根信任和 CA 文件一起安全备份，仅允许 root 访问。
 
 确认控制机恢复后，再逐台升级成员机并执行 `sudo systemctl restart xrayctl-mesh.service`。下一次心跳会更新配置签名。用 `xrayctl mesh versions` 和 `xrayctl mesh rollout status` 核对版本和同步状态。新版成员机拒绝旧版仅使用 TLS 证书的配置签名。未启用 Mesh 的单机无需执行这些步骤。
+
+使用 v1.9 的[集群静态上游](cluster-static.md)前，请确认控制机和入口运行的是新版 Mesh 服务。旧版升级的入口需执行 `mesh static key`，由控制机核对公钥并执行 `mesh static bind`。新版新入群的成员在注册时自动绑定。
 
 **从使用 Xray-core 26.11.9 的旧版本（v0.5–v1.6 早期构建）更新到内置 Xray-core 26.12.22 的新版**时，先将新版 CLI 安装到原管理程序路径（或在新目录解压完整包），执行 `sudo /usr/local/bin/xrayctl status --json=false` 核对当前 `version`（`26.11.9`）与 `bundled_version`（`26.12.22`）。已有节点在未迁移核心前不会自动重启服务，如需将运行中的 Xray-core 升级至 `26.12.22`，请按下方[迁移核心](#迁移核心)执行 `plan` 与 `up --upgrade-core`。升级时 Hysteria2 默认关闭，启用前请查看[应急入口配置](operations.md#hysteria2-应急入口)。自动化脚本请留意 [status 的 zone_active 和 bundled_version 字段](operations.md#检查连接)。
 

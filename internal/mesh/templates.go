@@ -5,13 +5,16 @@ package mesh
 const ClusterExampleYAML = `# ==============================================================================
 # xrayctl 集群声明式部署配置示例 (cluster.example.yaml)
 # 用法:
+#   sudo xrayctl mesh validate --file ./cluster.yaml              # 校验声明
+#   sudo xrayctl mesh diff --file ./cluster.yaml                  # 检查全网影响
 #   sudo xrayctl mesh apply --file ./cluster.yaml --dry-run        # 预览全网变更与各订阅切片
 #   sudo xrayctl mesh apply --file ./cluster.yaml --wait           # 生效并等待全网收敛
 #
 # 约定:
 #   - [必填] 不可省略；[可选] 省略时使用注释中标明的默认值。
-#   - 严禁在本文件写入私钥、密码或 Sub-Store 私有路径前缀；凭据单独放 substore.secret.yaml。
-#   - 即使全集群仅有 1 台节点，只要命中 direct 链路或本机无上游，依然可直接提供代理服务。
+#   - 此文件是完整声明。已有集群先用 mesh spec show 查看当前配置，合并变更后再提交。
+#   - 私有上游 URI 用 mesh static import 导入，Sub-Store 后端凭据用 mesh sub set 导入。
+#   - 默认只启用 direct-nodes。纯静态订阅见文件末尾示例 5，无需集群出口节点。
 # ==============================================================================
 
 apiVersion: xrayctl/v1          # [必填] 固定版本标识，当前仅支持: xrayctl/v1
@@ -34,12 +37,12 @@ nodes:
   maintenance:
     heartbeatInterval: 30s      # [可选，默认 30s] 节点向控制机续约心跳间隔 (范围: 10s-5m)
     suspectThreshold: 3         # [可选，默认 3] 连续失联几次进入 Suspect 观察告警期（不重启）
-    offlineGrace: 15m           # [可选，默认 15m] 持续失联超过该时长判定 Offline 并自动摘除 (范围: 3m-24h)
+    offlineGrace: 15m           # [可选，默认 15m] 节点离线宽限期，也是静态上游授权有效期 (范围: 3m-24h)
     tombstoneTTL: 168h          # [可选，默认 168h/7天] 摘除后保留路由名/Hy2密码/4位后缀的墓碑期
     syncDebounce: 15s           # [可选，默认 15s] 合并短时间多次集群变动的批处理窗口
     restartCooldown: 3m         # [可选，默认 3m] 常规同步重启 xrayctl.service 的最小冷却间隔
-    maxAutoRevisions: 10        # [可选，默认 10] 自动同步历史修订保留数（current/previous 与手工修订永久保护）
-    maxUpstreamsPerNode: 16     # [可选，默认 16，最大 32] 单台入口托管上游上限（保护 64 KiB 修订文件上限）
+    maxAutoRevisions: 10        # [可选，默认 10] 自动修订保留数，含已撤销静态凭据的历史修订另行清理
+    maxUpstreamsPerNode: 16     # [可选，默认 16，最大 32] 单台入口的集群出口与集群静态上游合计上限
 
   # [可选] 附加协议参数模板（仅在被下方启用中的订阅引用时才在匹配节点自动派生，不会全网强开）
   protocolDefaults:
@@ -50,7 +53,7 @@ nodes:
       autoRenewDays: 30         # [可选，默认 30，0=关闭] 自签证书到期前 N 天自动轮换并刷新全网 pinSHA256
 
 # ------------------------------------------------------------------------------
-# 2. 外部 Sub-Store 后端对接配置 [可选；省略时仅做集群组网与本地 export --cluster]
+# 2. 外部 Sub-Store 后端配置 [可选，未配置后端凭据时可用 export --cluster 本地导出]
 # ------------------------------------------------------------------------------
 substore:
   credentialsFile: /var/lib/xrayctl/mesh/substore.secret.yaml # [可选] 0600 私有凭证文件路径
@@ -73,7 +76,7 @@ subscriptions:
     emptyGuard: true            # [可选，覆盖 substore.emptyGuard]
     maxRoutes: 64               # [可选，默认不限] 该订阅最多输出的线路条数
     routes:                     # [必填，至少 1 条链路规则]
-      - kind: direct            # [必填] 链路类型: direct (本机直出) | relay (入口中转至落地)
+      - kind: direct            # [必填] direct (直出) | relay (集群出口) | static (控制机分配的静态上游)
         entry:                  # [必填] 入口节点选择器（条件取交集；省略字段表示不限）
           regions: [HK, SG, US] # [可选] 地区缩写白名单
           # excludeRegions: []  # [可选] 地区缩写黑名单（优先于 regions）
@@ -103,7 +106,7 @@ subscriptions:
           protocol: vless       # [必填，与 protocols 二选一] 入口→落地协议: vless | hy2
           excludeSelfRegion: true # [可选，默认 true] 禁止同地区互转（如 HK01 → HK02）
           maxExitsPerEntry: 16  # [可选，默认继承 maintenance.maxUpstreamsPerNode]
-        # includeStatic: []     # [可选] 将入口机上手工添加的静态上游（如 [US-WARP]）一并纳入该订阅
+        # includeStatic: []     # [可选] 仅用于 relay，引用入口机手工添加的本机上游（如 [US-WARP]）
 
   # 示例 3：应急高抗干扰订阅（声明即自动触发 HK、JP、US 派生 Hy2 并 30 天自动续期）
   - name: emergency-hy2
@@ -143,6 +146,36 @@ subscriptions:
           regions: [US]
           protocol: vless
         includeStatic: [US-WARP]
+
+  # 示例 5：纯静态订阅。HK01 和 SG01 共用 US-ISP，只有 SG01 获得 JP-ISP。
+  # 在控制机导入两份私有文件（root 所有，0600，每份一条 URI），按实际入口编号修改 nodes。
+  #   xrayctl mesh static import --ref us-isp-v1 --file /root/xrayctl-upstreams/us-isp.txt
+  #   xrayctl mesh static import --ref jp-isp-v1 --file /root/xrayctl-upstreams/jp-isp.txt
+  # 确认入口角色为 entry 或 relay，旧节点先完成 mesh static key / bind。
+  # 要让入口只用静态上游，先将上方 direct-nodes 设为 enabled: false，检查其他直出授权。
+  # 从下一行到文件末尾，移除每行开头的 "# "，保留其余缩进。staticUpstreams 与 subscriptions 同级。
+#   - name: static-only
+#     enabled: true
+#     format: uri              # 自签 Hy2 入口需要保留 pinSHA256
+#     routes:
+#       - kind: static
+#         entry:
+#           nodes: [HK01, SG01]
+#           protocol: vless
+#         upstreams: [US-ISP]
+#       - kind: static
+#         entry:
+#           nodes: [SG01]
+#           protocols: [vless, hy2]
+#         upstreams: [JP-ISP]
+
+# staticUpstreams:
+#   - name: US-ISP
+#     protocol: socks5         # 入口到供应商的协议，与 entry.protocol 分开配置
+#     secretRef: us-isp-v1     # 与 import --ref 一致，只填引用
+#   - name: JP-ISP
+#     protocol: https
+#     secretRef: jp-isp-v1
 `
 
 // SubStoreSecretExampleYAML is the canonical documented template for

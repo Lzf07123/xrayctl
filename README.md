@@ -14,7 +14,7 @@
 
 单文件静态分发（内置经双重 SHA-256 固定的 Xray-core `v26.12.22`），以基础设施运维工具的标准管理代理节点：提供事务化部署、可审计修订历史与零残留卸载；并原生内置 Kubernetes 风格的多机控制面，支持零新增公网端口组网、YAML 订阅驱动协议编排、可观测收敛闭环与外部 Sub-Store 无损同步。
 
-[下载发布版](https://github.com/Lzf07123/xrayctl/releases) · [安装与升级](docs/installation.md) · [命令与故障处理](docs/operations.md) · [集群编排设计](docs/集群自动发现与声明式编排设计方案.md) · [架构与恢复机制](docs/Xray-CLI-设计方案.md) · [安全与 SBOM](docs/security-advisories.md) · [开发与发布](docs/development.md)
+[下载发布版](https://github.com/Lzf07123/xrayctl/releases) · [安装与升级](docs/installation.md) · [命令与故障处理](docs/operations.md) · [集群静态上游与纯静态订阅](docs/cluster-static.md) · [安全与 SBOM](docs/security-advisories.md)
 
 ---
 
@@ -31,7 +31,7 @@
 
 ## 架构总览
 
-单机场景下，`xrayctl` 作为按需执行的控制程序管理 systemd 托管的独立 `Xray-core` 进程；启用集群后，控制面通信复用现有 VLESS + REALITY 端口（**Control-over-REALITY**），通过受限回环重定向与 `blackhole` 兜底实现**零新增公网端口**，且**数据面与控制面解耦**——控制机离线不影响已上线节点的转发流量。
+单机由 systemd 托管独立的 `Xray-core` 进程。集群控制面复用现有 VLESS + REALITY 端口（**Control-over-REALITY**），无需新增公网端口。控制机短暂离线时，入口可以继续使用有效授权。集群静态上游超过 `offlineGrace`（默认 15 分钟）仍无法续期时，入口会停用对应线路。
 
 ```mermaid
 flowchart LR
@@ -174,19 +174,23 @@ sudo /usr/local/bin/xrayctl export --format universal --output ./nodes.jsonl
 /usr/local/bin/xrayctl up --auto-sni --tag TW
 # （粘贴步骤 3 输出的加入命令，自动完成 mTLS 签发、编号、Hy2 派生与全网订阅同步）
 
-# 5. 控制机：观测收敛进度、排查单节点 6 项 Conditions、全局巡检与清理退役节点
+# 5. 控制机查看收敛进度、节点详情和全局巡检结果
 /usr/local/bin/xrayctl mesh rollout status
 /usr/local/bin/xrayctl mesh node describe HK01
-/usr/local/bin/xrayctl mesh node kick US01 --apply   # 吊销证书并踢出节点（默认预览）
-/usr/local/bin/xrayctl mesh node prune --apply       # 清理已移除/离线僵尸节点记录
 /usr/local/bin/xrayctl doctor --cluster
 ```
 
-新模板仅启用 `direct-nodes`，默认匹配 HK、SG、US。使用 Sub-Store 时请先建好同名本地订阅。仅本地使用可跳过 `mesh sub set` 和 `mesh sub test`。其他三份订阅在匹配节点就绪后按需启用，已有 YAML 不会自动更新。
+模板默认仅启用 `direct-nodes`，匹配 HK、SG、US。使用 Sub-Store 时请先建好同名本地订阅。仅本地使用可跳过 `mesh sub set` 和 `mesh sub test`。已有 YAML 不会自动更新。
 
 控制机可通过 `mesh history` 查询配置修订，使用 `mesh rollback --revision N --dry-run` 预览恢复影响。详见[集群配置修订](docs/operations.md#集群配置修订)。
 
 完整配置注释模板请参考 [cluster.example.yaml](cluster.example.yaml) 与 [substore.secret.example.yaml](substore.secret.example.yaml)。
+
+### 场景三：指定入口使用第三方静态上游
+
+从 v1.9 起，控制机可用 `mesh static import` 导入私有 URI，在 YAML 的 `staticUpstreams` 中引用凭据，再用 `kind: static`、`entry.nodes` 和 `upstreams` 分配给指定入口。仅含静态规则的订阅无需集群出口节点。
+
+[操作指南](docs/cluster-static.md)演示 HK01、SG01 共享美国上游，SG01 单独使用日本上游，最终发布 4 条线路。可直接选用指南中的完整 YAML，或按[模板](cluster.example.yaml)末尾的示例 5 合并到已有集群。要禁止入口直出，还需核对其他订阅的 `direct` 规则。
 
 ---
 
@@ -199,6 +203,7 @@ sudo /usr/local/bin/xrayctl export --format universal --output ./nodes.jsonl
 | **部署与选参** | `plan [--json]`、`up [--auto-sni \| --sni-file \| --target] [--hy2 \| --no-hy2] [--allow-direct \| --no-direct] [--upgrade-core] [--force]`、`sni list \| best \| check`、`select` |
 | **查询与导出** | `list [--cluster]`、`export [--cluster --subscription <名称>] [--protocol vless\|hy2] [--format uri\|stash\|shadowrocket\|universal\|universal-script\|substore\|substore-jsonl\|json]`、`tag list \| add \| remove \| set` |
 | **上游中转** | `upstream list \| add \| update \| remove \| clear \| detach \| policy \| sync`、`upstream prune [--apply]` |
+| **[集群静态上游](docs/cluster-static.md)** | `mesh static import \| key \| bind \| retire`、`mesh spec init-template`、`list --cluster --subscription static-only` |
 | **集群与订阅** | `mesh init \| token \| join \| leave \| validate \| diff \| apply \| history \| rollback \| rollout \| nodes \| node \| events \| status \| policy`、`mesh sub set \| test \| status \| sync \| clear`、`mesh rotate-exit`、`mesh revoke` |
 | **诊断与排障** | `status [--json=false]`、`verify [--json]`、`doctor [--cluster] [--json]` |
 | **[集群观测](docs/operations.md#集群观测)** | `dashboard [--once]`、`mesh versions [--json]`、`mesh alerts [--json]`、`mesh metrics [--listen 127.0.0.1:9108]` |
@@ -231,10 +236,8 @@ gh attestation verify xrayctl-linux-amd64 --repo Lzf07123/xrayctl
 | --- | --- |
 | [安装与升级](docs/installation.md) | 服务器环境预检、单文件 / RPM / 完整包安装、自动 SNI 优选、公网 IPv4 探测说明与旧版核心迁移 |
 | [命令与故障处理](docs/operations.md) | 全部子命令详解、服务端中转、Hysteria2 应急入口、Sub-Store 多端导出、集群运维、中断恢复与 `--purge` 清理 |
-| [集群自动发现与声明式编排设计方案](docs/集群自动发现与声明式编排设计方案.md) | K8s Control-Plane 模型、Control-over-REALITY 隧道、mTLS Bootstrapping、YAML 编译器与可观测闭环设计 |
-| [架构与恢复机制](docs/Xray-CLI-设计方案.md) | 代码包职责、单机部署 6 步流程、文件权限布局、事务提交与崩溃恢复状态机 |
+| [集群静态上游与纯静态订阅](docs/cluster-static.md) | 公钥绑定、私有凭据导入、指定入口、YAML 示例、订阅导出、轮换和退群清理 |
 | [安全公告与依赖治理](docs/security-advisories.md) | 内置 Xray-core 双架构摘要、第三方漏洞可达性评估、核心升级流程与 SBOM / Attestation 校验 |
-| [开发与发布](docs/development.md) | 源码目录入口、本地测试与竞态检测、跨架构构建、RPM 打包与 GitHub Actions 发布流 |
 
 ---
 

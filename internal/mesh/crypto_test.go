@@ -130,6 +130,31 @@ func TestTemplatesMatchRootExamples(t *testing.T) {
 	if _, err := ParseClusterSpec([]byte(ClusterExampleYAML)); err != nil {
 		t.Fatalf("ClusterExampleYAML failed strict parse: %v", err)
 	}
+	// Follow the template instructions: disable direct-nodes and uncomment
+	// the final block, including the top-level credential references.
+	start := strings.Index(ClusterExampleYAML, "\n#   - name: static-only")
+	if start < 0 {
+		t.Fatal("missing static-only example")
+	}
+	base := strings.Replace(ClusterExampleYAML[:start], "enabled: true", "enabled: false", 1)
+	example := strings.ReplaceAll(ClusterExampleYAML[start:], "\n# ", "\n")
+	spec, err := ParseClusterSpec([]byte(base + example))
+	if err != nil {
+		t.Fatalf("static-only example failed strict parse: %v", err)
+	}
+	nodes := []ClusterNodeRecord{
+		{NodeID: "hk", NodeName: "HK01", Role: RoleEntry, LeaseState: LeaseReady},
+		{NodeID: "sg", NodeName: "SG01", Role: RoleEntry, LeaseState: LeaseReady},
+	}
+	compiled, err := Compile(spec, "cluster", nodes, nil, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hk, sg := compiled.NodeSpecs["hk"], compiled.NodeSpecs["sg"]
+	if hk.AllowDirect || sg.AllowDirect || len(hk.StaticUpstreams) != 1 || len(sg.StaticUpstreams) != 2 ||
+		len(compiled.Subscriptions["static-only"].DesiredRoutes) != 4 {
+		t.Fatal("static-only example must provide four routes through three upstreams without direct egress")
+	}
 	if _, err := ParseSubStoreCredentials([]byte(SubStoreSecretExampleYAML)); err != nil {
 		t.Fatalf("SubStoreSecretExampleYAML failed strict parse: %v", err)
 	}
