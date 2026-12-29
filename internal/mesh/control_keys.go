@@ -212,8 +212,8 @@ func (req targetRequest) validate(trust RootTrust, revoked []string, migrating b
 					return errors.New("节点出口端点主机与节点地址不一致")
 				}
 			}
-			if err := VerifyExitEndpointsProof(rec.Status.ExitEndpointsProof, trust.CACertPEM, st.ClusterID, id, rec.Status.Host, rec.Status.ExitEndpoints, id == trust.NodeID, now); err != nil {
-				if id != trust.NodeID || !controlPlaneEndpointsPreviouslySigned(st, trust, now, migrating, rec.Status.ExitEndpoints) {
+			if rec.Status.ExitEndpointsProof != nil {
+				if err := VerifyExitEndpointsProof(rec.Status.ExitEndpointsProof, trust.CACertPEM, st.ClusterID, id, rec.Status.Host, rec.Status.ExitEndpoints, id == trust.NodeID, now); err != nil {
 					return errors.New("节点出口端点缺少有效签名证明")
 				}
 			}
@@ -227,17 +227,14 @@ func (req targetRequest) validate(trust RootTrust, revoked []string, migrating b
 	return nil
 }
 
-// controlPlaneEndpointsPreviouslySigned checks whether every advertised
-// control-plane exit endpoint already exists verbatim inside a validly signed
-// DesiredSpec.Upstreams of another active cluster member (preserving seamless
-// pre-v1.11 upgrades without allowing unprivileged forgery).
-func controlPlaneEndpointsPreviouslySigned(st ClusterState, trust RootTrust, now time.Time, migrating bool, eps []ExitEndpoint) bool {
-	if len(eps) == 0 {
-		return true
-	}
-	var trusted []ExitEndpoint
+// endpointPreviouslySigned checks whether an exact (peerID, ep) pair already
+// exists verbatim inside a validly root-signed DesiredSpec.Upstreams of another
+// active cluster node. This preserves zero-downtime rolling upgrades from
+// pre-v1.11-build.54 clusters without allowing an unprivileged daemon to
+// introduce or alter any exit endpoint.
+func endpointPreviouslySigned(st ClusterState, trust RootTrust, now time.Time, migrating bool, peerID string, ep ExitEndpoint) bool {
 	for oid, orec := range st.Nodes {
-		if oid == trust.NodeID || orec.LeaseState == LeaseRemoved || orec.LeaseState == LeaseDraining {
+		if oid == peerID || orec.LeaseState == LeaseRemoved || orec.LeaseState == LeaseDraining {
 			continue
 		}
 		if _, deleted := st.DeletedNodeIDs[oid]; deleted {
@@ -247,20 +244,25 @@ func controlPlaneEndpointsPreviouslySigned(st ClusterState, trust RootTrust, now
 			continue
 		}
 		for _, up := range orec.DesiredSpec.Upstreams {
-			if up.PeerID == trust.NodeID {
-				trusted = append(trusted, up.Endpoint)
+			if up.PeerID == peerID && up.Endpoint == ep {
+				return true
 			}
 		}
 	}
-	if len(trusted) == 0 {
-		return false
+	return false
+}
+
+// peerEndpointAuthorized guarantees RootIssuer never signs a NodeSpec routing
+// traffic to an unauthenticated exit endpoint: either the peer carries a valid
+// cryptographic ExitEndpointsProof covering ep, or (during pre-v1.11-build.54
+// rolling upgrade) the exact (peerID, ep) was already root-signed in an active
+// node's DesiredSpec.
+func peerEndpointAuthorized(st ClusterState, trust RootTrust, now time.Time, migrating bool, peerID string, peer ClusterNodeRecord, ep ExitEndpoint) bool {
+	if peer.Status.ExitEndpointsProof != nil {
+		return VerifyExitEndpointsProof(peer.Status.ExitEndpointsProof, trust.CACertPEM, st.ClusterID, peerID, peer.Status.Host, peer.Status.ExitEndpoints, peerID == trust.NodeID, now) == nil &&
+			slices.Contains(peer.Status.ExitEndpoints, ep)
 	}
-	for _, ep := range eps {
-		if !slices.Contains(trusted, ep) {
-			return false
-		}
-	}
-	return true
+	return endpointPreviouslySigned(st, trust, now, migrating, peerID, ep)
 }
 
 // ValidateStoredTargets checks previous authorizations before recompilation.
@@ -315,6 +317,15 @@ func (r *RootIssuer) signTargets(req targetRequest, keys ControlKeys) (signedTar
 	targets, err := DeclaredTargets(r.MeshDir, req.State, revoked)
 	if err != nil {
 		return signedTargets{}, err
+	}
+	now := r.now()
+	for _, ns := range targets {
+		for _, up := range ns.Upstreams {
+			peer, ok := req.State.Nodes[up.PeerID]
+			if !ok || !peerEndpointAuthorized(req.State, trust, now, false, up.PeerID, peer, up.Endpoint) {
+				return signedTargets{}, errors.New("节点出口端点缺少有效签名证明")
+			}
+		}
 	}
 	result := signedTargets{Cert: keys.SpecCert, Signatures: make(map[string]string)}
 	for id, ns := range targets {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -249,6 +250,34 @@ func TestAuditV111AUD02IssuerTargetsRegionTagsAndExitEndpointsProof(t *testing.T
 		t.Fatal(err)
 	}
 
+	// Write a cluster.yaml so DeclaredTargets actually compiles relay Upstreams
+	// pointing to BOTH TW01 (from HK01) and HK01 (from JP01 when present) so
+	// RootIssuer.signTargets exercises exit endpoint authorization end-to-end.
+	specYAML := `apiVersion: xrayctl/v1
+kind: ClusterSpec
+subscriptions:
+  - name: mesh-relays
+    format: uri
+    routes:
+      - kind: relay
+        entry:
+          nodes: [HK01]
+          protocol: vless
+        exit:
+          nodes: [TW01]
+          protocol: vless
+      - kind: relay
+        entry:
+          nodes: [JP01]
+          protocol: vless
+        exit:
+          nodes: [HK01]
+          protocol: vless
+`
+	if err := os.WriteFile(filepath.Join(dir, "cluster.yaml"), []byte(specYAML), 0640); err != nil {
+		t.Fatal(err)
+	}
+
 	twEP := ExitEndpoint{
 		Protocol: ProtoVLESS, Host: "203.0.113.21", Port: 54433, SNI: "tw.example.com",
 		UUID: "11111111-1111-4111-8111-111111111111", PublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", ShortID: "0102030405060708",
@@ -391,28 +420,85 @@ func TestAuditV111AUD02IssuerTargetsRegionTagsAndExitEndpointsProof(t *testing.T
 		t.Fatal("signTargets accepted control-plane ExitEndpointsProof signed by clientAuth cert")
 	}
 
-	// 8. Control plane ExitEndpoints without proof are accepted ONLY when matching a
-	// previously signed member upstream (legacy upgrade), never when modified.
-	stCPLegacy := cloneState()
-	twWithCPUp := stCPLegacy.Nodes[twID]
-	twWithCPUp.DesiredSpec.Upstreams = []DesiredUpstream{{
-		Name: "HK01", PeerID: cpClientID, PeerName: "HK01", Protocol: ProtoVLESS, Endpoint: cpEP,
-	}}
-	twWithCPUp.DesiredSpec.DesiredHash = twWithCPUp.DesiredSpec.ComputeHash()
-	if err := SignNodeSpec(&twWithCPUp.DesiredSpec, keys.SpecCert, keys.SpecKey); err != nil {
+	// 8. Legacy pre-v1.11-build.54 rolling upgrade compatibility:
+	// (a) ValidateStoredTargets (mesh rollout status) succeeds when control plane
+	//     and un-upgraded member nodes have nil ExitEndpointsProof.
+	stLegacyRead := cloneState()
+	cprRead := stLegacyRead.Nodes[cpClientID]
+	cprRead.Status.ExitEndpointsProof = nil
+	stLegacyRead.Nodes[cpClientID] = cprRead
+	twRead := stLegacyRead.Nodes[twID]
+	twRead.Status.ExitEndpointsProof = nil
+	stLegacyRead.Nodes[twID] = twRead
+	legacyTrust, err := LoadRootTrust(dir)
+	if err != nil {
 		t.Fatal(err)
 	}
-	stCPLegacy.Nodes[twID] = twWithCPUp
+	if err := ValidateStoredTargets(stLegacyRead, legacyTrust, nil); err != nil {
+		t.Fatalf("ValidateStoredTargets failed on legacy pre-upgrade state: %v", err)
+	}
+
+	// (b) Member and CP ExitEndpoints without proof are accepted by signTargets ONLY
+	//     when matching a previously root-signed DesiredSpec.Upstreams verbatim, never
+	//     when modified or newly forged.
+	stCPLegacy := cloneState()
+	// Add JP01 consuming HK01 (previously root-signed) AND HK01 consuming TW01 (previously root-signed).
+	hkWithTWUp := stCPLegacy.Nodes[cpClientID]
+	hkWithTWUp.DesiredSpec.Upstreams = []DesiredUpstream{{
+		Name: "TW01", PeerID: twID, PeerName: "TW01", Protocol: ProtoVLESS, Endpoint: twEP,
+	}}
+	hkWithTWUp.DesiredSpec.DesiredHash = hkWithTWUp.DesiredSpec.ComputeHash()
+	if err := SignNodeSpec(&hkWithTWUp.DesiredSpec, keys.SpecCert, keys.SpecKey); err != nil {
+		t.Fatal(err)
+	}
+	stCPLegacy.Nodes[cpClientID] = hkWithTWUp
+	// Update root_trust AcceptedHash to match updated CP DesiredSpec.
+	legacyTrust.AcceptedHash = hkWithTWUp.DesiredSpec.DesiredHash
+	if err := SaveRootTrust(dir, legacyTrust); err != nil {
+		t.Fatal(err)
+	}
+	jpRec := ClusterNodeRecord{
+		NodeID: jpID, NodeName: "JP01", Region: "JP", Role: RoleEntry, LeaseState: LeaseReady,
+		Status: NodeStatus{NodeID: jpID, NodeName: "JP01", Region: "JP", Role: RoleEntry, Host: "203.0.113.22", Port: 54433},
+	}
+	jpSpec := DefaultNodeSpec(stCPLegacy, jpRec, nil)
+	jpSpec.Upstreams = []DesiredUpstream{{
+		Name: "HK01", PeerID: cpClientID, PeerName: "HK01", Protocol: ProtoVLESS, Endpoint: cpEP,
+	}}
+	jpSpec.DesiredHash = jpSpec.ComputeHash()
+	if err := SignNodeSpec(&jpSpec, keys.SpecCert, keys.SpecKey); err != nil {
+		t.Fatal(err)
+	}
+	jpRec.DesiredSpec = jpSpec
+	stCPLegacy.Nodes[jpID] = jpRec
+
 	cprLegacy := stCPLegacy.Nodes[cpClientID]
 	cprLegacy.Status.ExitEndpointsProof = nil
 	stCPLegacy.Nodes[cpClientID] = cprLegacy
+	twLegacy := stCPLegacy.Nodes[twID]
+	twLegacy.Status.ExitEndpointsProof = nil
+	stCPLegacy.Nodes[twID] = twLegacy
 	if _, err := issuer.signTargets(targetRequest{State: stCPLegacy}, keys); err != nil {
-		t.Fatalf("legacy previously-signed CP exit endpoint should succeed: %v", err)
+		t.Fatalf("legacy previously-signed CP & member exit endpoints should succeed: %v", err)
 	}
+	// Mutating unsigned CP endpoint must be rejected.
 	cprLegacy.Status.ExitEndpoints[0].Port = 54999
 	stCPLegacy.Nodes[cpClientID] = cprLegacy
 	if _, err := issuer.signTargets(targetRequest{State: stCPLegacy}, keys); err == nil {
 		t.Fatal("signTargets accepted modified unsigned CP ExitEndpoint")
+	}
+	// Restore CP and mutate unsigned member endpoint: must also be rejected.
+	cprLegacy.Status.ExitEndpoints[0].Port = cpEP.Port
+	stCPLegacy.Nodes[cpClientID] = cprLegacy
+	twLegacy.Status.ExitEndpoints[0].Port = 54888
+	stCPLegacy.Nodes[twID] = twLegacy
+	if _, err := issuer.signTargets(targetRequest{State: stCPLegacy}, keys); err == nil {
+		t.Fatal("signTargets accepted modified unsigned member ExitEndpoint")
+	}
+	// Restore root_trust AcceptedHash for subsequent sub-test #9.
+	legacyTrust.AcceptedHash = baseState.Nodes[cpClientID].DesiredSpec.DesiredHash
+	if err := SaveRootTrust(dir, legacyTrust); err != nil {
+		t.Fatal(err)
 	}
 
 	// 9. Joining node smuggling ExitEndpoints during bootstrap must be rejected!
@@ -423,6 +509,112 @@ func TestAuditV111AUD02IssuerTargetsRegionTagsAndExitEndpointsProof(t *testing.T
 	}
 	if _, err := issuer.signTargets(targetRequest{State: stJoinEP, joiningID: jpID}, keys); err == nil {
 		t.Fatal("signTargets accepted ExitEndpoints on unverified joiningID")
+	}
+}
+
+func TestAuditV111AUD02HeartbeatRollingUpgradeAndNoDowngrade(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dir := t.TempDir()
+	ca, err := GenerateClusterCA()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFileAtomic(filepath.Join(dir, "ca.key.json"), MarshalPrettyJSON(ca), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := InitRevokedStore(filepath.Join(dir, "revoked.json")); err != nil {
+		t.Fatal(err)
+	}
+	setupControlKeys(t, dir, ca)
+	keys, err := LoadControlKeys(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	twPub, _, twKeyPEM, twID, err := GenerateNodeKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	twCert, _, err := IssueNodeCertificate(ca, twPub, twID, "TW01", RoleExit, CertValidity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpPub, _, _, cpID, err := GenerateNodeKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = IssueNodeCertificate(ca, cpPub, cpID, "HK01", RoleRelay, CertValidity)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cpSrv, err := NewControlPlaneServer(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	twEP := ExitEndpoint{
+		Protocol: ProtoVLESS, Host: "203.0.113.21", Port: 54433, SNI: "tw.example.com",
+		UUID: "11111111-1111-4111-8111-111111111111", PublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", ShortID: "0102030405060708",
+	}
+	st := ClusterState{
+		ClusterID: ca.ClusterID,
+		SpecGen:   1,
+		Nodes: map[string]ClusterNodeRecord{
+			cpID: {
+				NodeID: cpID, NodeName: "HK01", Region: "HK", Role: RoleRelay, IsControlPlane: true, LeaseState: LeaseReady,
+				Status: NodeStatus{NodeID: cpID, NodeName: "HK01", Host: "203.0.113.10", Port: 54433},
+			},
+			twID: {
+				NodeID: twID, NodeName: "TW01", Region: "TW", Role: RoleExit, LeaseState: LeaseReady,
+				Status: NodeStatus{NodeID: twID, NodeName: "TW01", Host: "203.0.113.21", Port: 54433, ExitEndpoints: []ExitEndpoint{twEP}},
+			},
+		},
+	}
+	for id, rec := range st.Nodes {
+		ns := DefaultNodeSpec(st, rec, nil)
+		if err := SignNodeSpec(&ns, keys.SpecCert, keys.SpecKey); err != nil {
+			t.Fatal(err)
+		}
+		rec.DesiredSpec = ns
+		st.Nodes[id] = rec
+	}
+	if err := cpSrv.InitState(st); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := ListenAndServeControlPlane(ctx, 0, keys.TLSCert, keys.TLSKey, ca.CertPEM, cpSrv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	// Simulate an un-upgraded v1.11-build.53 member client by calling /v1/heartbeat
+	// directly with ExitEndpointsProof == nil over valid mTLS.
+	twClient, err := NewMTLSClient(twCert, twKeyPEM, ca.CertPEM, directLoopbackDial(ln.Addr().String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer twClient.Close()
+
+	legacyReq := HeartbeatRequest{
+		Status: NodeStatus{
+			NodeID: twID, NodeName: "TW01", Host: "203.0.113.21", Port: 54433,
+			ExitEndpoints: []ExitEndpoint{twEP}, // nil proof (pre-upgrade member)
+		},
+	}
+	var hbResp HeartbeatResponse
+	if err := twClient.doJSON(ctx, http.MethodPost, "/v1/heartbeat", legacyReq, &hbResp); err != nil {
+		t.Fatalf("rolling-upgrade legacy member heartbeat without ExitEndpointsProof failed: %v", err)
+	}
+
+	// Once the member upgrades and sends a signed proof (automatic in ControlClient.Heartbeat),
+	// the control plane stores the proof and rejects any subsequent downgrade back to nil.
+	if _, err := twClient.Heartbeat(ctx, legacyReq); err != nil {
+		t.Fatalf("upgraded member heartbeat with auto-signed ExitEndpointsProof failed: %v", err)
+	}
+	if err := twClient.doJSON(ctx, http.MethodPost, "/v1/heartbeat", legacyReq, &hbResp); err == nil {
+		t.Fatal("upgraded member was allowed to downgrade ExitEndpointsProof back to nil")
 	}
 }
 

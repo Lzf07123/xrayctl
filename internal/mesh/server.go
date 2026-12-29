@@ -2176,10 +2176,12 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 			}
 		}
 		if len(req.Status.ExitEndpoints) > 0 && s.signingCA != "" {
-			if err := VerifyExitEndpointsProof(req.Status.ExitEndpointsProof, s.signingCA, s.state.ClusterID, certNodeID, req.Status.Host, req.Status.ExitEndpoints, rec.IsControlPlane, time.Now().UTC()); err != nil {
-				unlock()
-				writeJSONError(w, http.StatusForbidden, "心跳上报的出口端点签名验证失败")
-				return
+			if req.Status.ExitEndpointsProof != nil || rec.Status.ExitEndpointsProof != nil {
+				if err := VerifyExitEndpointsProof(req.Status.ExitEndpointsProof, s.signingCA, s.state.ClusterID, certNodeID, req.Status.Host, req.Status.ExitEndpoints, rec.IsControlPlane, time.Now().UTC()); err != nil {
+					unlock()
+					writeJSONError(w, http.StatusForbidden, "心跳上报的出口端点签名验证失败")
+					return
+				}
 			}
 		}
 	}
