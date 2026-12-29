@@ -12,9 +12,10 @@ import (
 )
 
 type dashboardState struct {
-	page     byte
-	selected int
-	scroll   int
+	page          byte
+	selected      int
+	routeSelected int
+	scroll        int
 }
 
 func (rt meshRuntime) dashboard(once bool, interval time.Duration) error {
@@ -36,19 +37,28 @@ func (rt meshRuntime) dashboard(once bool, interval time.Duration) error {
 }
 
 func (d *dashboardState) key(key byte, size int) bool {
+	return d.keyWithRoutes(key, size, 0)
+}
+
+func (d *dashboardState) keyWithRoutes(key byte, nodeCount, routeCount int) bool {
 	switch key {
 	case 'q', 'Q', 3, 4:
 		return true
-	case 'e', 'E', 's', 'S', 'a', 'A':
+	case 'e', 'E', 's', 'S', 'a', 'A', 'l', 'L':
 		key |= 32
 		if d.page == key {
 			key = 0
 		}
 		d.page, d.scroll = key, 0
 	case '\r', '\n':
-		if d.page == 0 && size > 0 {
+		switch {
+		case d.page == 0 && nodeCount > 0:
 			d.page = 'd'
-		} else {
+		case d.page == 'l' && routeCount > 0:
+			d.page = 'x'
+		case d.page == 'x':
+			d.page = 'l'
+		default:
 			d.page = 0
 		}
 		d.scroll = 0
@@ -57,9 +67,12 @@ func (d *dashboardState) key(key byte, size int) bool {
 		if key == 'k' || key == 'K' {
 			step = -1
 		}
-		if d.page == 0 {
-			d.selected = max(0, min(size-1, d.selected+step))
-		} else {
+		switch d.page {
+		case 0:
+			d.selected = max(0, min(nodeCount-1, d.selected+step))
+		case 'l':
+			d.routeSelected = max(0, min(routeCount-1, d.routeSelected+step))
+		default:
 			d.scroll = max(0, d.scroll+step)
 		}
 	}
@@ -84,6 +97,7 @@ func uptimeText(s int64) string {
 func (d *dashboardState) render(v clusterView, events []mesh.Event, width, height int) string {
 	live := height > 0
 	d.selected = max(0, min(len(v.Nodes)-1, d.selected))
+	d.routeSelected = max(0, min(len(v.RouteReport.Routes)-1, d.routeSelected))
 	enabled, synced := 0, 0
 	for _, s := range v.Subscriptions {
 		if s.Enabled {
@@ -93,15 +107,39 @@ func (d *dashboardState) render(v clusterView, events []mesh.Event, width, heigh
 			}
 		}
 	}
+	routesHealthy, routesIssues := 0, 0
+	for _, r := range v.RouteReport.Routes {
+		if r.HealthState == mesh.RouteHealthHealthy {
+			routesHealthy++
+		}
+		if isRouteIssue(r) {
+			routesIssues++
+		}
+	}
+	probeNodes := 0
+	var oldestCheck time.Time
+	for _, cov := range v.RouteReport.Nodes {
+		if cov.ProbeEnabled {
+			probeNodes++
+		}
+		if !cov.OldestCheckAt.IsZero() && (oldestCheck.IsZero() || cov.OldestCheckAt.Before(oldestCheck)) {
+			oldestCheck = cov.OldestCheckAt
+		}
+	}
 	var lines []string
 	line := func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
 	line("xrayctl %s  /  CLUSTER    GEN %d    %s UTC", cliVersion, v.DesiredGen, v.at.Format("15:04:05"))
 	if live && width < 66 {
-		line("Nodes %d/%d   Subs %d/%d   Alerts %d", v.ConvergedCnt, v.TotalNodes, synced, enabled, len(v.alerts))
+		line("Nodes %d/%d   Subs %d/%d   Routes %d/%d   Alerts %d", v.ConvergedCnt, v.TotalNodes, synced, enabled, routesHealthy, len(v.RouteReport.Routes), len(v.alerts))
 	} else {
-		line("Nodes %d/%d converged    Subscriptions %d/%d synced    Alerts %d", v.ConvergedCnt, v.TotalNodes, synced, enabled, len(v.alerts))
+		line("Nodes %d/%d converged    Subscriptions %d/%d synced    Routes %d/%d healthy (issues %d)    Alerts %d",
+			v.ConvergedCnt, v.TotalNodes, synced, enabled, routesHealthy, len(v.RouteReport.Routes), routesIssues, len(v.alerts))
 	}
-	line("Security cleanup %s    Remote pending %d", v.SecurityCleanup, len(v.RemoteRetirements))
+	oldestText := "-"
+	if !oldestCheck.IsZero() {
+		oldestText = formatAgeShort(v.at, oldestCheck)
+	}
+	line("Security cleanup %s    Remote pending %d    Probe nodes %d    Oldest check %s", v.SecurityCleanup, len(v.RemoteRetirements), probeNodes, oldestText)
 	line("")
 	top := len(lines)
 	if d.page == 'd' && len(v.Nodes) > 0 {
@@ -116,9 +154,67 @@ func (d *dashboardState) render(v clusterView, events []mesh.Event, width, heigh
 		if !n.CertExpiresAt.IsZero() {
 			line("Certificate expires %s", n.CertExpiresAt.UTC().Format(time.RFC3339))
 		}
+		if cov, ok := v.RouteReport.Nodes[n.NodeName]; ok {
+			line("Route probe %t    Checked %d/%d    Healthy %d    Issues %d    Oldest %s",
+				cov.ProbeEnabled, cov.CheckedRoutes, cov.ActiveRoutes, cov.HealthyRoutes, cov.SuspectRoutes+cov.UnhealthyRoutes+cov.StaleRoutes+cov.OfflineRoutes, formatAgeShort(v.at, cov.OldestCheckAt))
+		}
 		line("")
 		for _, c := range v.conditions[n.NodeName] {
 			line("  %-25s %-8s %s", mesh.StripControlChars(c.Type), mesh.StripControlChars(c.Status), mesh.SanitizeMessage(c.Reason))
+		}
+	} else if d.page == 'x' && len(v.RouteReport.Routes) > 0 {
+		r := v.RouteReport.Routes[d.routeSelected]
+		exit := r.ExitNodeName
+		if exit == "" {
+			exit = r.Key.ExitKey
+		}
+		line("ROUTE %s    %s(%s)->%s(%s)    source %s", r.RouteID, r.EntryNodeName, r.Key.EntryProtocol, exit, r.Key.ExitProtocol, r.Source)
+		line("Config %s (%s)    Health %s (%s)", r.ConfigState, nonEmptyOrDash(r.ConfigReason), r.HealthState, nonEmptyOrDash(r.HealthReason))
+		if r.LastCheckedAt.IsZero() {
+			line("Samples: none")
+		} else {
+			line("Source %s    Result %s    Checked %s    Pass %d/%d    RTT %dms (avg %dms)",
+				nonEmptyOrDash(string(r.SampleSource)), nonEmptyOrDash(r.LastResult), formatAgeShort(v.at, r.LastCheckedAt),
+				r.SamplePassed, r.SampleTotal, r.LastHandshakeMs, r.AvgHandshakeMs)
+		}
+		if r.FailureStage != "" || r.FailureReason != "" {
+			line("Failure stage %s    reason %s    consecutive %d", nonEmptyOrDash(string(r.FailureStage)), nonEmptyOrDash(r.FailureReason), r.ConsecutiveFailures)
+		}
+		if r.LastInfraError != "" {
+			line("Infra observation note: %s (%s)", r.LastInfraError, formatAgeShort(v.at, r.LastInfraAt))
+		}
+		if cov, ok := v.RouteReport.Nodes[r.EntryNodeName]; ok {
+			line("Entry %s coverage: probe=%t    checked=%d/%d    oldest=%s", cov.NodeName, cov.ProbeEnabled, cov.CheckedRoutes, cov.ActiveRoutes, formatAgeShort(v.at, cov.OldestCheckAt))
+		}
+		line("")
+		line("SUBSCRIPTIONS")
+		if len(r.Subscriptions) == 0 {
+			line("  (unsubscribed)")
+		}
+		for _, m := range r.Subscriptions {
+			line("  %-22s %-13s %s", m.Subscription, m.State, nonEmptyOrDash(m.Reason))
+		}
+	} else if d.page == 'l' {
+		line("  ROUTE_ID        ENTRY   PROTO        EXIT            CONFIG     HEALTH     RTT     CHECKED")
+		for i, r := range v.RouteReport.Routes {
+			cursor := " "
+			if live && i == d.routeSelected {
+				cursor = ">"
+			}
+			exit := r.ExitNodeName
+			if exit == "" {
+				exit = r.Key.ExitKey
+			}
+			rtt := "-"
+			if r.LastHandshakeMs > 0 {
+				rtt = fmt.Sprintf("%dms", r.LastHandshakeMs)
+			}
+			proto := r.Key.EntryProtocol + "->" + r.Key.ExitProtocol
+			line("%s %-15s %-7s %-12s %-15s %-10s %-10s %-7s %s",
+				cursor, r.RouteID, r.EntryNodeName, proto, exit, r.ConfigState, r.HealthState, rtt, formatAgeShort(v.at, r.LastCheckedAt))
+		}
+		if len(v.RouteReport.Routes) == 0 {
+			line("  暂无线路观测数据")
 		}
 	} else if d.page == 'e' {
 		line("RECENT EVENTS   UTC      LEVEL    TARGET         EVENT")
@@ -149,14 +245,38 @@ func (d *dashboardState) render(v clusterView, events []mesh.Event, width, heigh
 			if !live {
 				line("")
 			}
-			line("SUBSCRIPTION              STATE         ROUTES P/D")
+			line("SUBSCRIPTION              STATE         ROUTES P/D   HEALTHY   BASELINE")
 			for _, s := range v.Subscriptions {
 				if s.Enabled {
-					line("%-25s %-13s %d/%d", s.Name, s.PublishState, s.Published, s.Desired)
+					exp := v.RouteReport.Subscriptions[s.Name]
+					baseText := "-"
+					if exp.HasBaseline {
+						if exp.BaselineCoveragePct != nil {
+							baseText = fmt.Sprintf("%d/%d (%.0f%%)", exp.BaselineOverlapCount, exp.BaselineCount, *exp.BaselineCoveragePct)
+						} else {
+							baseText = "0/0"
+						}
+					}
+					line("%-25s %-13s %-12s %-9d %s", s.Name, s.PublishState, fmt.Sprintf("%d/%d", s.Published, s.Desired), exp.FreshHealthyCount, baseText)
 				}
 			}
 			if enabled == 0 {
 				line("  暂无已启用的订阅")
+			}
+		}
+		if !live && len(v.RouteReport.Routes) > 0 {
+			line("")
+			line("ROUTES SUMMARY")
+			line("  Total %d    Healthy %d    Issues %d    Probe nodes %d", len(v.RouteReport.Routes), routesHealthy, routesIssues, probeNodes)
+			for _, r := range v.RouteReport.Routes {
+				if isRouteIssue(r) {
+					exit := r.ExitNodeName
+					if exit == "" {
+						exit = r.Key.ExitKey
+					}
+					line("  %-15s %-7s %s->%s %-14s %-10s %-10s %s",
+						r.RouteID, r.EntryNodeName, r.Key.EntryProtocol, r.Key.ExitProtocol, exit, r.ConfigState, r.HealthState, nonEmptyOrDash(r.HealthReason))
+				}
 			}
 		}
 		if d.page == 'a' || !live {
@@ -183,12 +303,14 @@ func (d *dashboardState) render(v clusterView, events []mesh.Event, width, heigh
 	first := top + 1
 	if d.page == 0 {
 		d.scroll = max(0, d.selected-rows+1)
+	} else if d.page == 'l' {
+		d.scroll = max(0, d.routeSelected-rows+1)
 	}
 	d.scroll = min(d.scroll, max(0, len(lines)-first-rows))
 	end := min(len(lines), first+d.scroll+rows)
-	footer := "[↑↓] 选择  [Enter] 详情/返回  [S] 订阅  [A] 告警  [E] 事件  [R] 刷新  [Q] 退出"
-	if width < 79 {
-		footer = "↑↓ Enter  S订阅 A告警 E事件 R刷新 Q退出"
+	footer := "[↑↓] 选择  [Enter] 详情/返回  [L] 线路  [S] 订阅  [A] 告警  [E] 事件  [R] 刷新  [Q] 退出"
+	if width < 88 {
+		footer = "↑↓ Enter  L线路 S订阅 A告警 E事件 R刷新 Q退出"
 	}
 	lines = append(lines[:first], lines[first+d.scroll:end]...)
 	lines = append(lines, "", footer)

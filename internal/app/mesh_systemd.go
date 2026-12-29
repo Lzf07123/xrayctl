@@ -31,6 +31,8 @@ const (
 	meshSyncTimer      = "xrayctl-sync.timer"
 	staticGuardTimer   = "xrayctl-static-guard.timer"
 	staticGuardService = "xrayctl-static-guard.service"
+	routeProbeTimer    = "xrayctl-route-probe.timer"
+	routeProbeService  = "xrayctl-route-probe.service"
 	xrayctlBinPath     = "/usr/local/bin/xrayctl"
 )
 
@@ -176,9 +178,43 @@ PrivateTmp=yes
 TimeoutStartSec=60
 `
 
+const routeProbeTimerText = `[Unit]
+Description=Low-frequency single-route probe timer for xrayctl mesh
+
+[Timer]
+OnBootSec=2m
+OnUnitInactiveSec=2m
+RandomizedDelaySec=20s
+AccuracySec=5s
+Unit=xrayctl-route-probe.service
+
+[Install]
+WantedBy=timers.target
+`
+
+const routeProbeServiceText = `[Unit]
+Description=Low-frequency single-route verification for xrayctl mesh
+After=network-online.target xrayctl.service
+
+[Service]
+Type=oneshot
+ExecStart=` + xrayctlBinPath + ` mesh _route-probe
+StandardOutput=journal
+StandardError=journal
+UMask=0077
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+TimeoutStartSec=45
+`
+
 var allMeshUnits = []string{
 	staticGuardTimer,
 	staticGuardService,
+	routeProbeTimer,
+	routeProbeService,
 	meshAgentUnit,
 	meshIssuerSocket,
 	meshIssuerService,
@@ -321,6 +357,66 @@ func (m meshSystemd) startAgent() error {
 	return err
 }
 
+func (m meshSystemd) enableRouteProbe() error {
+	if m.ctl == nil {
+		return nil
+	}
+	for name, content := range map[string]string{
+		routeProbeService: routeProbeServiceText,
+		routeProbeTimer:   routeProbeTimerText,
+	} {
+		p := m.unitPath(name)
+		if err := saveMode(p, []byte(content), 0644); err != nil {
+			return err
+		}
+		if m.label != nil {
+			_ = m.label(p)
+		}
+	}
+	if _, err := m.ctl("daemon-reload"); err != nil {
+		return err
+	}
+	if _, err := m.ctl("enable", "--now", routeProbeTimer); err != nil {
+		return fmt.Errorf("启用 %s 失败，%w", routeProbeTimer, err)
+	}
+	return nil
+}
+
+func (m meshSystemd) disableRouteProbe() error {
+	var errs error
+	reloaded := false
+	for _, name := range []string{routeProbeTimer, routeProbeService} {
+		p := m.unitPath(name)
+		info, statErr := os.Lstat(p)
+		st := m.inspectUnit(name)
+		if os.IsNotExist(statErr) && !st.Loaded && !st.Active {
+			continue
+		}
+		if statErr == nil && (info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular()) {
+			errs = errors.Join(errs, fmt.Errorf("拒绝删除非普通单元文件 %s", p))
+			continue
+		}
+		if m.ctl != nil && (st.Loaded || st.Active || st.Enabled) {
+			_, _ = m.ctl("stop", name)
+			_, _ = m.ctl("disable", name)
+		}
+		if statErr == nil {
+			if err := removeFile(p); err != nil {
+				errs = errors.Join(errs, err)
+			} else {
+				reloaded = true
+			}
+		}
+	}
+	if reloaded && m.ctl != nil {
+		if _, err := m.ctl("daemon-reload"); err != nil {
+			errs = errors.Join(errs, err)
+		}
+		_, _ = m.ctl("reset-failed")
+	}
+	return errs
+}
+
 func (m meshSystemd) removeUnits() ([]string, error) {
 	var removed []string
 	var errs error
@@ -427,7 +523,7 @@ func fixMeshOwnership(meshDir string) error {
 	errs = errors.Join(errs, safeChownChmodDir(meshDir, 0, gid, 0750))
 
 	// Shared group-readable metadata.
-	for _, name := range []string{"cluster.yaml", "revoked.json"} {
+	for _, name := range []string{"cluster.yaml", "revoked.json", mesh.RouteObserveSummaryFile} {
 		errs = errors.Join(errs, safeChownChmodRegular(filepath.Join(meshDir, name), 0, gid, 0640))
 	}
 
@@ -441,6 +537,7 @@ func fixMeshOwnership(meshDir string) error {
 		"ca.key.json", mesh.ControlKeysFile, "tokens.json", "tokens.json.lock", "revoked.json.lock", "revoked.json.bak",
 		"substore.secret.yaml", "local_policy.json", "tombstones.json", "sync_meta.json", "root_trust.json",
 		"leave_tx.json", mesh.StaticKeyFile, mesh.StaticVaultKey, "static-vault.json", "static-purge.pending", "static-safety.json", "static-safety.lock",
+		mesh.RouteObserveLocalFile, mesh.RouteObserveLocalFile + ".lock", "route_probe.lock",
 	} {
 		errs = errors.Join(errs, safeChownChmodRegular(filepath.Join(meshDir, name), 0, 0, 0600))
 	}
@@ -457,6 +554,7 @@ func fixMeshOwnership(meshDir string) error {
 		for _, name := range []string{
 			"identity.json", "spec.json", "status.json", "static-lease.json",
 			"cluster_state.json", "cluster_state.json.lock", "sync.trigger",
+			mesh.RouteObserveCacheFile, mesh.RouteObserveCacheFile + ".lock",
 		} {
 			errs = errors.Join(errs, safeChownChmodRegular(filepath.Join(agentDir, name), uid, gid, 0600))
 		}

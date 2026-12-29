@@ -105,6 +105,40 @@ func LockFile(lockPath string, mode os.FileMode) (func(), error) {
 	}, nil
 }
 
+// TryLockFile attempts a non-blocking exclusive flock on lockPath, returning
+// ErrLockBusy immediately if another process holds the lock.
+func TryLockFile(lockPath string, mode os.FileMode) (func(), error) {
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0750); err != nil {
+		return nil, err
+	}
+	if mode == 0 {
+		mode = 0600
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, mode)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("锁文件不能是符号链接 %s", lockPath)
+		}
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("锁文件不是普通文件 %s", lockPath)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, ErrLockBusy
+		}
+		return nil, fmt.Errorf("获取文件锁失败 %s: %w", lockPath, err)
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
+}
+
 // FlockFD acquires an exclusive advisory flock on an already-open file descriptor.
 func FlockFD(f *os.File) (func(), error) {
 	if f == nil {

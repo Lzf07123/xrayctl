@@ -22,11 +22,15 @@ type clusterAlert struct {
 
 type clusterView struct {
 	mesh.RolloutSummary
-	subMeta    map[string]mesh.SubPushMeta
-	subMetaErr error
-	conditions map[string][]mesh.Condition
-	alerts     []clusterAlert
-	at         time.Time
+	RouteReport mesh.ClusterRouteReport
+	allRecords  []mesh.ClusterNodeRecord
+	compiled    mesh.CompiledCluster
+	revoked     []string
+	subMeta     map[string]mesh.SubPushMeta
+	subMetaErr  error
+	conditions  map[string][]mesh.Condition
+	alerts      []clusterAlert
+	at          time.Time
 }
 
 // Release the state lock before checking target fingerprints and aggregating.
@@ -91,12 +95,81 @@ func (rt meshRuntime) observeCluster() (clusterView, error) {
 	view.RolloutSummary = mesh.BuildRolloutSummaryWithOptions(compiled, records, meta, mesh.RolloutSummaryOptions{
 		RemoteSubStoreRequired: mesh.IsRemoteSubStoreConfigured(dir, compiled.SubStore), SubMetaErr: metaErr,
 	})
+	view.allRecords = records
+	view.compiled = compiled
+	view.revoked = revoked
 	err = attachSecurityCleanup(dir, &view.RolloutSummary, meta, metaErr)
 	if err != nil {
 		return clusterView{}, err
 	}
+	baselines, baselineNodes := loadApplicableBaselines(dir, trust.ClusterID, spec)
+	obsCache, obsCacheErr := mesh.LoadRouteObservationCache(dir)
+	obsIncomplete := obsCacheErr != nil || obsCache.Incomplete
+	// Merge control plane's own fresh local summary in memory (read-only) so
+	// local deploy/verify/doctor/probe results on an entry control plane appear immediately.
+	if localRep, lErr := mesh.LoadLocalRouteObservationSummary(dir); lErr == nil && localRep != nil {
+		if obsCache.Nodes == nil {
+			obsCache.Nodes = map[string]mesh.RouteObservationReport{}
+		}
+		for _, rec := range records {
+			if rec.NodeID == trust.NodeID {
+				if clean, ok := mesh.SanitizeRouteObservationReport(rec, localRep, view.at); ok {
+					prev, existed := obsCache.Nodes[trust.NodeID]
+					if !existed || !clean.GeneratedAt.Before(prev.GeneratedAt) {
+						obsCache.Nodes[trust.NodeID] = clean
+					}
+				}
+				break
+			}
+		}
+	} else if lErr != nil {
+		obsIncomplete = true
+	}
+	var specPtr *mesh.ClusterSpec
+	if spec.Kind != "" {
+		specPtr = &spec
+	}
+	view.RouteReport = mesh.BuildClusterRouteReport(mesh.ClusterRouteReportInput{
+		Spec:            specPtr,
+		Compiled:        compiled,
+		AllRecords:      records,
+		RevokedIDs:      revoked,
+		SubMeta:         meta,
+		RolloutSubs:     view.RolloutSummary.Subscriptions,
+		Baselines:       baselines,
+		BaselineNodes:   baselineNodes,
+		Cache:           obsCache,
+		CacheIncomplete: obsIncomplete,
+		Now:             view.at,
+	})
 	view.collectAlerts(meta, metaErr)
 	return view, nil
+}
+
+func loadApplicableBaselines(dir, clusterID string, currentSpec mesh.ClusterSpec) (map[string]mesh.SubscriptionBaseline, map[string]string) {
+	if currentSpec.Kind == "" {
+		return nil, nil
+	}
+	head, err := latestRevision(dir, clusterID)
+	if err != nil || head.Revision == 0 {
+		return nil, nil
+	}
+	if head.Digest != mesh.SpecDigest(currentSpec) {
+		return nil, nil
+	}
+	baselines := make(map[string]mesh.SubscriptionBaseline, len(head.Routes))
+	for name, keys := range head.Routes {
+		baselines[name] = mesh.SubscriptionBaseline{
+			Revision:  head.Revision,
+			CreatedAt: head.CreatedAt,
+			Routes:    keys,
+		}
+	}
+	nodes := make(map[string]string, len(head.Nodes))
+	for id, n := range head.Nodes {
+		nodes[id] = n.Name
+	}
+	return baselines, nodes
 }
 
 func attachSecurityCleanup(dir string, s *mesh.RolloutSummary, meta map[string]mesh.SubPushMeta, metaErr error) error {
@@ -171,7 +244,19 @@ func (v *clusterView) collectAlerts(meta map[string]mesh.SubPushMeta, metaErr er
 		}
 		switch n.Phase {
 		case mesh.PhaseOffline:
-			v.alerts = append(v.alerts, clusterAlert{"critical", "node_offline", n.NodeName, "节点已离线，请检查心跳和控制面连接"})
+			msg := "节点已离线，请检查心跳和控制面连接"
+			if imp, ok := v.RouteReport.NodeImpacts[n.NodeName]; ok {
+				impactedRoutes := len(imp.ProjectedImpactRoutes) + len(imp.AlreadyMissingRoutes)
+				if impactedRoutes > 0 || len(imp.ImpactedSubscriptions) > 0 {
+					subNames := make([]string, 0, len(imp.ImpactedSubscriptions))
+					for _, s := range imp.ImpactedSubscriptions {
+						subNames = append(subNames, s.Subscription)
+					}
+					msg = fmt.Sprintf("节点已离线，影响 %d 个入口、%d 条线路、%d 份订阅 (%s)，请执行 mesh node describe %s --impact",
+						len(imp.DependentEntries), impactedRoutes, len(imp.ImpactedSubscriptions), strings.Join(subNames, ", "), n.NodeName)
+				}
+			}
+			v.alerts = append(v.alerts, clusterAlert{"critical", "node_offline", n.NodeName, msg})
 		case mesh.PhaseFailed:
 			v.alerts = append(v.alerts, clusterAlert{"critical", "node_failed", n.NodeName, "节点协调失败，请查看节点详情"})
 		case mesh.PhaseDegraded:
@@ -185,20 +270,90 @@ func (v *clusterView) collectAlerts(meta map[string]mesh.SubPushMeta, metaErr er
 			}
 		}
 	}
+	for _, nodeName := range v.RouteReport.SharedTargetCertNodes {
+		v.alerts = append(v.alerts, clusterAlert{
+			Severity: "warning",
+			Code:     "shared_target_certificate",
+			Target:   nodeName,
+			Message:  "多条线路出现同一目标站点证书校验异常，请优先核查共享 SNI 目标证书",
+		})
+	}
+	for _, r := range v.RouteReport.Routes {
+		if r.HealthState != mesh.RouteHealthUnhealthy || r.SharedTargetCert {
+			continue
+		}
+		subs := make([]string, 0, len(r.Subscriptions))
+		for _, m := range r.Subscriptions {
+			if m.State != mesh.SubRouteDisabled {
+				subs = append(subs, m.Subscription)
+			}
+		}
+		subText := "无关联订阅"
+		if len(subs) > 0 {
+			subText = "关联订阅: " + strings.Join(subs, ", ")
+		}
+		exit := r.ExitNodeName
+		if exit == "" {
+			exit = r.Key.ExitKey
+		}
+		v.alerts = append(v.alerts, clusterAlert{
+			Severity: "critical",
+			Code:     "route_unhealthy",
+			Target:   r.EntryNodeName,
+			Message: fmt.Sprintf("线路 %s %s(%s)->%s(%s) 连续 %d 次验证失败 (%s/%s)，%s",
+				r.RouteID, r.EntryNodeName, r.Key.EntryProtocol, exit, r.Key.ExitProtocol,
+				r.ConsecutiveFailures, r.FailureStage, r.FailureReason, subText),
+		})
+	}
+	if v.RouteReport.ObservationsIncomplete {
+		v.alerts = append(v.alerts, clusterAlert{
+			Severity: "warning",
+			Code:     "route_observation_incomplete",
+			Target:   "cluster",
+			Message:  "部分节点线路观测摘要超限或缓存异常，观测结果可能不完整（不影响正常转发与授权）",
+		})
+	}
 	if metaErr != nil {
 		v.Converged = false
 		v.alerts = append(v.alerts, clusterAlert{"critical", "metadata_invalid", "cluster", "订阅发布元数据不可读，请检查文件与权限"})
 		return
 	}
 	for _, sub := range v.Subscriptions {
-		if !sub.Enabled || sub.PublishState != mesh.SubStateFailed {
+		if !sub.Enabled {
 			continue
 		}
-		m := meta[sub.Name]
-		if m.EmptyGuarded && sub.Published == 0 && m.SubRevision == sub.SubRevision {
-			v.alerts = append(v.alerts, clusterAlert{"critical", "empty_guard", sub.Name, "空内容保护已阻止推送，请核对选择器和可发布线路"})
-		} else {
-			v.alerts = append(v.alerts, clusterAlert{"critical", "subscription_failed", sub.Name, "订阅发布失败，请检查 mesh sub status"})
+		if sub.PublishState == mesh.SubStateFailed {
+			m := meta[sub.Name]
+			if m.EmptyGuarded && sub.Published == 0 && m.SubRevision == sub.SubRevision {
+				v.alerts = append(v.alerts, clusterAlert{"critical", "empty_guard", sub.Name, "空内容保护已阻止推送，请核对选择器和可发布线路"})
+			} else {
+				v.alerts = append(v.alerts, clusterAlert{"critical", "subscription_failed", sub.Name, "订阅发布失败，请检查 mesh sub status"})
+			}
+		}
+		if exp, ok := v.RouteReport.Subscriptions[sub.Name]; ok && exp.Enabled {
+			if exp.HasBaseline && exp.BaselineCount > 0 && len(exp.MissingFromBaseline) > 0 && exp.BaselineCoveragePct != nil {
+				v.alerts = append(v.alerts, clusterAlert{
+					Severity: "warning",
+					Code:     "subscription_coverage_degraded",
+					Target:   sub.Name,
+					Message: fmt.Sprintf("相对修订 %d 基准缺失 %d/%d 条线路（覆盖率 %.1f%%），请执行 mesh explain --subscription %s",
+						exp.BaselineRevision, len(exp.MissingFromBaseline), exp.BaselineCount, *exp.BaselineCoveragePct, sub.Name),
+				})
+			}
+			// Only declare a subscription completely unhealthy when EVERY matched route has confirmed Unhealthy/Offline evidence.
+			confirmedDown := exp.HealthCounts[mesh.RouteHealthUnhealthy] + exp.HealthCounts[mesh.RouteHealthOffline]
+			if exp.MatchedCount > 0 && exp.FreshHealthyCount == 0 &&
+				exp.HealthCounts[mesh.RouteHealthUnknown] == 0 &&
+				exp.HealthCounts[mesh.RouteHealthStale] == 0 &&
+				exp.HealthCounts[mesh.RouteHealthSuspect] == 0 &&
+				confirmedDown == exp.MatchedCount {
+				v.alerts = append(v.alerts, clusterAlert{
+					Severity: "critical",
+					Code:     "subscription_no_healthy_routes",
+					Target:   sub.Name,
+					Message:  fmt.Sprintf("订阅内全部 %d 条匹配线路均已确认故障或离线，无可用健康线路", exp.MatchedCount),
+				})
+			}
 		}
 	}
 }

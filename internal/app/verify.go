@@ -59,9 +59,30 @@ func runChecks(ctx context.Context, count, limit int, failFast bool, check func(
 
 type routeVerifier func(context.Context, node) error
 
+type handshakeLatencyKey struct{}
+
+type handshakeRecorder struct {
+	ms int64
+}
+
+func withHandshakeRecorder(ctx context.Context, rec *handshakeRecorder) context.Context {
+	return context.WithValue(ctx, handshakeLatencyKey{}, rec)
+}
+
+func recordHandshakeLatency(ctx context.Context, d time.Duration) {
+	if rec, ok := ctx.Value(handshakeLatencyKey{}).(*handshakeRecorder); ok && rec != nil {
+		ms := d.Milliseconds()
+		if ms < 1 && d > 0 {
+			ms = 1
+		}
+		rec.ms = ms
+	}
+}
+
 // Cleanup distinguishes forwarding failures from local client setup errors.
 var errForwarding = errors.New("经代理线路访问目标站点失败")
 var errTargetCertificate = errors.New("目标站点证书未通过验证")
+var errVerifierFailed = errors.New("本机验证客户端异常")
 
 // The core version and target are common to a single batch, never cached
 // between commands or revisions.
@@ -187,11 +208,11 @@ func verifyTransport(ctx context.Context, exe string, n node, dst netip.AddrPort
 	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
-		return err
+		return fmt.Errorf("%w，%w", errVerifierFailed, err)
 	}
 	addr := listener.Addr().(*net.TCPAddr)
 	if err := listener.Close(); err != nil {
-		return err
+		return fmt.Errorf("%w，%w", errVerifierFailed, err)
 	}
 	client["inbounds"] = []object{{
 		"listen": "127.0.0.1", "port": addr.Port, "protocol": "tunnel",
@@ -199,7 +220,7 @@ func verifyTransport(ctx context.Context, exe string, n node, dst netip.AddrPort
 	}}
 	attr, attrErr := unprivilegedClientProcess(exe, true)
 	if attrErr != nil {
-		return attrErr
+		return fmt.Errorf("%w，%w", errVerifierFailed, attrErr)
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	cmd := exec.CommandContext(ctx, exe, "run", "-format", "json", "-c", "stdin:")
@@ -213,7 +234,7 @@ func verifyTransport(ctx context.Context, exe string, n node, dst netip.AddrPort
 	cmd.Stdin = bytes.NewReader(asJSON(client))
 	if err := cmd.Start(); err != nil {
 		cancel()
-		return err
+		return fmt.Errorf("%w，%w", errVerifierFailed, err)
 	}
 	done := make(chan struct{})
 	var waitErr error
@@ -227,7 +248,7 @@ func verifyTransport(ctx context.Context, exe string, n node, dst netip.AddrPort
 	}()
 	if attr != nil && attr.Credential != nil {
 		if privErr := verifyChildDroppedPrivileges(cmd.Process.Pid, attr.Credential.Uid, attr.Credential.Gid); privErr != nil {
-			return privErr
+			return fmt.Errorf("%w，%w", errVerifierFailed, privErr)
 		}
 	}
 	tick := time.NewTicker(50 * time.Millisecond)
@@ -237,13 +258,17 @@ func verifyTransport(ctx context.Context, exe string, n node, dst netip.AddrPort
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-done:
-			return errors.Join(errors.New("本机 Xray 验证客户端提前退出"), waitErr)
+			return errors.Join(errVerifierFailed, errors.New("本机 Xray 验证客户端提前退出"), waitErr)
 		case <-tick.C:
 			// A different process may have taken the ephemeral port.
 			if !ownsSocket(cmd.Process.Pid, addr.Port) {
 				continue
 			}
-			if _, err := probe.Handshake(ctx, addr.String(), n.SNI, roots); err != nil {
+			// Measure exclusively from client readiness through target TLS + HTTP/2 negotiation.
+			handshakeStart := time.Now()
+			_, err := probe.Handshake(ctx, addr.String(), n.SNI, roots)
+			recordHandshakeLatency(ctx, time.Since(handshakeStart))
+			if err != nil {
 				// This is the inner TLS session to the test target. QUIC
 				// certificate checks are performed by the Xray process.
 				var certErr *tls.CertificateVerificationError
@@ -253,7 +278,7 @@ func verifyTransport(ctx context.Context, exe string, n node, dst netip.AddrPort
 				var op *net.OpError
 				if errors.As(err, &op) && op.Op == "dial" {
 					// The dial destination is the temporary loopback client.
-					return fmt.Errorf("无法连接本机 Xray 验证客户端，%w", err)
+					return fmt.Errorf("%w，无法连接本机 Xray 验证客户端，%w", errVerifierFailed, err)
 				}
 				return fmt.Errorf("%w，%w", errForwarding, err)
 			}
@@ -273,8 +298,10 @@ type routeResult struct {
 	Name           string `json:"name,omitempty"`
 	Status         string `json:"status"`
 	Reason         string `json:"reason,omitempty"`
+	HandshakeMs    int64  `json:"handshake_ms,omitempty"`
 	// Keep raw errors out of machine-readable reports.
-	err error
+	err      error
+	infraErr bool
 }
 
 func (r routeResult) stages() string {
@@ -367,32 +394,61 @@ func (d deployment) verifyFiltered(version string, n node, failFast, tcp, udp bo
 	if err != nil {
 		for i := range routes {
 			routes[i].Reason = "preparation_failed"
+			routes[i].infraErr = true
 		}
 		return routes, fmt.Errorf("无法开始线路验证，%w", err)
 	}
+	latencies := make([]int64, len(routes))
+	completed := make([]bool, len(routes))
 	results, err := runChecks(ctx, len(routes), concurrency, failFast, func(ctx context.Context, i int) error {
 		attempt, stop := context.WithTimeout(ctx, 15*time.Second)
 		defer stop()
 		if routes[i].Reason == "entry_unavailable" {
 			return errors.New("未确认入口监听")
 		}
-		if err := verify(attempt, n.clientEntry(paths[i])); err != nil {
-			if !failFast && ctx.Err() != nil {
-				// A batch deadline can also interrupt an attempt already in flight.
-				return ctx.Err()
+		var rec handshakeRecorder
+		vErr := verify(withHandshakeRecorder(attempt, &rec), n.clientEntry(paths[i]))
+		latencies[i] = rec.ms
+		if vErr != nil {
+			if ctx.Err() != nil {
+				if !failFast {
+					// A batch deadline can also interrupt an attempt already in flight.
+					return ctx.Err()
+				}
+				return context.Canceled
 			}
-			return fmt.Errorf("%s 验证失败，%w", routes[i].label(), err)
+			completed[i] = true
+			return fmt.Errorf("%s 验证失败，%w", routes[i].label(), vErr)
 		}
+		completed[i] = true
 		return nil
 	})
 	if failFast {
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
+		for i := range routes {
+			if completed[i] {
+				routes[i].Status = "pass"
+				routes[i].HandshakeMs = latencies[i]
+				routes[i].Authentication, routes[i].Target = "pass", "pass"
+				up, isUp := upstreams[paths[i].name]
+				if paths[i].emergency() || isUp && up.TLS {
+					routes[i].Trust = "pass"
+				}
+				if routes[i].Kind == "upstream" {
+					routes[i].Upstream = "pass"
+				}
+			}
+		}
+		return routes, nil
 	}
 	failed := 0
 	var toProbe []upstream
 	seenProbe := make(map[string]bool)
 	for i, result := range results {
 		routes[i].err = result
+		routes[i].HandshakeMs = latencies[i]
 		if routes[i].Reason == "entry_unavailable" {
 			failed++
 			continue
@@ -410,17 +466,25 @@ func (d deployment) verifyFiltered(version string, n node, failFast, tcp, udp bo
 			}
 		case context.DeadlineExceeded:
 			routes[i].Reason = "batch_timeout"
+			routes[i].infraErr = true
+			failed++
+		case context.Canceled:
+			routes[i].Reason = "canceled"
+			routes[i].infraErr = true
 			failed++
 		default:
 			routes[i].Status = "fail"
 			routes[i].Reason = "verification_failed"
-			if errors.Is(result, errTargetCertificate) {
+			if errors.Is(result, errVerifierFailed) {
+				routes[i].Reason = "verifier_failed"
+				routes[i].infraErr = true
+			} else if errors.Is(result, errTargetCertificate) {
 				routes[i].Target = "fail"
 				routes[i].Reason = "target_certificate"
 			} else if errors.Is(result, context.DeadlineExceeded) {
 				routes[i].Reason = "timeout"
 			}
-			if !errors.Is(result, errTargetCertificate) && isUp && up.isProxy() && d.checkUpstream != nil && !seenProbe[up.Name] {
+			if !routes[i].infraErr && !errors.Is(result, errTargetCertificate) && isUp && up.isProxy() && d.checkUpstream != nil && !seenProbe[up.Name] {
 				seenProbe[up.Name] = true
 				toProbe = append(toProbe, up)
 			}

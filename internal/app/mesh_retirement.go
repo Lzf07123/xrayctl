@@ -113,7 +113,7 @@ func (rt meshRuntime) finishRetirement(id mesh.AgentIdentity, tx *leaveTransacti
 	dir := rt.meshDir()
 	if tx.Stage != "local_cleaned" {
 		if !tx.IsControlPlane {
-			for _, path := range []string{mesh.StaticLeasePath(dir), filepath.Join(dir, mesh.StaticKeyFile), filepath.Join(dir, "agent", "status.json"), filepath.Join(dir, "agent", "spec.json"), filepath.Join(dir, "tombstones.json")} {
+			for _, path := range []string{mesh.StaticLeasePath(dir), filepath.Join(dir, mesh.StaticKeyFile), filepath.Join(dir, "agent", "status.json"), filepath.Join(dir, "agent", "spec.json"), filepath.Join(dir, "tombstones.json"), mesh.LocalRouteObservationPath(dir), mesh.LocalRouteObservationSummaryPath(dir), mesh.RouteObservationCachePath(dir)} {
 				if err := removeFile(path); err != nil {
 					return nil, err
 				}

@@ -69,6 +69,16 @@ func LockFile(lockPath string, _ os.FileMode) (func(), error) {
 	return func() { mu.Unlock() }, nil
 }
 
+// TryLockFile attempts a non-blocking in-process lock on non-Linux systems.
+func TryLockFile(lockPath string, _ os.FileMode) (func(), error) {
+	v, _ := fallbackFileLocks.LoadOrStore(lockPath, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	if !mu.TryLock() {
+		return nil, ErrLockBusy
+	}
+	return func() { mu.Unlock() }, nil
+}
+
 // FlockFD is a no-op fallback on non-Linux systems.
 func FlockFD(_ *os.File) (func(), error) {
 	return func() {}, nil

@@ -439,20 +439,25 @@ func (d deployment) up(r request) (node, error) {
 	if s.Revision != old.Revision {
 		s.Previous = old.Revision
 	}
+	var verifiedRoutes []routeResult
 	verify := func() error {
 		if n.Mesh != nil && n.Mesh.NoProxy {
 			return nil
 		}
 		if r.autoSNI || len(n.Upstreams) > 0 || n.Hy2 != nil || r.rollback && current.Hy2 != nil {
 			if len(r.verifyOnlyRoutes) > 0 {
-				if _, err := d.verifyFiltered(core.Version, n, true, true, n.Hy2 != nil, r.verifyOnlyRoutes); err != nil {
+				routes, err := d.verifyFiltered(core.Version, n, true, true, n.Hy2 != nil, r.verifyOnlyRoutes)
+				if err != nil {
 					return fmt.Errorf("本机线路验证失败，%w", err)
 				}
+				verifiedRoutes = routes
 				return nil
 			}
-			if _, err := d.verifyRoutes(core.Version, n, true); err != nil {
+			routes, err := d.verifyRoutes(core.Version, n, true)
+			if err != nil {
 				return fmt.Errorf("本机线路验证失败，%w", err)
 			}
+			verifiedRoutes = routes
 		}
 		return nil
 	}
@@ -491,6 +496,15 @@ func (d deployment) up(r request) (node, error) {
 	}
 	if e = d.apply(r.path, old, s, prior, changes, prepare, update); e != nil {
 		return empty, e
+	}
+	// Record verification samples ONLY after deployment commits so rolled-back
+	// candidates never pollute live route observations.
+	if n.Mesh != nil {
+		if len(verifiedRoutes) > 0 {
+			recordLocalRouteResults(r.path, n, mesh.SampleSourceDeploy, verifiedRoutes, time.Now().UTC())
+		} else {
+			syncLocalRouteObservations(r.path, n, time.Now().UTC())
+		}
 	}
 	if !r.meshSync && n.Mesh != nil {
 		if err := notifyMeshAfterLocalEdit(r.path, n); err != nil {

@@ -60,12 +60,13 @@ type BootstrapResponse struct {
 }
 
 type HeartbeatRequest struct {
-	LeaveProof    *StaticLeaveProof `json:"static_leave_proof,omitempty"`
-	StaticLeaving string            `json:"static_leaving,omitempty"`
-	StaticReceipt string            `json:"static_receipt,omitempty"`
-	StaticDigest  string            `json:"static_digest,omitempty"`
-	Status        NodeStatus        `json:"status"`
-	Draining      bool              `json:"draining,omitempty"`
+	LeaveProof        *StaticLeaveProof       `json:"static_leave_proof,omitempty"`
+	StaticLeaving     string                  `json:"static_leaving,omitempty"`
+	StaticReceipt     string                  `json:"static_receipt,omitempty"`
+	StaticDigest      string                  `json:"static_digest,omitempty"`
+	Status            NodeStatus              `json:"status"`
+	Draining          bool                    `json:"draining,omitempty"`
+	RouteObservations *RouteObservationReport `json:"route_observations,omitempty"`
 }
 
 type HeartbeatResponse struct {
@@ -867,6 +868,9 @@ func (s *ControlPlaneServer) UpdateControlPlaneSelfStatus(selfNodeID string, sta
 	if status.UpdatedAt.IsZero() {
 		status.UpdatedAt = s.now()
 	}
+	if nodeRoutingMetadataChanged(rec, status) {
+		rec.StateGen++
+	}
 	rec.Status = status
 	rec.LastHeartbeat = s.now()
 	rec.LeaseState = LeaseReady
@@ -1206,6 +1210,7 @@ func (s *ControlPlaneServer) RevokeNode(nodeName, reason string) (ClusterNodeRec
 	if err != nil {
 		return target, fmt.Errorf("吊销记录已提交但保存集群状态失败，%w", err)
 	}
+	_ = PruneRouteObservationCache(s.MeshDir, activeNodeIDSet(stateCopy))
 	if s.Events != nil {
 		_ = s.Events.Append(Event{
 			Timestamp: now, Level: "warn", Type: "NodeRevoked",
@@ -1297,6 +1302,7 @@ func (s *ControlPlaneServer) KickNode(nodeName, reason string) (ClusterNodeRecor
 	if err != nil {
 		return target, fmt.Errorf("踢出与吊销已提交但保存集群状态失败，%w", err)
 	}
+	_ = PruneRouteObservationCache(s.MeshDir, activeNodeIDSet(stateCopy))
 	if s.Events != nil {
 		_ = s.Events.Append(Event{
 			Timestamp: now, Level: "warn", Type: "NodeKicked",
@@ -1369,6 +1375,7 @@ func (s *ControlPlaneServer) PruneRemovedNodes() ([]ClusterNodeRecord, error) {
 	if err != nil {
 		return nil, err
 	}
+	_ = PruneRouteObservationCache(s.MeshDir, activeNodeIDSet(stateCopy))
 	if s.Events != nil {
 		var labels []string
 		for _, r := range pruned {
@@ -2091,8 +2098,22 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 		compiledCopy = s.compiled
 		cb = s.OnStateChanged
 	}
+	validNodeIDs := activeNodeIDSet(s.state)
 	desiredGen := s.state.SpecGen
 	unlock()
+
+	// Merge route observation summaries into a separate bounded cache so
+	// telemetry never triggers recompilation, restarts, or Sub-Store pushes,
+	// and cache errors never interrupt normal heartbeats or static leases.
+	if req.RouteObservations != nil && rec.LeaseState != LeaseRemoved && s.MeshDir != "" {
+		if obsEvents, obsErr := MergeNodeObservationReport(s.MeshDir, rec, req.RouteObservations, validNodeIDs, now); obsErr == nil && s.Events != nil {
+			for _, obsEv := range obsEvents {
+				_ = s.Events.Append(obsEv)
+			}
+		}
+	} else if rec.LeaseState == LeaseRemoved && s.MeshDir != "" {
+		_ = PruneRouteObservationCache(s.MeshDir, validNodeIDs)
+	}
 
 	if ev != nil && s.Events != nil {
 		_ = s.Events.Append(*ev)
@@ -2402,6 +2423,16 @@ func nodeRoutingMetadataChanged(rec ClusterNodeRecord, next NodeStatus) bool {
 	prevEP, _ := json.Marshal(prev.ExitEndpoints)
 	nextEP, _ := json.Marshal(next.ExitEndpoints)
 	return !bytes.Equal(prevEP, nextEP)
+}
+
+func activeNodeIDSet(st ClusterState) map[string]bool {
+	ids := make(map[string]bool, len(st.Nodes))
+	for id, r := range st.Nodes {
+		if r.LeaseState != LeaseRemoved {
+			ids[id] = true
+		}
+	}
+	return ids
 }
 
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any) (int, error) {

@@ -1086,6 +1086,7 @@ type AgentIdentity struct {
 type LocalPolicy struct {
 	Auto              *bool    `json:"auto,omitempty"`
 	FreezeProtocols   bool     `json:"freeze_protocols,omitempty"`
+	RouteProbeEnabled bool     `json:"route_probe_enabled,omitempty"`
 	MatchRoles        []string `json:"match_roles,omitempty"`
 	MatchRegions      []string `json:"match_regions,omitempty"`
 	ExcludeRegions    []string `json:"exclude_regions,omitempty"`

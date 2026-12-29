@@ -39,9 +39,15 @@ spec.lock
 tombstones.json
 sync_meta.json
 events.jsonl
+route_observe.json
+route_observe.json.lock
+route_observe_summary.json
+route_probe.lock
 agent/spec.json
 agent/status.json
 agent/sync.trigger
+agent/route_observe_cache.json
+agent/route_observe_cache.json.lock
 substore.secret.yaml
 substore.secret.yml
 ca.key.json

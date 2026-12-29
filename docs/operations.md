@@ -406,13 +406,25 @@ sudo /usr/local/bin/xrayctl uninstall --purge --apply
 
 ### 集群观测
 
-在控制机运行 `xrayctl dashboard`。默认每 3 秒刷新，`--interval` 最短为 1 秒。↑/↓ 或 J/K 选择和滚动，Enter 查看详情或返回，S 查看订阅，A 查看告警，E 查看近期事件，R 刷新，Q 退出。`--once` 或非交互终端只输出一份快照。运行时间是节点上次采集的主机开机时长。
+在控制机运行 `xrayctl dashboard`。默认每 3 秒刷新，`--interval` 最短为 1 秒。↑/↓ 或 J/K 选择和滚动，Enter 查看节点或线路详情并返回，L 查看全网线路列表，S 查看订阅（含基准覆盖率与健康数量），A 查看告警，E 查看近期事件，R 刷新，Q 退出。`--once` 或非交互终端只输出一份快照。所有看板刷新和查询命令只读快照，不触发探测。运行时间是节点上次采集的主机开机时长。
+
+**线路可观测性与影响分析（v1.10）**：
+
+| 命令 | 用途 |
+| --- | --- |
+| `xrayctl mesh routes [--issues \| --unhealthy] [--node 编号] [--exit 目标] [--protocol 协议] [--source 来源] [--subscription 订阅名] [--json]` | 按入口、出口与协议稳定列出全网逻辑线路的配置状态、健康状态、最近握手耗时、最近检查时间与关联订阅 |
+| `xrayctl mesh explain --subscription <订阅名> [--json]` | 展开配置修订基准、当前匹配、有效上报、新鲜验证成功、去重、截断、最终输出及相对基准缺失/新增原因 |
+| `xrayctl mesh explain --route <ROUTE_ID> [--json]` | 查看单条线路的三维独立状态（配置 / 健康 / 订阅）、验证样本来源、窗口成功率、握手耗时、故障阶段及排查建议 |
+| `xrayctl mesh node describe <节点编号> --impact [--json]` | 评估维护该节点对依赖入口、预计影响线路、当前已缺失线路及受影响订阅的范围 |
+| `xrayctl mesh policy local [--enable-route-probe \| --disable-route-probe] [--json]` | 在本机按需启停低频线路轮巡（默认关闭，使用独立 `xrayctl-route-probe.timer`，纯控制机 `role=none` 跳过） |
+
+线路健康样本来自已提交的部署验证、本机 `verify` / `doctor` 以及按需开启的低频轮巡（每 2 分钟附加 0–20 秒随机延迟，单次预算 1 条线路、超时 10 秒，同线路常规间隔至少 10 分钟，首次失败标 `Suspect` 并优先复查，连续两次有效失败标 `Unhealthy`；验证器启动、目标 DNS 解析或部署锁冲突记为环境观测异常，不计入线路失败次数）。成员机在已有心跳中附带脱敏精简摘要，观测变化不触发配置重编译、服务重启或订阅推送，也不自动摘除线路或改写订阅。
 
 `mesh versions --json` 按 CLI、构建编号、Git 提交和已部署的核心版本分组。版本来自最近的节点状态上报，离线节点单独标记，未上报的字段显示 `unknown`。本机 `version --json` 的 `core_version` 是内置核心版本。发布构建写入 `build_number` 和 `git_commit`，本地开发构建编号为 `dev`。
 
-`mesh alerts --json` 列出离线、协调失败、降级、节点证书过期或 7 天内到期、订阅发布失败、空内容保护和发布元数据异常。有活动告警时退出码非零，正常等待收敛只计入进度。停用订阅不计入同步比例。
+`mesh alerts --json` 列出离线（附带受影响入口、线路和订阅汇总）、协调失败、降级、节点证书过期或 7 天内到期、确认故障线路（`route_unhealthy`）、多线路共享目标证书异常（`shared_target_certificate`）、订阅相对修订基准覆盖下降、订阅全部匹配线路确认故障、观测摘要不完整、订阅发布失败、空内容保护和发布元数据异常。有活动告警时退出码非零，正常等待收敛与未开启轮巡时的 `Unknown`/`Stale` 不触发误报。停用订阅不计入同步比例。
 
-`mesh metrics` 默认向标准输出写一次 Prometheus 文本。显式执行 `mesh metrics --listen 127.0.0.1:9108` 后，前台进程提供 `GET /metrics`，仅允许回环 IP 与 1024–65535 端口，按 Ctrl+C 停止。采集失败返回 HTTP 503。指标不含地址、凭据和错误原文。可用 `xrayctl_mesh_alert == 1` 区分告警目标，用 `xrayctl_mesh_converged == 0` 观察持续未收敛。通知由已有监控系统发送。
+`mesh metrics` 默认向标准输出写一次 Prometheus 文本。显式执行 `mesh metrics --listen 127.0.0.1:9108` 后，前台进程提供 `GET /metrics`，仅允许回环 IP 与 1024–65535 端口，按 Ctrl+C 停止。采集失败返回 HTTP 503。指标按节点、订阅和有限状态枚举聚合（含 `xrayctl_mesh_routes`、`xrayctl_mesh_route_stale`、`xrayctl_mesh_node_route_probe_enabled`、`xrayctl_mesh_node_route_oldest_check_age_seconds`、`xrayctl_mesh_subscription_baseline_routes`、`xrayctl_mesh_subscription_missing_baseline_routes`、`xrayctl_mesh_subscription_route_health` 与 `xrayctl_mesh_route_observations_incomplete`），不含地址、完整线路名、凭据和错误原文。可用 `xrayctl_mesh_alert == 1` 区分告警目标，用 `xrayctl_mesh_converged == 0` 观察持续未收敛。通知由已有监控系统发送。
 
 ### 集群配置修订
 

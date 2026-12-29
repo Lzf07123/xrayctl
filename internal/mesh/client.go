@@ -326,7 +326,11 @@ func (a *NodeAgent) Step(ctx context.Context) (specChanged bool, renewed bool, e
 	if len(previousLease.Box) > 0 {
 		digest = fmt.Sprintf("%x", sha256.Sum256(previousLease.Box))
 	}
-	resp, err := a.client.Heartbeat(ctx, HeartbeatRequest{Status: status, StaticDigest: digest})
+	hbReq := HeartbeatRequest{Status: status, StaticDigest: digest}
+	if obsRep, obsErr := LoadLocalRouteObservationSummary(a.MeshDir); obsErr == nil && obsRep != nil {
+		hbReq.RouteObservations = fitObservationReportToHeartbeat(hbReq, obsRep)
+	}
+	resp, err := a.client.Heartbeat(ctx, hbReq)
 	if err != nil {
 		if previousLease.Until != 0 && previousLease.Until <= a.now().Unix() {
 			triggerErr := TouchSyncTrigger(a.MeshDir, "static-lease-expired")
@@ -475,4 +479,29 @@ func (a *NodeAgent) SendLeave(ctx context.Context, tx string, targets []StaticTa
 	}
 	_, err := a.client.Heartbeat(ctx, req)
 	return err
+}
+
+// fitObservationReportToHeartbeat ensures attaching telemetry can never push a
+// heartbeat request over maxHeartbeatBodyBytes, preserving normal heartbeats
+// and static lease renewals while marking incomplete observations.
+func fitObservationReportToHeartbeat(base HeartbeatRequest, rep *RouteObservationReport) *RouteObservationReport {
+	if rep == nil {
+		return nil
+	}
+	const maxAllowed = maxHeartbeatBodyBytes - (8 << 10)
+	cp := *rep
+	cp.Routes = append([]RouteObservationSummary(nil), rep.Routes...)
+	for {
+		base.RouteObservations = &cp
+		raw, err := json.Marshal(base)
+		if err == nil && len(raw) <= maxAllowed {
+			return &cp
+		}
+		if len(cp.Routes) == 0 {
+			// Even empty report doesn't fit alongside status; prioritize heartbeat.
+			return nil
+		}
+		cp.Truncated = true
+		cp.Routes = cp.Routes[:len(cp.Routes)/2]
+	}
 }

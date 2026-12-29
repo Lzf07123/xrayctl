@@ -12,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"xrayctl/internal/mesh"
 )
 
 func metricBool(b bool) int {
@@ -91,6 +93,76 @@ func (v clusterView) writeMetrics(out io.Writer) error {
 		}
 		fmt.Fprintf(&b, "xrayctl_mesh_subscription_routes{subscription=%q,stage=\"desired\"} %d\n", s.Name, s.Desired)
 		fmt.Fprintf(&b, "xrayctl_mesh_subscription_routes{subscription=%q,stage=\"published\"} %d\n", s.Name, s.Published)
+	}
+	gauge("route_observations_incomplete")
+	fmt.Fprintf(&b, "xrayctl_mesh_route_observations_incomplete %d\n", metricBool(v.RouteReport.ObservationsIncomplete))
+	healthOrder := []mesh.RouteHealthState{
+		mesh.RouteHealthHealthy,
+		mesh.RouteHealthSuspect,
+		mesh.RouteHealthUnhealthy,
+		mesh.RouteHealthStale,
+		mesh.RouteHealthOffline,
+		mesh.RouteHealthUnknown,
+	}
+	gauge("routes")
+	for _, n := range v.Nodes {
+		cov := v.RouteReport.Nodes[n.NodeName]
+		vals := map[mesh.RouteHealthState]int{
+			mesh.RouteHealthHealthy:   cov.HealthyRoutes,
+			mesh.RouteHealthSuspect:   cov.SuspectRoutes,
+			mesh.RouteHealthUnhealthy: cov.UnhealthyRoutes,
+			mesh.RouteHealthStale:     cov.StaleRoutes,
+			mesh.RouteHealthOffline:   cov.OfflineRoutes,
+			mesh.RouteHealthUnknown:   cov.UnknownRoutes,
+		}
+		for _, h := range healthOrder {
+			fmt.Fprintf(&b, "xrayctl_mesh_routes{node=%q,health=%q} %d\n", n.NodeName, h, vals[h])
+		}
+	}
+	gauge("route_stale")
+	for _, n := range v.Nodes {
+		cov := v.RouteReport.Nodes[n.NodeName]
+		fmt.Fprintf(&b, "xrayctl_mesh_route_stale{node=%q} %d\n", n.NodeName, cov.StaleRoutes)
+	}
+	gauge("node_route_probe_enabled")
+	for _, n := range v.Nodes {
+		cov := v.RouteReport.Nodes[n.NodeName]
+		fmt.Fprintf(&b, "xrayctl_mesh_node_route_probe_enabled{node=%q} %d\n", n.NodeName, metricBool(cov.ProbeEnabled))
+	}
+	gauge("node_route_oldest_check_age_seconds")
+	for _, n := range v.Nodes {
+		cov := v.RouteReport.Nodes[n.NodeName]
+		if !cov.OldestCheckAt.IsZero() {
+			fmt.Fprintf(&b, "xrayctl_mesh_node_route_oldest_check_age_seconds{node=%q} %d\n", n.NodeName, cov.OldestCheckAgeSec)
+		}
+	}
+	gauge("subscription_baseline_routes")
+	for _, s := range v.Subscriptions {
+		if !s.Enabled {
+			continue
+		}
+		if exp, ok := v.RouteReport.Subscriptions[s.Name]; ok && exp.HasBaseline {
+			fmt.Fprintf(&b, "xrayctl_mesh_subscription_baseline_routes{subscription=%q} %d\n", s.Name, exp.BaselineCount)
+		}
+	}
+	gauge("subscription_missing_baseline_routes")
+	for _, s := range v.Subscriptions {
+		if !s.Enabled {
+			continue
+		}
+		if exp, ok := v.RouteReport.Subscriptions[s.Name]; ok && exp.HasBaseline {
+			fmt.Fprintf(&b, "xrayctl_mesh_subscription_missing_baseline_routes{subscription=%q} %d\n", s.Name, len(exp.MissingFromBaseline))
+		}
+	}
+	gauge("subscription_route_health")
+	for _, s := range v.Subscriptions {
+		if !s.Enabled {
+			continue
+		}
+		exp := v.RouteReport.Subscriptions[s.Name]
+		for _, h := range healthOrder {
+			fmt.Fprintf(&b, "xrayctl_mesh_subscription_route_health{subscription=%q,health=%q} %d\n", s.Name, h, exp.HealthCounts[h])
+		}
 	}
 	gauge("alerts")
 	fmt.Fprintf(&b, "xrayctl_mesh_alerts %d\n", len(v.alerts))

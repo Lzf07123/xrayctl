@@ -42,18 +42,20 @@ const meshHelp = `xrayctl mesh · 集群自动发现、协议编排与声明式�
   mesh spec show [--effective] [--json]
   mesh spec init-template [--secret] [--output 文件]
   mesh rollout status [--json]
+  mesh routes [--issues | --unhealthy] [--node 编号] [--exit 目标] [--protocol 协议] [--source 来源] [--subscription 订阅名] [--json]
+  mesh explain (--subscription 订阅名 | --route 线路ID) [--json]
   mesh versions [--json]                       全网 CLI、构建与已部署核心版本分布
   mesh alerts [--json]                         列出当前故障，有告警时返回非零
   mesh metrics [--listen 127.0.0.1:9108]       输出 Prometheus 指标，可选回环 /metrics
   mesh nodes [--json]
-  mesh node describe <节点编号> [--json]
+  mesh node describe <节点编号> [--impact] [--json]
   mesh node set-role --node 节点编号 --role 角色 [--json]
   mesh node kick <节点编号> [--apply] [--json]
   mesh node prune [--apply] [--json]
   mesh kick <节点编号> [--apply] [--json]
   mesh events [--node 节点编号] [--level info|warn|error] [--since 1h] [--json]
   mesh status [--json]
-  mesh policy local [--freeze-protocols | --unfreeze-protocols] [--json]
+  mesh policy local [--freeze-protocols | --unfreeze-protocols] [--enable-route-probe | --disable-route-probe] [--json]
   mesh sub set --file substore.secret.yaml [--json]
   mesh sub test [--subscription 订阅名] [--json]
   mesh sub status [--json]
@@ -119,6 +121,15 @@ type meshCLIOptions struct {
 	jsonOutput         bool
 	freezeProto        bool
 	unfreezeProto      bool
+	enableRouteProbe   bool
+	disableRouteProbe  bool
+	issues             bool
+	unhealthy          bool
+	impact             bool
+	exit               string
+	protocol           string
+	source             string
+	route              string
 	socket             string
 	idleTimeout        string
 	listen             string
@@ -228,6 +239,19 @@ func buildMeshFlagSet(subAction string, opts *meshCLIOptions) (*flag.FlagSet, bo
 		fs.StringVar(&opts.out, "output", "", "保存至新文件，默认输出至标准输出")
 	case "rollout status":
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出全网收敛进度与订阅缺口")
+	case "routes":
+		fs.BoolVar(&opts.issues, "issues", false, "仅列出可疑、故障、离线、过期或受阻线路")
+		fs.BoolVar(&opts.unhealthy, "unhealthy", false, "仅列出确认故障 (Unhealthy) 线路")
+		fs.StringVar(&opts.node, "node", "", "按入口节点编号过滤")
+		fs.StringVar(&opts.exit, "exit", "", "按出口节点编号或上游名称过滤")
+		fs.StringVar(&opts.protocol, "protocol", "", "按入口或出口协议过滤 (vless|hy2|socks|http|direct)")
+		fs.StringVar(&opts.source, "source", "", "按线路来源过滤 (direct|mesh|static|cluster_static)")
+		fs.StringVar(&opts.sub, "subscription", "", "按关联订阅名过滤")
+		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出线路列表")
+	case "explain":
+		subscriptionFlag("解释指定订阅的基准覆盖、聚合与线路缺失原因")
+		fs.StringVar(&opts.route, "route", "", "解释指定 ROUTE_ID 的三维状态、验证证据与排查建议")
+		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出解释详情")
 	case "versions", "alerts":
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出集群观测结果")
 	case "metrics":
@@ -236,6 +260,7 @@ func buildMeshFlagSet(subAction string, opts *meshCLIOptions) (*flag.FlagSet, bo
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出全网节点列表")
 	case "node describe":
 		fs.StringVar(&opts.node, "node", "", "目标集群节点编号（也可作为位置参数传入）")
+		fs.BoolVar(&opts.impact, "impact", false, "附加评估维护该节点对入口、线路和订阅的影响范围")
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出节点 6 项 Conditions 与关联事件")
 	case "node set-role":
 		fs.StringVar(&opts.node, "node", "", "目标集群节点编号")
@@ -258,6 +283,8 @@ func buildMeshFlagSet(subAction string, opts *meshCLIOptions) (*flag.FlagSet, bo
 	case "policy local":
 		fs.BoolVar(&opts.freezeProto, "freeze-protocols", false, "冻结本机协议变更（逃生开关）")
 		fs.BoolVar(&opts.unfreezeProto, "unfreeze-protocols", false, "解除本机协议冻结")
+		fs.BoolVar(&opts.enableRouteProbe, "enable-route-probe", false, "开启本机低频线路轮巡（独立 systemd timer，默认关闭）")
+		fs.BoolVar(&opts.disableRouteProbe, "disable-route-probe", false, "关闭本机低频线路轮巡并停用轮巡任务")
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出本机策略")
 	case "sub set":
 		fs.StringVar(&opts.file, "file", "", "0600 私有 substore.secret.yaml 凭据文件")
@@ -288,6 +315,8 @@ func buildMeshFlagSet(subAction string, opts *meshCLIOptions) (*flag.FlagSet, bo
 		fs.BoolVar(&opts.apply, "apply", false, "执行证书吊销并全网摘除，默认仅预览")
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出结果")
 	case "_static-check", "_static-guard":
+	case "_route-probe":
+		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出本次轮巡结果")
 	case "_agent":
 		fs.StringVar(&opts.socket, "issuer-socket", mesh.DefaultIssuerSocket, "按需根签发器 Unix Socket 路径")
 	case "_issuer":
@@ -414,6 +443,14 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 	if subAction == "_static-guard" {
 		return rt.dep.guardStatic(rt.statePath, true)
 	}
+	if subAction == "_route-probe" {
+		outcome, err := rt.runRouteProbe(time.Now().UTC())
+		if opts.jsonOutput {
+			_, werr := rt.stdout.Write(asJSON(outcome))
+			return errors.Join(err, werr)
+		}
+		return err
+	}
 	if !rt.skipPlatform && subAction != "_agent" {
 		if err := checkPlatform(); err != nil {
 			return err
@@ -455,6 +492,10 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 		return rt.cmdSpecShow(opts)
 	case "rollout status":
 		return rt.cmdRolloutStatus(opts)
+	case "routes":
+		return rt.cmdRoutes(opts)
+	case "explain":
+		return rt.cmdExplain(opts)
 	case "versions", "alerts", "metrics":
 		return rt.runObserver(subAction, opts)
 	case "nodes":
@@ -2223,6 +2264,20 @@ func (rt meshRuntime) cmdNodeDescribe(opts meshCLIOptions) error {
 		c.Message = mesh.SanitizeMessage(c.Message)
 		safeConds = append(safeConds, c)
 	}
+	var impact *mesh.NodeImpactSummary
+	var routeCov *mesh.NodeRouteCoverage
+	if opts.impact {
+		obsView, obsErr := rt.observeCluster()
+		if obsErr != nil {
+			return obsErr
+		}
+		if imp, ok := obsView.RouteReport.NodeImpacts[rec.NodeName]; ok {
+			impact = &imp
+		}
+		if cov, ok := obsView.RouteReport.Nodes[rec.NodeName]; ok {
+			routeCov = &cov
+		}
+	}
 	// Build sanitized projection (never emit exit credentials, secrets, or raw ANSI escapes!).
 	view := object{
 		"node_id":          rec.NodeID,
@@ -2246,6 +2301,12 @@ func (rt meshRuntime) cmdNodeDescribe(opts meshCLIOptions) error {
 		"conditions":       safeConds,
 		"events":           events,
 	}
+	if impact != nil {
+		view["impact"] = impact
+	}
+	if routeCov != nil {
+		view["route_coverage"] = routeCov
+	}
 	if opts.jsonOutput {
 		_, err = rt.stdout.Write(asJSON(view))
 		return err
@@ -2258,6 +2319,9 @@ func (rt meshRuntime) cmdNodeDescribe(opts meshCLIOptions) error {
 	b.WriteString("健康条件 (Conditions):\n")
 	for _, c := range safeConds {
 		fmt.Fprintf(&b, "  [%s] %-22s (%s) %s\n", c.Status, c.Type, c.Reason, c.Message)
+	}
+	if impact != nil {
+		writeNodeImpactText(&b, *impact)
 	}
 	if len(events) > 0 {
 		b.WriteString("近期事件:\n")
@@ -2699,24 +2763,28 @@ func (rt meshRuntime) cmdStatus(opts meshCLIOptions) error {
 		rt.systemd.inspectUnit(meshSyncTimer),
 		rt.systemd.inspectUnit(staticGuardTimer),
 	}
+	if policy.RouteProbeEnabled {
+		units = append(units, rt.systemd.inspectUnit(routeProbeTimer))
+	}
 	if id.IsControlPlane {
 		units = append(units, rt.systemd.inspectUnit(meshIssuerSocket))
 	}
 	view := object{
-		"cluster_id":       id.ClusterID,
-		"node_id":          id.NodeID,
-		"node_name":        id.NodeName,
-		"host":             status.Host,
-		"region":           status.Region,
-		"role":             id.Role,
-		"is_control_plane": id.IsControlPlane,
-		"cert_expires_at":  certExp.UTC().Format(time.RFC3339),
-		"desired_gen":      spec.DesiredGen,
-		"seen_gen":         status.SeenGen,
-		"applied_gen":      status.AppliedGen,
-		"sync_phase":       status.SyncPhase,
-		"freeze_protocols": policy.FreezeProtocols,
-		"units":            units,
+		"cluster_id":          id.ClusterID,
+		"node_id":             id.NodeID,
+		"node_name":           id.NodeName,
+		"host":                status.Host,
+		"region":              status.Region,
+		"role":                id.Role,
+		"is_control_plane":    id.IsControlPlane,
+		"cert_expires_at":     certExp.UTC().Format(time.RFC3339),
+		"desired_gen":         spec.DesiredGen,
+		"seen_gen":            status.SeenGen,
+		"applied_gen":         status.AppliedGen,
+		"sync_phase":          status.SyncPhase,
+		"freeze_protocols":    policy.FreezeProtocols,
+		"route_probe_enabled": policy.RouteProbeEnabled,
+		"units":               units,
 	}
 	safety, err := loadStaticSafety(meshDir)
 	if err != nil {
@@ -2736,8 +2804,8 @@ func (rt meshRuntime) cmdStatus(opts meshCLIOptions) error {
 	if id.IsControlPlane {
 		kind = "控制机"
 	}
-	_, err = fmt.Fprintf(rt.stdout, "集群 %s · %s %s (%s) · 公网 IP %s · 地区 %s · 角色 %s\nmTLS 证书到期 %s · 版本 applied=%d / desired=%d · 状态 %s · 协议冻结 %t\n",
-		id.ClusterID, kind, id.NodeName, id.NodeID, formatHostOrDash(status.Host), status.Region, id.Role, certExp.UTC().Format(time.RFC3339), status.AppliedGen, spec.DesiredGen, status.SyncPhase, policy.FreezeProtocols)
+	_, err = fmt.Fprintf(rt.stdout, "集群 %s · %s %s (%s) · 公网 IP %s · 地区 %s · 角色 %s\nmTLS 证书到期 %s · 版本 applied=%d / desired=%d · 状态 %s · 协议冻结 %t · 低频轮巡 %t\n",
+		id.ClusterID, kind, id.NodeName, id.NodeID, formatHostOrDash(status.Host), status.Region, id.Role, certExp.UTC().Format(time.RFC3339), status.AppliedGen, spec.DesiredGen, status.SyncPhase, policy.FreezeProtocols, policy.RouteProbeEnabled)
 	return err
 }
 
@@ -2745,19 +2813,60 @@ func (rt meshRuntime) cmdPolicyLocal(opts meshCLIOptions) error {
 	if opts.freezeProto && opts.unfreezeProto {
 		return errors.New("--freeze-protocols 与 --unfreeze-protocols 互斥")
 	}
-	pPath := filepath.Join(rt.meshDir(), "local_policy.json")
+	if opts.enableRouteProbe && opts.disableRouteProbe {
+		return errors.New("--enable-route-probe 与 --disable-route-probe 互斥")
+	}
+	meshDir := rt.meshDir()
+	pPath := filepath.Join(meshDir, "local_policy.json")
 	pol, err := mesh.LoadLocalPolicy(pPath)
 	if err != nil {
 		return err
 	}
+	changed := false
 	if opts.freezeProto {
 		pol.FreezeProtocols = true
-		if err := mesh.SaveLocalPolicy(pPath, pol); err != nil {
-			return err
-		}
+		changed = true
 	} else if opts.unfreezeProto {
 		pol.FreezeProtocols = false
+		changed = true
+	}
+	if opts.enableRouteProbe {
+		if _, _, spec, sErr := loadVerifiedMeshTrustAndSpec(meshDir, time.Now().UTC()); sErr == nil {
+			if spec.NoProxy || spec.Role == mesh.RoleNone {
+				return errors.New("纯控制机（role=none）不承载代理线路，无需开启低频轮巡")
+			}
+		} else if id, idErr := mesh.LoadAgentIdentity(meshDir); idErr == nil && id.Role == mesh.RoleNone {
+			return errors.New("纯控制机（role=none）不承载代理线路，无需开启低频轮巡")
+		}
+		pol.RouteProbeEnabled = true
+		changed = true
+	} else if opts.disableRouteProbe {
+		pol.RouteProbeEnabled = false
+		changed = true
+	}
+	if changed {
+		prevPol, _ := mesh.LoadLocalPolicy(pPath)
+		if opts.enableRouteProbe {
+			if err := rt.systemd.enableRouteProbe(); err != nil {
+				return err
+			}
+		} else if opts.disableRouteProbe {
+			if err := rt.systemd.disableRouteProbe(); err != nil {
+				return err
+			}
+		}
 		if err := mesh.SaveLocalPolicy(pPath, pol); err != nil {
+			if opts.enableRouteProbe && !prevPol.RouteProbeEnabled {
+				_ = rt.systemd.disableRouteProbe()
+			}
+			return err
+		}
+		if sel, sErr := load(rt.statePath); sErr == nil && sel.Revision != "" {
+			if curNode, rErr := readNode(filepath.Dir(rt.statePath), sel.Revision); rErr == nil {
+				syncLocalRouteObservations(rt.statePath, curNode, time.Now().UTC())
+			}
+		}
+		if err := fixMeshOwnership(meshDir); err != nil {
 			return err
 		}
 	}
@@ -2765,7 +2874,7 @@ func (rt meshRuntime) cmdPolicyLocal(opts meshCLIOptions) error {
 		_, err = rt.stdout.Write(asJSON(pol))
 		return err
 	}
-	_, err = fmt.Fprintf(rt.stdout, "本机策略 · 自动同步 %t · 协议冻结 %t\n", pol.AutoEnabled(), pol.FreezeProtocols)
+	_, err = fmt.Fprintf(rt.stdout, "本机策略 · 自动同步 %t · 协议冻结 %t · 低频轮巡 %t\n", pol.AutoEnabled(), pol.FreezeProtocols, pol.RouteProbeEnabled)
 	return err
 }
 

@@ -664,6 +664,10 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 			return res, err
 		}
 		res.Applied = true
+		syncLocalRouteObservations(statePath, current, now)
+		if plan.NoProxy && d.service.ctl != nil && filepath.Dir(d.service.unit) == "/etc/systemd/system" {
+			_ = (meshSystemd{unitDir: filepath.Dir(d.service.unit), ctl: d.service.ctl, label: d.service.label}).disableRouteProbe()
+		}
 		newStatus := buildNodeStatus(current, s.version(), id, spec, spec.DesiredGen, spec.DesiredHash, mesh.PhaseConverged, "converged", "", nil, 0, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
 		if err := saveReconciledStatus(meshDir, id, spec, &newStatus); err != nil {
 			return res, err
@@ -1070,6 +1074,10 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 	}
 
 	newStatus := buildNodeStatus(updated, s.version(), id, spec, spec.DesiredGen, spec.DesiredHash, phase, specReason, specMsg, upstreamIssues, hy2FallbackPort, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
+	syncLocalRouteObservations(statePath, updated, now)
+	if plan.NoProxy && d.service.ctl != nil && filepath.Dir(d.service.unit) == "/etc/systemd/system" {
+		_ = (meshSystemd{unitDir: filepath.Dir(d.service.unit), ctl: d.service.ctl, label: d.service.label}).disableRouteProbe()
+	}
 	if err := saveReconciledStatus(meshDir, id, spec, &newStatus); err != nil {
 		return res, err
 	}

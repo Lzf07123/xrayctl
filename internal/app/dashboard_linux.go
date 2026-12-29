@@ -128,7 +128,7 @@ func (rt meshRuntime) interactiveDashboard(v clusterView, interval time.Duration
 				key = 'j'
 			}
 			escape = 0
-			if d.key(key, len(v.Nodes)) {
+			if d.keyWithRoutes(key, len(v.Nodes), len(v.RouteReport.Routes)) {
 				return true, nil
 			}
 			if key == 'r' || key == 'R' {

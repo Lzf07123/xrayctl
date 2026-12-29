@@ -22,7 +22,7 @@ import (
 	"xrayctl/internal/probe"
 )
 
-const cliVersion = "v1.9.1"
+const cliVersion = "v1.10"
 
 // Release builds set both values with -X, including when -buildvcs=false.
 var buildNumber = "dev"
@@ -63,7 +63,7 @@ const help = "xrayctl " + cliVersion + " · RHEL 系 VLESS + REALITY + Vision �
 	"  upstream list | add | update | remove | clear | detach | policy | sync  管理静态与集群托管上游\n" +
 	"  upstream prune [--apply]                      预览或一键清理连续两次转发失败的上游\n" +
 	"  mesh init | token | join | leave | validate | diff | apply | history | rollback | rollout | nodes | node | sub | events | status  集群组网与声明式编排\n" +
-	"  mesh versions | alerts | metrics               版本分布、故障告警与 Prometheus 指标\n" +
+	"  mesh routes | explain | versions | alerts | metrics  线路观测、缺失解释、版本分布、故障告警与 Prometheus 指标\n" +
 	"  dashboard [--once] [--interval 3s]             控制机只读集群看板\n" +
 	"  tag list | add | remove | set                 管理入口标签，用 tag --help 查看参数\n" +
 	"  history [--json]                              列出本节点保留的完整修订，标出当前和上一修订\n" +

@@ -216,6 +216,32 @@ func meshSubcommands() []cmdSpec {
 				{Name: "json", Desc: "以 JSON 输出收敛状态", Kind: compBool},
 			}},
 		}},
+		{Name: "routes", Desc: "查看全网线路健康状态、验证耗时与订阅关联", Flags: []flagSpec{
+			{Name: "issues", Desc: "仅列出可疑、故障、离线、过期或受阻线路", Kind: compBool, Exclusive: []string{"unhealthy"}},
+			{Name: "unhealthy", Desc: "仅列出确认故障 (Unhealthy) 线路", Kind: compBool, Exclusive: []string{"issues"}},
+			{Name: "node", Desc: "按入口节点编号过滤", Kind: compDynamic, Dynamic: "mesh-node"},
+			{Name: "exit", Desc: "按出口节点编号或上游名称过滤", Kind: compString},
+			{Name: "protocol", Desc: "按入口或出口协议过滤", Kind: compEnum, Enums: []compItem{
+				{Value: "vless", Desc: "VLESS 协议"},
+				{Value: "hy2", Desc: "Hysteria2 协议"},
+				{Value: "socks", Desc: "SOCKS5 代理"},
+				{Value: "http", Desc: "HTTP(S) 代理"},
+				{Value: "direct", Desc: "本机直出"},
+			}},
+			{Name: "source", Desc: "按线路来源过滤", Kind: compEnum, Enums: []compItem{
+				{Value: "direct", Desc: "本机直出"},
+				{Value: "mesh", Desc: "集群出口中转"},
+				{Value: "static", Desc: "本机静态上游"},
+				{Value: "cluster_static", Desc: "集群静态上游"},
+			}},
+			{Name: "subscription", Desc: "按关联订阅名过滤", Kind: compDynamic, Dynamic: "mesh-sub"},
+			{Name: "json", Desc: "以 JSON 输出线路列表", Kind: compBool},
+		}},
+		{Name: "explain", Desc: "解释订阅基准覆盖与缺失原因，或排查单条线路", Flags: []flagSpec{
+			{Name: "subscription", Desc: "解释指定订阅的基准覆盖与缺失原因", Kind: compDynamic, Dynamic: "mesh-sub", Exclusive: []string{"route"}},
+			{Name: "route", Desc: "解释指定 ROUTE_ID 的三维状态与验证证据", Kind: compString, Exclusive: []string{"subscription"}},
+			{Name: "json", Desc: "以 JSON 输出解释详情", Kind: compBool},
+		}},
 		{Name: "versions", Desc: "查看集群构建及核心版本分布", Flags: []flagSpec{{Name: "json", Desc: "以 JSON 输出版本分布", Kind: compBool}}},
 		{Name: "alerts", Desc: "检查当前集群告警", Flags: []flagSpec{{Name: "json", Desc: "以 JSON 输出告警", Kind: compBool}}},
 		{Name: "metrics", Desc: "输出 Prometheus 指标", Flags: []flagSpec{{Name: "listen", Desc: "回环监听地址与端口", Kind: compString}}},
@@ -223,8 +249,9 @@ func meshSubcommands() []cmdSpec {
 			{Name: "json", Desc: "以 JSON 输出节点列表", Kind: compBool},
 		}},
 		{Name: "node", Desc: "查看节点详情、调整角色、踢出或清理节点", Subcmds: []cmdSpec{
-			{Name: "describe", Desc: "展开节点 6 项 Conditions 与近期事件", Flags: []flagSpec{
+			{Name: "describe", Desc: "展开节点 6 项 Conditions、维护影响与近期事件", Flags: []flagSpec{
 				{Name: "node", Desc: "集群节点编号", Kind: compDynamic, Dynamic: "mesh-node"},
+				{Name: "impact", Desc: "附加评估维护该节点对入口、线路和订阅的影响范围", Kind: compBool},
 				{Name: "json", Desc: "以 JSON 输出节点详情", Kind: compBool},
 			}},
 			{Name: "set-role", Desc: "在线调整节点数据面角色", Flags: []flagSpec{
@@ -256,10 +283,12 @@ func meshSubcommands() []cmdSpec {
 		{Name: "status", Desc: "查看本机集群身份、证书到期与守护进程状态", Flags: []flagSpec{
 			{Name: "json", Desc: "以 JSON 输出集群状态", Kind: compBool},
 		}},
-		{Name: "policy", Desc: "管理本机集群逃生开关", Subcmds: []cmdSpec{
-			{Name: "local", Desc: "查看或开关本机协议冻结", Flags: []flagSpec{
+		{Name: "policy", Desc: "管理本机集群逃生开关与线路轮巡", Subcmds: []cmdSpec{
+			{Name: "local", Desc: "查看或开关本机协议冻结与低频线路轮巡", Flags: []flagSpec{
 				{Name: "freeze-protocols", Desc: "冻结本机协议变更", Kind: compBool, Exclusive: []string{"unfreeze-protocols"}},
 				{Name: "unfreeze-protocols", Desc: "解除本机协议冻结", Kind: compBool, Exclusive: []string{"freeze-protocols"}},
+				{Name: "enable-route-probe", Desc: "开启本机低频线路轮巡（独立 timer，默认关闭）", Kind: compBool, Exclusive: []string{"disable-route-probe"}},
+				{Name: "disable-route-probe", Desc: "关闭本机低频线路轮巡并停用轮巡任务", Kind: compBool, Exclusive: []string{"enable-route-probe"}},
 				{Name: "json", Desc: "以 JSON 输出本机策略", Kind: compBool},
 			}},
 		}},

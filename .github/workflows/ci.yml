@@ -40,6 +40,8 @@ jobs:
               "cluster_state.json", "server.json", "node.json", "client.json",
               "mesh-leave.pending", "mesh-backup-audit.jsonl", "backup-manifest.json",
               "spec.pending", "sync_meta.json", "tombstones.json", "events.jsonl",
+              "route_observe.json", "route_observe.json.lock", "route_observe_summary.json",
+              "route_probe.lock", "route_observe_cache.json", "route_observe_cache.json.lock",
           }
           def sensitive(p):
               name = p.rsplit("/", 1)[-1]
