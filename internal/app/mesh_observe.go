@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -108,33 +107,27 @@ func (rt meshRuntime) observeCluster() (clusterView, error) {
 	if !hasControl {
 		return clusterView{}, errors.New("控制机不在有效成员中")
 	}
-	meta, metaErr := mesh.LoadCurrentSubPushMeta(dir, compiled)
-	view.subMeta, view.subMetaErr = meta, metaErr
-	routeRep, baselines := loadClusterRouteObservationReport(dir, trust.NodeID, spec, compiled, records, revoked, meta, nil, view.at)
-	guards, snapSynced, _, guardErr := evaluateClusterSubGuardsWithErr(dir, spec, st, records, revoked, compiled, meta, baselines, buildRouteHealthMap(routeRep), false, view.at)
-	if guardErr != nil {
-		return clusterView{}, guardErr
-	}
-	view.RolloutSummary = mesh.BuildRolloutSummaryWithOptions(compiled, records, meta, mesh.RolloutSummaryOptions{
-		RemoteSubStoreRequired: mesh.IsRemoteSubStoreConfigured(dir, compiled.SubStore),
-		SubMetaErr:             metaErr,
-		Guards:                 guards,
-		SnapshotSynced:         snapSynced,
-	})
-	view.allRecords = records
-	view.compiled = compiled
-	view.revoked = revoked
-	view.subGuards = guards
-	view.subSnapshotSynced = snapSynced
-	err = attachSecurityCleanup(dir, &view.RolloutSummary, meta, metaErr)
-	if err != nil {
+	view.allRecords, view.compiled, view.revoked = records, compiled, revoked
+	view.subMeta, view.subMetaErr = mesh.LoadCurrentSubPushMeta(dir, compiled)
+	if err := view.evaluateRolloutRoutes(dir, trust.NodeID, spec, st); err != nil {
 		return clusterView{}, err
 	}
-	for _, sub := range view.RolloutSummary.Subscriptions {
+	remoteRequired := mesh.IsRemoteSubStoreConfigured(dir, compiled.SubStore)
+	if err := view.summarizeRollout(dir, remoteRequired, nil); err != nil {
+		return clusterView{}, err
+	}
+	view.attachSubscriptionStatus()
+	view.collectAlerts(view.subMeta, view.subMetaErr)
+	return view, nil
+}
+
+// Reflect final rollout decisions in both the route explanations and alerts.
+func (v *clusterView) attachSubscriptionStatus() {
+	for _, sub := range v.Subscriptions {
 		if !sub.Enabled {
 			continue
 		}
-		if g, ok := guards[sub.Name]; ok {
+		if g, ok := v.subGuards[sub.Name]; ok {
 			if sub.GuardDecision != "" {
 				g.Decision = sub.GuardDecision
 				g.Reason = sub.GuardReason
@@ -142,22 +135,19 @@ func (rt meshRuntime) observeCluster() (clusterView, error) {
 					g.Message = sub.GuardMessage
 				}
 			}
-			guards[sub.Name] = g
-			if exp, hasExp := routeRep.Subscriptions[sub.Name]; hasExp {
+			v.subGuards[sub.Name] = g
+			if exp, hasExp := v.RouteReport.Subscriptions[sub.Name]; hasExp {
 				exp.PublishState = sub.PublishState
 				exp.SubRevision = sub.SubRevision
 				exp.LastPushedRev = sub.LastPushedRev
-				exp.LastPushedRouteCount = meta[sub.Name].LastPushedRouteCount
+				exp.LastPushedRouteCount = v.subMeta[sub.Name].LastPushedRouteCount
 				exp.SnapshotMatchesCurrent = sub.SnapshotSynced
 				cp := g
 				exp.Guard = &cp
-				routeRep.Subscriptions[sub.Name] = exp
+				v.RouteReport.Subscriptions[sub.Name] = exp
 			}
 		}
 	}
-	view.RouteReport = routeRep
-	view.collectAlerts(meta, metaErr)
-	return view, nil
 }
 
 func loadApplicableBaselines(dir, clusterID string, currentSpec mesh.ClusterSpec) (map[string]mesh.SubscriptionBaseline, map[string]string) {
@@ -184,56 +174,6 @@ func loadApplicableBaselines(dir, clusterID string, currentSpec mesh.ClusterSpec
 		nodes[id] = n.Name
 	}
 	return baselines, nodes
-}
-
-func attachSecurityCleanup(dir string, s *mesh.RolloutSummary, meta map[string]mesh.SubPushMeta, metaErr error) error {
-	rows, err := mesh.StaticCleanupStatus(dir)
-	if err != nil {
-		return err
-	}
-	s.StaticCleanup, s.SecurityCleanup = rows, "Complete"
-	if _, err := os.Lstat(filepath.Join(dir, "static-purge.pending")); !os.IsNotExist(err) {
-		trust, e := mesh.LoadRootTrust(dir)
-		if e != nil {
-			return e
-		}
-		for i := range s.Nodes {
-			if s.Nodes[i].NodeID == trust.NodeID {
-				s.Nodes[i].StaticPurgePending = true
-			}
-		}
-	}
-	for _, node := range s.Nodes {
-		if node.StaticPurgePending {
-			s.SecurityCleanup = "Pending"
-		}
-	}
-	for _, r := range rows {
-		if !r.Reported || len(r.Pending) > 0 {
-			s.SecurityCleanup = "Pending"
-		}
-	}
-	for name, m := range meta {
-		for _, r := range m.Retirements {
-			if r.ConfirmedAt.IsZero() {
-				if name != r.Subscription || !routeName.MatchString(name) {
-					return errors.New("远端退役记录异常")
-				}
-				s.RemoteRetirements = append(s.RemoteRetirements, r)
-				s.SecurityCleanup = "Pending"
-			}
-		}
-	}
-	slices.SortFunc(s.RemoteRetirements, func(a, b mesh.RemoteRetirement) int {
-		if a.Subscription == b.Subscription {
-			return strings.Compare(a.TargetID, b.TargetID)
-		}
-		return strings.Compare(a.Subscription, b.Subscription)
-	})
-	if metaErr != nil {
-		s.SecurityCleanup = "Unknown"
-	}
-	return nil
 }
 
 func (v *clusterView) collectAlerts(meta map[string]mesh.SubPushMeta, metaErr error) {

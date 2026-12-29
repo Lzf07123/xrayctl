@@ -32,6 +32,95 @@ func auditBackup(statePath, action, name string) error {
 	return mesh.NewEventLog(path).Append(mesh.Event{Type: "BackupAccess", Reason: action, Message: fmt.Sprintf("%s uid=%d", name, os.Getuid())})
 }
 
+// backupMeshStateForLeave copies critical cluster state files from meshDir into
+// a root-only 0700 backup directory (0600 files, strictly rejecting symlinks).
+func backupMeshStateForLeave(statePath, meshDir string, now time.Time) (result string, retErr error) {
+	backupDir := filepath.Join(filepath.Dir(statePath), fmt.Sprintf("mesh-leave-backup-%s", now.UTC().Format("20060102T150405Z")))
+	if err := os.Mkdir(backupDir, 0700); err != nil {
+		return "", fmt.Errorf("创建退群备份目录失败，%w", err)
+	}
+	defer func() {
+		if retErr != nil {
+			retErr = errors.Join(retErr, removeLeaveBackup(statePath, backupDir))
+		}
+	}()
+	if err := os.Chmod(backupDir, 0700); err != nil {
+		return "", err
+	}
+	relFiles := []string{
+		"ca.key.json",
+		mesh.ControlKeysFile,
+		"revoked.json",
+		"revoked.json.bak",
+		"tokens.json",
+		"root_trust.json",
+		"cluster.yaml",
+		"substore.secret.yaml",
+		"local_policy.json",
+		"tombstones.json",
+		"sync_meta.json",
+		"events.jsonl",
+		filepath.Join("agent", "identity.json"),
+		filepath.Join("agent", "cluster_state.json"),
+		filepath.Join("agent", "spec.json"),
+		filepath.Join("agent", "status.json"),
+		filepath.Join("subscriptions", "meta.json"),
+	}
+	revisions, err := revisionNumbers(meshDir)
+	if err != nil {
+		return "", err
+	}
+	for _, n := range revisions {
+		relFiles = append(relFiles, filepath.Join(specHistoryDir, fmt.Sprintf("%d.json", n)))
+	}
+	trust, err := mesh.LoadRootTrust(meshDir)
+	var manifest backupManifest
+	if err != nil || !trust.IsControlPlane {
+		relFiles = []string{"local_policy.json", "sync_meta.json"}
+	} else if holders, err := mesh.StaticHolders(meshDir); err != nil {
+		return "", err
+	} else if len(holders) > 0 {
+		if err := mesh.WriteFileAtomic(filepath.Join(backupDir, "static-cleanup.json"), asJSON(holders), 0600); err != nil {
+			return "", err
+		}
+		manifest.Files = append(manifest.Files, "static-cleanup.json")
+		// These files may retain revoked client or shared exit credentials.
+		relFiles = slices.DeleteFunc(relFiles, func(rel string) bool {
+			return rel == "tombstones.json" || rel == filepath.Join("agent", "cluster_state.json") ||
+				rel == filepath.Join("agent", "status.json") || rel == filepath.Join("agent", "spec.json")
+		})
+	}
+	for _, rel := range relFiles {
+		src := filepath.Join(meshDir, rel)
+		data, err := mesh.ReadFileSafe(src, mesh.MaxMeshStateFileSize)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("备份关键集群文件 %s 失败，%w", rel, err)
+		}
+		dst := filepath.Join(backupDir, rel)
+		if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
+			return "", err
+		}
+		if err := mesh.WriteFileAtomic(dst, data, 0600); err != nil {
+			return "", fmt.Errorf("写入备份文件 %s 失败，%w", dst, err)
+		}
+		clear(data)
+		manifest.Files = append(manifest.Files, rel)
+	}
+	if trust.IsControlPlane {
+		manifest.Name, manifest.CreatedAt, manifest.ReviewAt = filepath.Base(backupDir), now, now.Add(30*24*time.Hour)
+		if err := mesh.WriteFileAtomic(filepath.Join(backupDir, "backup-manifest.json"), asJSON(manifest), 0600); err != nil {
+			return "", err
+		}
+		if err := auditBackup(statePath, "created", manifest.Name); err != nil {
+			return "", err
+		}
+	}
+	return backupDir, nil
+}
+
 func (rt meshRuntime) cmdBackup(action string, opts meshCLIOptions) error {
 	destroy := action == "backup destroy"
 	if destroy {
