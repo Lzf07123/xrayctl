@@ -651,9 +651,10 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		(plan.ExposeHy2Exit == (current.Mesh.ExitHy2Auth != "")) &&
 		(plan.NoProxy == current.Mesh.NoProxy) &&
 		(plan.DenyDirect == current.Mesh.DenyDirect)
+	freedomAligned := current.FreedomGuard || plan.NoProxy
 	aligned := !plan.HasChanges && len(plan.WarningReasons) == 0 && prevStatus.SyncPhase == mesh.PhaseConverged &&
 		prevStatus.AppliedGen == spec.DesiredGen && prevStatus.AppliedHash == spec.DesiredHash &&
-		roleAligned && exitAligned
+		roleAligned && exitAligned && freedomAligned
 	// A matching generation says nothing about the current unit, listeners or
 	// firewall. Let the normal deployment transaction repair any drift.
 	if aligned && d.verifyBeforeCommit(filepath.Dir(statePath), s) != nil {

@@ -58,16 +58,19 @@ type node struct {
 	// direct access when direct service is later toggled back on.
 	RetiredDefault bool `json:",omitempty"`
 	// Older revisions must still reproduce their original uri.txt byte for byte.
-	RouteLabels   bool                    `json:",omitempty"`
-	MLKEMHint     bool                    `json:",omitempty"`
-	InOutLabels   bool                    `json:",omitempty"`
-	DirectUsesTag bool                    `json:",omitempty"`
-	NameSuffix    bool                    `json:",omitempty"`
-	UnifiedNames  bool                    `json:",omitempty"`
-	Hy2           *hy2Listener            `json:",omitempty"`
-	Links         map[string]linkIdentity `json:",omitempty"`
-	RouteUUIDs    map[string]string       `json:",omitempty"`
-	Mesh          *meshNodeConfig         `json:",omitempty"`
+	RouteLabels   bool `json:",omitempty"`
+	MLKEMHint     bool `json:",omitempty"`
+	InOutLabels   bool `json:",omitempty"`
+	DirectUsesTag bool `json:",omitempty"`
+	NameSuffix    bool `json:",omitempty"`
+	UnifiedNames  bool `json:",omitempty"`
+	// Older revisions must still reproduce their original server.json byte for byte;
+	// new and reconciled revisions enable FreedomGuard (AUD-01 SSRF filtering).
+	FreedomGuard bool                    `json:",omitempty"`
+	Hy2          *hy2Listener            `json:",omitempty"`
+	Links        map[string]linkIdentity `json:",omitempty"`
+	RouteUUIDs   map[string]string       `json:",omitempty"`
+	Mesh         *meshNodeConfig         `json:",omitempty"`
 	// A verification client may dial an upstream directly, without the local entry.
 	remote *upstream
 }
@@ -79,6 +82,18 @@ func (n *node) useCurrentLinkFormat() {
 	n.NameSuffix = false
 	n.UnifiedNames = true
 	n.MLKEMHint = true
+	n.FreedomGuard = true
+}
+
+func (n node) freedomOutbound(tag string) object {
+	if n.FreedomGuard {
+		return safeFreedomOutbound(tag)
+	}
+	out := object{"protocol": "freedom"}
+	if tag != "" {
+		out["tag"] = tag
+	}
+	return out
 }
 
 func (n node) entryLabel() string {
@@ -356,7 +371,7 @@ func (n node) render() (bundle, error) {
 	}
 	if len(n.Upstreams) == 0 && n.Hy2 == nil && n.Mesh == nil && !n.StaticBlocked {
 		users = []object{{"id": n.UUID, "flow": flow}}
-		outbounds = []object{safeFreedomOutbound("")}
+		outbounds = []object{n.freedomOutbound("")}
 	} else {
 		// An unmatched user must never fall through to any authorized exit.
 		outbounds = []object{{"protocol": "blackhole"}}
@@ -388,7 +403,7 @@ func (n node) render() (bundle, error) {
 				addRoute(up, "exit-"+strconv.Itoa(i+1), up.outbound())
 			}
 			if n.directMode() != directOff {
-				addRoute(upstream{Name: directRoute}, "direct", safeFreedomOutbound(""))
+				addRoute(upstream{Name: directRoute}, "direct", n.freedomOutbound(""))
 			}
 		}
 		if n.Mesh != nil {
@@ -422,7 +437,7 @@ func (n node) render() (bundle, error) {
 					hyUsers = append(hyUsers, object{"auth": n.Mesh.ExitHy2Auth, "email": mesh.ExitHy2UserEmail})
 					exitEmails = append(exitEmails, mesh.ExitHy2UserEmail)
 				}
-				outbounds = append(outbounds, safeFreedomOutbound("mesh-exit"))
+				outbounds = append(outbounds, n.freedomOutbound("mesh-exit"))
 				rules = append(rules, object{"user": exitEmails, "outboundTag": "mesh-exit"})
 			}
 		}

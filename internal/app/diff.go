@@ -157,6 +157,9 @@ func compareRevisions(a, b node) (revisionDiff, error) {
 	if a.MLKEMHint != b.MLKEMHint {
 		add("mlkem_hint", a.MLKEMHint, b.MLKEMHint)
 	}
+	if a.FreedomGuard != b.FreedomGuard {
+		add("freedom_guard", a.FreedomGuard, b.FreedomGuard)
+	}
 	if a.UnifiedNames != b.UnifiedNames || a.RouteLabels != b.RouteLabels || a.InOutLabels != b.InOutLabels || a.NameSuffix != b.NameSuffix ||
 		(a.Tag == "") != (b.Tag == "") || (a.directMode() == b.directMode() && a.DirectUsesTag != b.DirectUsesTag) {
 		names := func(n node) []string {

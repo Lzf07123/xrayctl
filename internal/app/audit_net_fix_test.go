@@ -218,6 +218,72 @@ func TestAuditAUD01SafeFreedomOutboundStructureAndXrayConfig(t *testing.T) {
 			t.Fatalf("bundled Xray rejected rendered %s config: %v", name, err)
 		}
 	}
+	// 4. Historical pre-v1.11-build.54 revision (FreedomGuard=false) reproduces
+	// bare freedom server.json byte-for-byte so checkFiles/verifyRevision pass on
+	// upgrade, and normal deployment seamlessly upgrades it to FreedomGuard=true
+	// without requiring --force.
+	d, r, _, _ := setup(t)
+	dir := filepath.Dir(r.path)
+	base := deployForTest(t, d, r)
+	legacy := base
+	legacy.FreedomGuard = false
+	legacy.AllowDirect = true
+	legacy.Mesh = &meshNodeConfig{
+		ClusterID: "4695e2e4f81285f4", NodeID: "node-hk01", NodeName: "HK01",
+		Role: mesh.RoleRelay, ExitUUID: "33333333-3333-4333-8333-333333333333",
+	}
+	legacyBundle, err := legacy.render()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storeNode(dir, legacy, legacyBundle); err != nil {
+		t.Fatal(err)
+	}
+	if err := save(filepath.Join(dir, "server.json"), legacyBundle.server); err != nil {
+		t.Fatal(err)
+	}
+	sel, err := load(r.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sel.Revision = legacy.id()
+	if err := save(r.path, asJSON(sel)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.service.checkFiles(dir, sel); err != nil {
+		t.Fatalf("checkFiles failed on pre-FreedomGuard legacy server.json: %v", err)
+	}
+	if err := verifyRevision(dir, legacy.id(), false); err != nil {
+		t.Fatalf("verifyRevision failed on pre-FreedomGuard legacy revision: %v", err)
+	}
+	// Normal sync/up without --force must succeed and automatically activate FreedomGuard.
+	upgraded := deployForTest(t, d, request{options: options{path: r.path}, meshConfig: legacy.Mesh, meshSync: true})
+	if !upgraded.FreedomGuard {
+		t.Fatal("upgraded revision did not activate FreedomGuard")
+	}
+	bUpgraded, err := upgraded.render()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfgUpgraded object
+	if err := json.Unmarshal(bUpgraded.server, &cfgUpgraded); err != nil {
+		t.Fatal(err)
+	}
+	var gotUpDirect, gotUpExit bool
+	for _, raw := range cfgUpgraded["outbounds"].([]any) {
+		out := raw.(map[string]any)
+		switch out["tag"] {
+		case "direct":
+			assertSafeFreedomOutbound(t, out, "direct")
+			gotUpDirect = true
+		case "mesh-exit":
+			assertSafeFreedomOutbound(t, out, "mesh-exit")
+			gotUpExit = true
+		}
+	}
+	if !gotUpDirect || !gotUpExit {
+		t.Fatalf("upgraded revision missing safe freedom outbounds (direct=%v mesh-exit=%v)", gotUpDirect, gotUpExit)
+	}
 }
 
 func TestAuditAUD01RealXrayFreedomRuntimeSSRFBlocking(t *testing.T) {
