@@ -1034,6 +1034,9 @@ type ExitEndpointsProof struct {
 }
 
 type NodeStatus struct {
+	AgentSoftware      SoftwareVersion     `json:"agent_software,omitzero"`
+	AgentBinaryChanged bool                `json:"agent_binary_changed,omitempty"`
+	RejectedDigestGen  uint64              `json:"rejected_digest_gen,omitempty"`
 	StaticPurgePending bool                `json:"static_purge_pending,omitempty"`
 	StaticSync         *StaticSyncProof    `json:"static_sync,omitempty"`
 	Software           SoftwareVersion     `json:"software,omitzero"`
@@ -1090,6 +1093,9 @@ type ClusterNodeRecord struct {
 	OfflineSince     time.Time         `json:"offline_since,omitempty"`
 	DrainingSince    time.Time         `json:"draining_since,omitempty"`
 	StateGen         uint64            `json:"state_gen"`
+	UnseenGen        uint64            `json:"unseen_gen,omitempty"`
+	UnseenHeartbeats uint8             `json:"unseen_heartbeats,omitempty"`
+	DigestFailures   uint8             `json:"digest_failures,omitempty"`
 	Status           NodeStatus        `json:"status"`
 	DesiredSpec      NodeSpec          `json:"desired_spec"`
 }

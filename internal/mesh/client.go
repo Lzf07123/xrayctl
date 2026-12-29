@@ -283,11 +283,14 @@ func TouchSyncTrigger(meshDir string, reason string) error {
 
 // NodeAgent runs a single heartbeat + spec-pull + auto-cert-renewal cycle.
 type NodeAgent struct {
-	MeshDir string
-	Dial    DialFunc
-	Now     func() time.Time
-	client  *ControlClient
-	id      AgentIdentity
+	Software          SoftwareVersion
+	BinaryChanged     bool
+	rejectedDigestGen uint64
+	MeshDir           string
+	Dial              DialFunc
+	Now               func() time.Time
+	client            *ControlClient
+	id                AgentIdentity
 }
 
 func NewNodeAgent(meshDir string, dial DialFunc) (*NodeAgent, error) {
@@ -325,6 +328,11 @@ func (a *NodeAgent) Step(ctx context.Context) (specChanged bool, renewed bool, e
 	status.NodeID = a.id.NodeID
 	status.NodeName = a.id.NodeName
 	status.Role = a.id.Role
+	// The reconciler writes Software. Only the running agent knows its own
+	// build and the result of checking the previous heartbeat response.
+	status.AgentSoftware = a.Software
+	status.AgentBinaryChanged = a.BinaryChanged
+	status.RejectedDigestGen = a.rejectedDigestGen
 	_, purgeErr := os.Lstat(filepath.Join(a.MeshDir, "static-purge.pending"))
 	status.StaticPurgePending = !os.IsNotExist(purgeErr)
 	if status.StaticPurgePending {
@@ -362,10 +370,14 @@ func (a *NodeAgent) Step(ctx context.Context) (specChanged bool, renewed bool, e
 		return false, false, err
 	}
 
+	a.rejectedDigestGen = 0
 	if resp.Spec.NodeID != a.id.NodeID || resp.Spec.ClusterID != a.id.ClusterID || resp.Spec.NodeName != a.id.NodeName {
 		return false, false, errors.New("心跳返回的节点目标身份不匹配")
 	}
 	if err := VerifyNodeSpecSignature(resp.Spec, a.id.CACertPEM, time.Now()); err != nil {
+		if errors.Is(err, ErrSpecDigestMismatch) {
+			a.rejectedDigestGen = resp.Spec.DesiredGen
+		}
 		return false, false, err
 	}
 	if prevSpec.NodeID == a.id.NodeID && prevSpec.ClusterID == a.id.ClusterID && prevSpec.NodeName == a.id.NodeName &&

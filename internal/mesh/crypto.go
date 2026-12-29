@@ -545,6 +545,8 @@ func SignNodeSpec(spec *NodeSpec, serverCertPEM, serverKeyPEM string) error {
 	return nil
 }
 
+var ErrSpecDigestMismatch = errors.New("NodeSpec 内容摘要与 desired_hash 不一致")
+
 // VerifyNodeSpecSignature rejects legacy TLS-only keys, including old agent copies.
 func VerifyNodeSpecSignature(spec NodeSpec, caCertPEM string, now time.Time) error {
 	return verifyNodeSpecSignature(spec, caCertPEM, now, false)
@@ -558,7 +560,7 @@ func verifyNodeSpecSignature(spec NodeSpec, caCertPEM string, now time.Time, mig
 		return errors.New("NodeSpec 缺少控制面签名")
 	}
 	if spec.DesiredHash == "" || spec.DesiredHash != spec.ComputeHash() {
-		return errors.New("NodeSpec 内容摘要与 desired_hash 不一致")
+		return ErrSpecDigestMismatch
 	}
 	if strings.TrimSpace(caCertPEM) == "" {
 		return errors.New("缺少根信任 CA 证书")

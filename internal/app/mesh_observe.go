@@ -20,6 +20,20 @@ type clusterAlert struct {
 	Message  string `json:"message"`
 }
 
+const agentUpgradeHint = "请核对控制机和成员的 CLI 版本，升级后逐台重启 xrayctl-mesh.service"
+
+func agentWarning(code string) string {
+	switch code {
+	case "agent_version_mismatch":
+		return "运行中的 Agent 与已安装的 CLI 不一致，" + agentUpgradeHint
+	case "spec_digest_mismatch":
+		return "Agent 连续报告 NodeSpec 摘要校验失败，可能存在升级兼容性问题，" + agentUpgradeHint
+	case "spec_not_acknowledged":
+		return "多次心跳仍未确认新目标，请在成员机用 mesh events 检查 NodeSpec 摘要错误，核对 Agent 升级兼容性"
+	}
+	return ""
+}
+
 type clusterView struct {
 	mesh.RolloutSummary
 	RouteReport       mesh.ClusterRouteReport
@@ -79,6 +93,8 @@ func (rt meshRuntime) observeCluster() (clusterView, error) {
 	for i, rec := range records {
 		if rec.NodeID == trust.NodeID {
 			hasControl = true
+			// The controller does not send a heartbeat to itself.
+			rt.systemd.localVersions(&records[i].Status, rt.systemd.inspectUnit(meshAgentUnit).mainPID)
 		}
 		if seen[rec.NodeName] || !mesh.ValidNodeRole(rec.Role) {
 			return clusterView{}, errors.New("节点重名或角色无效，无法汇总集群状态")
@@ -237,6 +253,13 @@ func (v *clusterView) collectAlerts(meta map[string]mesh.SubPushMeta, metaErr er
 		v.alerts = append(v.alerts, clusterAlert{"warning", "remote_retirement_pending", r.Subscription, "旧订阅目标待确认，请核对 mesh sub status"})
 	}
 	for _, n := range v.Nodes {
+		if n.AgentMismatch && n.Phase != mesh.PhaseOffline {
+			v.alerts = append(v.alerts, clusterAlert{"warning", "agent_version_mismatch", n.NodeName, agentWarning("agent_version_mismatch")})
+		}
+		if n.TargetWarning != "" {
+			v.alerts = append(v.alerts, clusterAlert{"warning", n.TargetWarning, n.NodeName,
+				fmt.Sprintf("%s (desired=%d seen=%d applied=%d)", agentWarning(n.TargetWarning), n.DesiredGen, n.SeenGen, n.AppliedGen)})
+		}
 		if n.StaticPurgePending {
 			v.alerts = append(v.alerts, clusterAlert{"critical", "static_purge_pending", n.NodeName, "静态凭据磁盘清理尚未完成，请检查到期检查服务与协调日志"})
 		}
@@ -421,24 +444,32 @@ func knownVersion(value string) string {
 }
 
 func (v clusterView) writeVersions(out io.Writer, jsonOut bool) error {
-	type group struct {
+	type pair struct {
 		mesh.SoftwareVersion
+		Agent    mesh.SoftwareVersion `json:"agent"`
+		Mismatch bool                 `json:"agent_mismatch"`
+	}
+	type group struct {
+		pair
 		Count   int      `json:"count"`
 		Nodes   []string `json:"nodes"`
 		Offline []string `json:"offline,omitempty"`
 	}
 	// Nodes arrive in name order. Preserve it within and between groups.
-	index := map[mesh.SoftwareVersion]int{}
+	index := map[pair]int{}
 	groups := []group{}
 	for _, node := range v.Nodes {
-		ver := node.Software
+		ver := pair{node.Software, node.AgentSoftware, node.AgentMismatch}
 		ver.Version, ver.CoreVersion = knownVersion(ver.Version), knownVersion(ver.CoreVersion)
 		ver.BuildNumber, ver.GitCommit = knownVersion(ver.BuildNumber), knownVersion(ver.GitCommit)
+		ver.Agent.Version = knownVersion(ver.Agent.Version)
+		ver.Agent.CoreVersion = knownVersion(ver.Agent.CoreVersion)
+		ver.Agent.BuildNumber, ver.Agent.GitCommit = knownVersion(ver.Agent.BuildNumber), knownVersion(ver.Agent.GitCommit)
 		i, found := index[ver]
 		if !found {
 			i = len(groups)
 			index[ver] = i
-			groups = append(groups, group{SoftwareVersion: ver})
+			groups = append(groups, group{pair: ver})
 		}
 		g := &groups[i]
 		g.Count++
@@ -453,9 +484,13 @@ func (v clusterView) writeVersions(out io.Writer, jsonOut bool) error {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "全网版本 · %d 个节点 · %d 组 · 离线节点显示最后上报值\n", v.TotalNodes, len(groups))
-	fmt.Fprintln(&b, "CLI        BUILD     COMMIT        XRAY        COUNT  NODES")
+	fmt.Fprintln(&b, "CLI        BUILD     COMMIT        AGENT      BUILD     COMMIT        XRAY        COUNT  NODES")
 	for _, g := range groups {
-		fmt.Fprintf(&b, "%-10s %-9s %-13s %-11s %-6d %s", g.Version, g.BuildNumber, shortHash(g.GitCommit), g.CoreVersion, g.Count, strings.Join(g.Nodes, ", "))
+		fmt.Fprintf(&b, "%-10s %-9s %-13s %-10s %-9s %-13s %-11s %-6d %s", g.Version, g.BuildNumber, shortHash(g.GitCommit),
+			g.Agent.Version, g.Agent.BuildNumber, shortHash(g.Agent.GitCommit), g.CoreVersion, g.Count, strings.Join(g.Nodes, ", "))
+		if g.Mismatch {
+			fmt.Fprint(&b, "  Agent 与 CLI 不一致")
+		}
 		if len(g.Offline) > 0 {
 			fmt.Fprintf(&b, "  离线 %s", strings.Join(g.Offline, ", "))
 		}

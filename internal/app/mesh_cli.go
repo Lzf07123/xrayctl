@@ -44,7 +44,7 @@ const meshHelp = `xrayctl mesh · 集群自动发现、协议编排与声明式�
   mesh rollout status [--json]
   mesh routes [--issues | --unhealthy] [--node 编号] [--exit 目标] [--protocol 协议] [--source 来源] [--subscription 订阅名] [--json]
   mesh explain (--subscription 订阅名 | --route 线路ID) [--json]
-  mesh versions [--json]                       全网 CLI、构建与已部署核心版本分布
+  mesh versions [--json]                       全网 CLI、运行中 Agent 与已部署核心版本分布
   mesh alerts [--json]                         列出当前故障，有告警时返回非零
   mesh metrics [--listen 127.0.0.1:9108]       输出 Prometheus 指标，可选回环 /metrics
   mesh nodes [--json]
@@ -2198,6 +2198,12 @@ func writeRolloutText(out io.Writer, s mesh.RolloutSummary) error {
 		if n.Issue != "" {
 			extra = " · " + n.Issue
 		}
+		if n.AgentMismatch && n.Phase != mesh.PhaseOffline {
+			extra += " · Agent 与 CLI 不一致"
+		}
+		if n.TargetWarning != "" {
+			extra += fmt.Sprintf(" · seen=%d · %s", n.SeenGen, agentWarning(n.TargetWarning))
+		}
 		if n.StaticAssigned > 0 {
 			extra += fmt.Sprintf(" · 集群静态上游 %d/%d", n.StaticReady, n.StaticAssigned)
 		}
@@ -2326,8 +2332,15 @@ func (rt meshRuntime) cmdNodeDescribe(opts meshCLIOptions) error {
 			routeCov = &cov
 		}
 	}
+	if rec.IsControlPlane {
+		rt.systemd.localVersions(&rec.Status, rt.systemd.inspectUnit(meshAgentUnit).mainPID)
+	}
 	// Build sanitized projection (never emit exit credentials, secrets, or raw ANSI escapes!).
 	view := object{
+		"software":         rec.Status.Software.Validated(),
+		"agent_software":   rec.Status.AgentSoftware.Validated(),
+		"agent_mismatch":   rec.Status.AgentMismatch(),
+		"target_warning":   rec.TargetWarning(),
 		"node_id":          rec.NodeID,
 		"node_name":        mesh.StripControlChars(rec.NodeName),
 		"region":           mesh.StripControlChars(rec.Region),
@@ -2364,7 +2377,15 @@ func (rt meshRuntime) cmdNodeDescribe(opts meshCLIOptions) error {
 		mesh.StripControlChars(rec.NodeName), rec.NodeID, mesh.StripControlChars(formatHostOrDash(rec.Status.Host)), rec.Status.Port,
 		mesh.StripControlChars(rec.Region), mesh.StripControlChars(rec.Role), mesh.StripControlChars(string(rec.LeaseState)), phase)
 	fmt.Fprintf(&b, "版本 · desired=%d seen=%d applied=%d · 修订 %s · 上报线路 %d 条\n", rec.DesiredSpec.DesiredGen, rec.Status.SeenGen, rec.Status.AppliedGen, mesh.StripControlChars(rec.Status.ActiveRevision), len(rec.Status.PublishedRoutes))
-	b.WriteString("健康条件 (Conditions):\n")
+	cli, agent := rec.Status.Software.Validated(), rec.Status.AgentSoftware.Validated()
+	fmt.Fprintf(&b, "软件 · CLI %s build %s · Agent %s build %s\n", knownVersion(cli.Version), knownVersion(cli.BuildNumber), knownVersion(agent.Version), knownVersion(agent.BuildNumber))
+	if rec.Status.AgentMismatch() && phase != mesh.PhaseOffline {
+		fmt.Fprintln(&b, agentWarning("agent_version_mismatch"))
+	}
+	if warning := rec.TargetWarning(); warning != "" {
+		fmt.Fprintln(&b, agentWarning(warning))
+	}
+	b.WriteString("节点本地上报的健康条件 (Conditions)\n")
 	for _, c := range safeConds {
 		fmt.Fprintf(&b, "  [%s] %-22s (%s) %s\n", c.Status, c.Type, c.Reason, c.Message)
 	}
@@ -2824,7 +2845,11 @@ func (rt meshRuntime) cmdStatus(opts meshCLIOptions) error {
 	if id.IsControlPlane {
 		units = append(units, rt.systemd.inspectUnit(meshIssuerSocket))
 	}
+	rt.systemd.localVersions(&status, units[0].mainPID)
 	view := object{
+		"software":            status.Software,
+		"agent_software":      status.AgentSoftware,
+		"agent_mismatch":      status.AgentBinaryChanged,
 		"cluster_id":          id.ClusterID,
 		"node_id":             id.NodeID,
 		"node_name":           id.NodeName,
@@ -2858,6 +2883,9 @@ func (rt meshRuntime) cmdStatus(opts meshCLIOptions) error {
 	kind := "成员节点"
 	if id.IsControlPlane {
 		kind = "控制机"
+	}
+	if status.AgentBinaryChanged {
+		fmt.Fprintln(rt.stdout, agentWarning("agent_version_mismatch"))
 	}
 	_, err = fmt.Fprintf(rt.stdout, "集群 %s · %s %s (%s) · 公网 IP %s · 地区 %s · 角色 %s\nmTLS 证书到期 %s · 版本 applied=%d / desired=%d · 状态 %s · 协议冻结 %t · 低频轮巡 %t\n",
 		id.ClusterID, kind, id.NodeName, id.NodeID, formatHostOrDash(status.Host), status.Region, id.Role, certExp.UTC().Format(time.RFC3339), status.AppliedGen, spec.DesiredGen, status.SyncPhase, policy.FreezeProtocols, policy.RouteProbeEnabled)
@@ -3747,6 +3775,7 @@ func (rt meshRuntime) cmdRunAgent(opts meshCLIOptions) error {
 	}
 	defer agent.Close()
 
+	agent.Software = softwareVersion("").Validated()
 	interval := mesh.DefaultMaintenanceConfig().HeartbeatInterval.Duration
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -3788,6 +3817,7 @@ func (rt meshRuntime) cmdRunAgent(opts meshCLIOptions) error {
 	}
 	scheduleExpiry()
 	runAgentStep := func() {
+		_, agent.BinaryChanged = rt.systemd.agentBinary(os.Getpid())
 		changed, renewed, stepErr := agent.Step(ctx)
 		if stepErr == nil {
 			scheduleExpiry()

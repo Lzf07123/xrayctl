@@ -279,6 +279,56 @@ func ReadSecurityAuditEvents(meshDir string, limit int) ([]Event, error) {
 	return events, nil
 }
 
+// Count only accepted heartbeats against the same node target, never reads
+// of the rollout or changes to the global generation. Old agents cannot
+// report a digest rejection, so distinguish lack of receipt from rejection.
+const receiptThreshold = 3
+
+func (r *ClusterNodeRecord) trackTargetReceipt() {
+	gen := r.DesiredSpec.DesiredGen
+	if r.UnseenGen != gen || r.LeaseState != LeaseReady {
+		r.UnseenHeartbeats, r.DigestFailures = 0, 0
+	}
+	if r.IsControlPlane || r.Status.SeenGen >= gen || r.Status.AppliedGen >= gen {
+		r.UnseenGen, r.UnseenHeartbeats, r.DigestFailures = 0, 0, 0
+		return
+	}
+	r.UnseenGen = gen
+	// The first response may be the first delivery of this target.
+	if r.UnseenHeartbeats <= receiptThreshold {
+		r.UnseenHeartbeats++
+	}
+	if r.Status.RejectedDigestGen != gen {
+		r.DigestFailures = 0
+	} else if r.DigestFailures < receiptThreshold {
+		r.DigestFailures++
+	}
+}
+
+func (r ClusterNodeRecord) TargetWarning() string {
+	gen := r.DesiredSpec.DesiredGen
+	if r.IsControlPlane || r.LeaseState != LeaseReady || r.UnseenGen != gen ||
+		r.Status.SeenGen >= gen || r.Status.AppliedGen >= gen {
+		return ""
+	}
+	if r.DigestFailures >= receiptThreshold {
+		return "spec_digest_mismatch"
+	}
+	if r.UnseenHeartbeats > receiptThreshold {
+		return "spec_not_acknowledged"
+	}
+	return ""
+}
+
+func (s NodeStatus) AgentMismatch() bool {
+	cli, agent := s.Software.Validated(), s.AgentSoftware.Validated()
+	different := func(a, b string) bool {
+		return a != "" && b != "" && a != "unknown" && b != "unknown" && a != b
+	}
+	return s.AgentBinaryChanged || different(cli.Version, agent.Version) ||
+		different(cli.BuildNumber, agent.BuildNumber) || different(cli.GitCommit, agent.GitCommit)
+}
+
 // EvaluateNodePhase determines the canonical 6-state convergence phase from
 // lease state, desired vs applied generation/hash, and reported conditions.
 func EvaluateNodePhase(rec ClusterNodeRecord) SyncPhase {
@@ -542,6 +592,9 @@ type SubPushMeta struct {
 }
 
 type RolloutNodeRow struct {
+	AgentSoftware      SoftwareVersion `json:"agent_software,omitzero"`
+	AgentMismatch      bool            `json:"agent_mismatch,omitempty"`
+	TargetWarning      string          `json:"target_warning,omitempty"`
 	StaticPurgePending bool            `json:"static_purge_pending,omitempty"`
 	Software           SoftwareVersion `json:"software,omitzero"`
 	LastHeartbeat      time.Time       `json:"last_heartbeat,omitzero"`
@@ -687,6 +740,9 @@ func BuildRolloutSummaryWithOptions(compiled CompiledCluster, records []ClusterN
 			}
 		}
 		summary.Nodes = append(summary.Nodes, RolloutNodeRow{
+			AgentSoftware:      rec.Status.AgentSoftware.Validated(),
+			AgentMismatch:      rec.Status.AgentMismatch(),
+			TargetWarning:      rec.TargetWarning(),
 			Software:           rec.Status.Software.Validated(),
 			LastHeartbeat:      rec.LastHeartbeat,
 			UptimeSeconds:      rec.Status.UptimeSeconds,

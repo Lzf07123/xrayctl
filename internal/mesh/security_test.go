@@ -258,8 +258,9 @@ func TestSecurityCrossNodeRoutePoisoningAndFieldSanitization(t *testing.T) {
 		t.Fatal("software-only change affected routing")
 	}
 	st.Software = SoftwareVersion{Version: "v1.8\n", CoreVersion: "invalid", BuildNumber: "1\x1b[2J", GitCommit: strings.Repeat("x", 400)}
+	st.AgentSoftware = st.Software
 	st.UptimeSeconds = -1
-	if err := sanitizeWorkerHeartbeatStatus(twRec, &st); err != nil || st.Software != (SoftwareVersion{}) || st.UptimeSeconds != 0 {
+	if err := sanitizeWorkerHeartbeatStatus(twRec, &st); err != nil || st.Software != (SoftwareVersion{}) || st.AgentSoftware != (SoftwareVersion{}) || st.UptimeSeconds != 0 {
 		t.Fatal("untrusted version labels entered cluster state")
 	}
 

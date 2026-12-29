@@ -3,6 +3,7 @@ package mesh
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -23,6 +24,46 @@ func setupControlKeys(t *testing.T, dir string, ca ClusterCA) {
 	}
 	if _, err := InitControlKeys(dir, ca); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAgentReportsDigestRejectionWithoutAcceptingTarget(t *testing.T) {
+	id := AgentIdentity{ClusterID: "cluster", NodeID: "member", NodeName: "HK01"}
+	dir := t.TempDir()
+	old := NodeSpec{ClusterID: id.ClusterID, NodeID: id.NodeID, NodeName: id.NodeName, DesiredGen: 10}
+	if err := SaveAgentSpec(dir, old); err != nil {
+		t.Fatal(err)
+	}
+	target := old
+	target.DesiredGen = 183
+	target.Signature, target.SigningCertPEM = "invalid", "invalid"
+	target.DesiredHash = target.ComputeHash()
+	target.Region = "HK"
+	reports := make(chan NodeStatus, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req HeartbeatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		reports <- req.Status
+		writeJSON(w, http.StatusOK, HeartbeatResponse{Spec: target})
+	}))
+	defer srv.Close()
+	agent := NodeAgent{MeshDir: dir, id: id, client: &ControlClient{HTTPClient: srv.Client(), BaseURL: srv.URL},
+		Software: SoftwareVersion{Version: "v1.11.1", BuildNumber: "57"}, BinaryChanged: true}
+	for _, want := range []uint64{0, 183} {
+		if changed, _, err := agent.Step(context.Background()); changed || !errors.Is(err, ErrSpecDigestMismatch) {
+			t.Fatalf("invalid target was not rejected: %v", err)
+		}
+		report := <-reports
+		if report.AgentSoftware != agent.Software || !report.AgentBinaryChanged || report.RejectedDigestGen != want || report.SeenGen != 10 {
+			t.Fatal("heartbeat failed to separate agent build, rejection and last accepted target")
+		}
+	}
+	if got, err := LoadAgentSpecStrict(dir); err != nil || got.DesiredGen != 10 {
+		t.Fatal("digest rejection replaced last saved target")
 	}
 }
 
@@ -235,6 +276,35 @@ func TestControlPlaneEndToEndWithUnixIssuerAndLease(t *testing.T) {
 	// Spoofed NodeID heartbeat rejected (403).
 	if _, err := tw.client.Heartbeat(ctx, HeartbeatRequest{Status: NodeStatus{NodeID: jp.id}}); err == nil {
 		t.Fatal("spoofed NodeID heartbeat must fail")
+	}
+
+	// Reload the persisted form between empty heartbeats, like a concurrent
+	// controller sync. Neither receipt diagnostics nor [] vs nil affect routing.
+	empty := HeartbeatRequest{Status: NodeStatus{NodeID: tw.id, Host: "203.0.113.21", Port: 54433, SNI: "tw.example.com"}}
+	base := cpSrv.StateSnapshot()
+	baseNotify := notifications.Load()
+	gen := base.Nodes[tw.id].DesiredSpec.DesiredGen
+	for i, want := range []string{"", "", "", "spec_not_acknowledged", "spec_not_acknowledged", "spec_not_acknowledged", "spec_digest_mismatch", ""} {
+		if err := cpSrv.InitState(cpSrv.StateSnapshot()); err != nil {
+			t.Fatal(err)
+		}
+		if i >= 4 {
+			empty.Status.RejectedDigestGen = gen
+			empty.Status.AgentSoftware = SoftwareVersion{Version: "v1.11.1", BuildNumber: "57"}
+		}
+		if i == 7 {
+			empty.Status.SeenGen, empty.Status.RejectedDigestGen = gen, 0
+		}
+		if _, err := tw.client.Heartbeat(ctx, empty); err != nil {
+			t.Fatal(err)
+		}
+		got := cpSrv.StateSnapshot()
+		if got.SpecGen != base.SpecGen || got.Nodes[tw.id].StateGen != base.Nodes[tw.id].StateGen || notifications.Load() != baseNotify {
+			t.Fatalf("unchanged heartbeat %d triggered compilation or publication", i)
+		}
+		if warning := got.Nodes[tw.id].TargetWarning(); warning != want {
+			t.Fatalf("heartbeat %d: warning %q, want %q", i, warning, want)
+		}
 	}
 
 	// 3. Workers report verified exit endpoints & HK01 reports applied routes; verify Publish-After-Verify!

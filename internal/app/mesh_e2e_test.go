@@ -667,6 +667,63 @@ subscriptions:
 	}
 }
 
+func TestMeshAgentExecutableIdentity(t *testing.T) {
+	if _, err := os.Stat("/proc/self/exe"); err != nil {
+		t.Skip("requires procfs")
+	}
+	ms := meshSystemd{binPath: "/proc/self/exe", ctl: func(...string) (string, error) {
+		return fmt.Sprintf("ActiveState=active\nMainPID=%d\n", os.Getpid()), nil
+	}}
+	pid := ms.inspectUnit(meshAgentUnit).mainPID
+	if v, changed := ms.agentBinary(pid); changed || v.Version != cliVersion {
+		t.Fatal("matching agent and CLI were not identified")
+	}
+	ms.binPath = "/bin/sh"
+	if _, changed := ms.agentBinary(pid); !changed {
+		t.Fatal("replaced executable was not detected")
+	}
+	if v, changed := ms.agentBinary(0); changed || v.Version != "" {
+		t.Fatal("unknown PID must not imply a running version or mismatch")
+	}
+}
+
+func TestMeshAgentVersionsAndTargetWarnings(t *testing.T) {
+	rec := mesh.ClusterNodeRecord{
+		NodeName: "HK01", Role: mesh.RoleRelay, LeaseState: mesh.LeaseReady,
+		DesiredSpec: mesh.NodeSpec{DesiredGen: 183}, UnseenGen: 183, UnseenHeartbeats: 4, DigestFailures: 3,
+		Status: mesh.NodeStatus{
+			Software:      mesh.SoftwareVersion{Version: "v1.11.1", BuildNumber: "57"},
+			AgentSoftware: mesh.SoftwareVersion{Version: "v1.11", BuildNumber: "56"},
+			SeenGen:       10, AppliedGen: 10, SyncPhase: mesh.PhaseConverged,
+		},
+	}
+	other := rec
+	other.NodeName, other.DesiredSpec.DesiredGen = "HK02", 184
+	other.Status.AgentSoftware = mesh.SoftwareVersion{}
+	v := clusterView{RolloutSummary: mesh.BuildRolloutSummary(mesh.CompiledCluster{DesiredGen: 184}, []mesh.ClusterNodeRecord{rec, other}, nil)}
+	v.collectAlerts(nil, nil)
+	if len(v.alerts) != 2 || v.alerts[0].Target != "HK01" || v.alerts[0].Code != "agent_version_mismatch" ||
+		v.alerts[1].Target != "HK01" || v.alerts[1].Code != "spec_digest_mismatch" {
+		t.Fatalf("unexpected alerts for different agent builds and targets: %+v", v.alerts)
+	}
+	var buf bytes.Buffer
+	var out struct {
+		Versions []struct {
+			mesh.SoftwareVersion
+			Agent    mesh.SoftwareVersion
+			Mismatch bool `json:"agent_mismatch"`
+		}
+	}
+	if err := v.writeVersions(&buf, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(buf.Bytes(), &out); err != nil || len(out.Versions) != 2 ||
+		out.Versions[0].Version != "v1.11.1" || out.Versions[0].Agent.BuildNumber != "56" || !out.Versions[0].Mismatch ||
+		out.Versions[1].Agent.Version != "unknown" || out.Versions[1].Mismatch {
+		t.Fatalf("incorrect CLI and agent version groups: %s", buf.String())
+	}
+}
+
 func TestMeshSubscriptionSelectionAndObservation(t *testing.T) {
 	rt, _, _ := newMockMeshRuntime(t, "203.0.113.10", "HK")
 	file := filepath.Join(t.TempDir(), "cluster.yaml")

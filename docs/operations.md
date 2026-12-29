@@ -430,7 +430,9 @@ sudo /usr/local/bin/xrayctl uninstall --purge --apply
 
 发布保护遵循**撤权优先**原则：当节点临时离线、未收敛或确认故障导致可用线路跌破阈值时，`action: hold` 会保留远端上次已确认内容并将本地状态标记为 `Held`（本地快照仍正常更新）；一旦远端已推送内容中仍包含已吊销/踢出节点、角色降级节点、已撤权或轮换的集群静态上游，或被 `cluster.yaml` 移除授权的线路，系统会强制绕过暂缓立即推送并写入 `SubStoreGuardBypassedForRevocation` 审计事件与 `subscription_guard_bypassed` 告警。推送前 `Inspect` 若发现远端内容已偏离本地上次推送记录，也会自动记录 `SubStoreRemoteDriftDetected` 事件。
 
-`mesh versions --json` 按 CLI、构建编号、Git 提交和已部署的核心版本分组。版本来自最近的节点状态上报，离线节点单独标记，未上报的字段显示 `unknown`。本机 `version --json` 的 `core_version` 是内置核心版本。发布构建写入 `build_number` 和 `git_commit`，本地开发构建编号为 `dev`。
+`mesh versions --json` 按 CLI、运行中的 Agent 及已部署的核心版本分组。成员的 CLI 信息来自最近一次协调，`agent` 来自常驻进程心跳，两者分别列出版本、构建编号和 Git 提交。离线节点单独标记，旧 Agent 未上报的字段显示 `unknown`。出现 `agent_version_mismatch` 时，在对应节点运行 `mesh status` 核对进程，升级后重启 `xrayctl-mesh.service`。本机 `version --json` 的 `core_version` 是内置核心版本，本地开发构建编号为 `dev`。
+
+同一节点目标首次下发后，再连续三次心跳仍未确认，控制机会提示 `spec_not_acknowledged`。若成员连续三次明确上报该目标的摘要校验失败，则提示 `spec_digest_mismatch`。在成员机用 `mesh events --level error` 核对错误，并检查升级兼容性。目标变更或节点已确认时，旧告警自动清除。集群 gen 保持递增，未受影响的节点可以在较低代数收敛。
 
 `mesh alerts --json` 列出离线（附带受影响入口、线路和订阅汇总）、协调失败、降级、节点证书过期或 7 天内到期、确认故障线路（`route_unhealthy`）、多线路共享目标证书异常（`shared_target_certificate`）、订阅相对修订基准覆盖下降、订阅发布保护暂缓（`subscription_publish_held`）、撤权绕过保护（`subscription_guard_bypassed`）、非空订阅大幅缩减（`subscription_shrinkage`）、本地订阅快照偏离（`subscription_snapshot_drifted`）、订阅全部匹配线路确认故障、观测摘要不完整、订阅发布失败、空内容保护和发布元数据异常。有活动告警时退出码非零，正常等待收敛与未开启轮巡时的 `Unknown`/`Stale` 不触发误报。停用订阅不计入同步比例。
 

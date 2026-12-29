@@ -1931,6 +1931,7 @@ func sanitizeWorkerHeartbeatStatus(rec ClusterNodeRecord, status *NodeStatus) er
 		return errors.New("静态清理回执格式无效")
 	}
 	status.Software = status.Software.Validated()
+	status.AgentSoftware = status.AgentSoftware.Validated()
 	if status.UptimeSeconds < 0 || status.UptimeSeconds > 100*365*86400 {
 		status.UptimeSeconds = 0
 	}
@@ -2189,13 +2190,12 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 
 	prevLease := rec.LeaseState
 	prevMetaChanged := nodeRoutingMetadataChanged(rec, req.Status)
-	prevPubJSON, _ := json.Marshal(rec.Status.PublishedRoutes)
-	nextPubJSON, _ := json.Marshal(req.Status.PublishedRoutes)
-	pubRoutesChanged := !bytes.Equal(prevPubJSON, nextPubJSON)
+	pubRoutesChanged := !slices.Equal(rec.Status.PublishedRoutes, req.Status.PublishedRoutes)
 
 	rec.LastHeartbeat = now
 	rec.MissedHeartbeats = 0
 	rec.Status = req.Status
+	rec.trackTargetReceipt()
 
 	var ev *Event
 	needRecompile := prevMetaChanged
@@ -2599,9 +2599,9 @@ func nodeRoutingMetadataChanged(rec ClusterNodeRecord, next NodeStatus) bool {
 	if !slices.Equal(rec.Tags, next.Tags) || !slices.Equal(prev.StaticUpstreams, next.StaticUpstreams) {
 		return true
 	}
-	prevEP, _ := json.Marshal(prev.ExitEndpoints)
-	nextEP, _ := json.Marshal(next.ExitEndpoints)
-	return !bytes.Equal(prevEP, nextEP)
+	// Persistence omits empty slices, while heartbeat validation allocates
+	// them. Both representations mean there are no advertised endpoints.
+	return !slices.Equal(prev.ExitEndpoints, next.ExitEndpoints)
 }
 
 func activeNodeIDSet(st ClusterState) map[string]bool {

@@ -238,6 +238,7 @@ var allMeshUnits = []string{
 }
 
 type meshUnitState struct {
+	mainPID        int
 	Name           string   `json:"name"`
 	Loaded         bool     `json:"loaded"`
 	Active         bool     `json:"active"`
@@ -349,7 +350,7 @@ func (m meshSystemd) inspectUnit(name string) meshUnitState {
 	if m.ctl == nil {
 		return st
 	}
-	out, err := m.ctl("show", "--property=LoadState,ActiveState,UnitFileState,FragmentPath,DropInPaths", name)
+	out, err := m.ctl("show", "--property=LoadState,ActiveState,UnitFileState,FragmentPath,DropInPaths,MainPID", name)
 	if err != nil {
 		return st
 	}
@@ -359,6 +360,8 @@ func (m meshSystemd) inspectUnit(name string) meshUnitState {
 			continue
 		}
 		switch k {
+		case "MainPID":
+			st.mainPID, _ = strconv.Atoi(v)
 		case "LoadState":
 			st.Loaded = v == "loaded"
 		case "ActiveState":
@@ -375,6 +378,29 @@ func (m meshSystemd) inspectUnit(name string) meshUnitState {
 		st.UnexpectedUnit = true
 	}
 	return st
+}
+
+// Compare executable identities, including an unlinked executable still
+// running after an RPM update. Never execute or parse a service's /proc image.
+func (m meshSystemd) agentBinary(pid int) (mesh.SoftwareVersion, bool) {
+	if pid <= 0 || m.binPath == "" {
+		return mesh.SoftwareVersion{}, false
+	}
+	running, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pid))
+	if err != nil {
+		return mesh.SoftwareVersion{}, false
+	}
+	installed, err := os.Stat(m.binPath)
+	changed := err == nil && !os.SameFile(running, installed)
+	if self, err := os.Stat("/proc/self/exe"); err == nil && os.SameFile(self, running) {
+		return softwareVersion("").Validated(), changed
+	}
+	return mesh.SoftwareVersion{}, changed
+}
+
+func (m meshSystemd) localVersions(status *mesh.NodeStatus, pid int) {
+	status.Software = softwareVersion(status.Software.CoreVersion).Validated()
+	status.AgentSoftware, status.AgentBinaryChanged = m.agentBinary(pid)
 }
 
 func (m meshSystemd) installUnits(isControlPlane bool) error {

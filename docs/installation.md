@@ -109,7 +109,7 @@ sudo /usr/local/bin/xrayctl status
 
 **已有 Mesh 集群先升级控制机，再逐台升级成员。** 从 v1.8.1 之前的版本升级时，在升级后的控制机执行 `sudo /usr/local/bin/xrayctl upstream sync --apply`。首次迁移会生成独立的 TLS 与配置签名密钥，重新签署节点目标，清除旧身份文件中的服务端私钥，并刷新签发器 Socket 和 Mesh 服务。控制面会短暂中断。请将 `mesh/control.keys.json` 连同根信任和 CA 文件一起安全备份，仅允许 root 访问。
 
-确认控制机恢复后，再逐台升级成员机并执行 `sudo systemctl restart xrayctl-mesh.service`。下一次心跳会更新配置签名。用 `xrayctl mesh versions` 和 `xrayctl mesh rollout status` 核对版本和同步状态。新版成员机拒绝旧版仅使用 TLS 证书的配置签名。未启用 Mesh 的单机无需执行这些步骤。
+在控制机升级后执行 `sudo systemctl restart xrayctl-mesh.service`。确认控制机恢复后，再逐台升级成员机并重启同一服务。仅替换磁盘上的 CLI 可能让旧 Agent 继续运行。用本机 `xrayctl mesh status` 检查进程是否仍使用旧文件，在控制机用 `xrayctl mesh versions` 和 `xrayctl mesh rollout status` 核对版本和同步状态。新版成员机拒绝旧版仅使用 TLS 证书的配置签名。未启用 Mesh 的单机无需执行这些步骤。
 
 使用 v1.9 的[集群静态上游](cluster-static.md)前，请确认控制机和入口运行的是新版 Mesh 服务。旧版升级的入口需执行 `mesh static key`，由控制机核对公钥并执行 `mesh static bind`。新版新入群的成员在注册时自动绑定。
 

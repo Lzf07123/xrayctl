@@ -508,6 +508,9 @@ func (d deployment) appendLocalMeshChecks(statePath string, r *diagnosis) error 
 		r.check("mesh_agent", ag.Active, "集群守护进程 "+meshAgentUnit, "查看 journalctl -u "+meshAgentUnit)
 		if !ag.Active {
 			meshErr = errors.Join(meshErr, errors.New("xrayctl-mesh.service 未运行"))
+		} else if _, changed := ms.agentBinary(ag.mainPID); changed {
+			r.check("mesh_agent_binary", false, "运行中的 Agent 与已安装的 CLI 不一致", agentUpgradeHint)
+			meshErr = errors.Join(meshErr, errors.New("Agent 可执行文件已更新，服务仍在使用旧文件"))
 		}
 		syncPathSt := ms.inspectUnit(meshSyncPath)
 		syncTimerSt := ms.inspectUnit(meshSyncTimer)
