@@ -142,7 +142,7 @@ func AggregateSubscription(csub CompiledSubscription, records []ClusterNodeRecor
 		if seenSemantic[semKey] {
 			continue
 		}
-		connKey := pr.ConnectionFingerprint()
+		connKey := pr.EntryNodeID + "|" + pr.ConnectionFingerprint()
 		if seenConn[connKey] {
 			continue
 		}
@@ -1081,7 +1081,7 @@ func (c *SubStoreClient) PushDetailed(ctx context.Context, backend SubStoreBacke
 		meta.MissingRoutes = slices.Clone(agg.MissingRoutes)
 		meta.EmptyGuarded = false
 	}
-	if len(agg.Routes) == 0 && agg.EmptyGuard {
+	if len(agg.Routes) == 0 && agg.EmptyGuard && !force {
 		err := fmt.Errorf("订阅 %s 聚合结果为 0 条有效线路，已触发 emptyGuard 拒绝清空远端 Sub-Store", agg.Name)
 		if meta != nil {
 			meta.EmptyGuarded = true

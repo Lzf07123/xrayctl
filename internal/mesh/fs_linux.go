@@ -74,6 +74,47 @@ func readFileSafe(path string, maxSize int64, requirePrivate bool) ([]byte, erro
 	return data, nil
 }
 
+func validateLockFile(f *os.File, lockPath string, mode os.FileMode) error {
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return fmt.Errorf("锁文件不是普通文件 %s", lockPath)
+	}
+	perm := info.Mode().Perm()
+	if perm&0002 != 0 {
+		return fmt.Errorf("锁文件 %s 禁止全局可写 (mode=%04o)", lockPath, perm)
+	}
+	if mode&0077 == 0 && perm&0077 != 0 {
+		return fmt.Errorf("锁文件 %s 权限过于宽松 (mode=%04o)，须为 0600 或更严", lockPath, perm)
+	}
+	if os.Geteuid() == 0 {
+		if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Uid != 0 {
+			if !isAllowedAgentLockOwner(lockPath, stat.Uid) {
+				return fmt.Errorf("锁文件 %s 必须归属 root (uid=%d)", lockPath, stat.Uid)
+			}
+		}
+	}
+	return nil
+}
+
+func isAllowedAgentLockOwner(lockPath string, uid uint32) bool {
+	if filepath.Base(filepath.Dir(lockPath)) != "agent" {
+		return false
+	}
+	base := filepath.Base(lockPath)
+	if base != "cluster_state.json.lock" && base != RouteObserveCacheFile+".lock" {
+		return false
+	}
+	u, err := user.Lookup(meshServiceUser)
+	if err != nil {
+		return false
+	}
+	meshUID, err := strconv.ParseUint(u.Uid, 10, 32)
+	if err != nil || meshUID == 0 {
+		return false
+	}
+	return uid == uint32(meshUID)
+}
+
 // LockFile acquires an exclusive cross-process advisory flock on lockPath.
 // The lock file is never unlinked so concurrent callers always synchronize on the same inode.
 func LockFile(lockPath string, mode os.FileMode) (func(), error) {
@@ -90,10 +131,9 @@ func LockFile(lockPath string, mode os.FileMode) (func(), error) {
 		}
 		return nil, err
 	}
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
+	if err := validateLockFile(f, lockPath, mode); err != nil {
 		_ = f.Close()
-		return nil, fmt.Errorf("锁文件不是普通文件 %s", lockPath)
+		return nil, err
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
 		_ = f.Close()
@@ -121,10 +161,9 @@ func TryLockFile(lockPath string, mode os.FileMode) (func(), error) {
 		}
 		return nil, err
 	}
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
+	if err := validateLockFile(f, lockPath, mode); err != nil {
 		_ = f.Close()
-		return nil, fmt.Errorf("锁文件不是普通文件 %s", lockPath)
+		return nil, err
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()

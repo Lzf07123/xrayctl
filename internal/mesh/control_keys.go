@@ -185,11 +185,38 @@ func (req targetRequest) validate(trust RootTrust, revoked []string, migrating b
 		}
 		prev := rec.DesiredSpec
 		if id == req.joiningID && !rec.IsControlPlane && prev.NodeID == "" {
+			if len(rec.Status.ExitEndpoints) > 0 {
+				return errors.New("入群节点尚未验证，禁止携带出口端点")
+			}
 			continue
 		}
 		if prev.ClusterID != st.ClusterID || prev.NodeID != id || prev.NodeName != rec.NodeName || prev.Role != rec.Role ||
 			prev.DesiredGen > st.SpecGen || verifyNodeSpecSignature(prev, trust.CACertPEM, now, migrating) != nil {
 			return errors.New("节点身份或角色缺少可信授权")
+		}
+		if (prev.Region != "" || len(prev.Tags) > 0) && rec.Region != prev.Region {
+			return errors.New("节点地区与已签名目标不一致")
+		}
+		if (len(prev.Tags) > 0 || prev.Region != "") && !slices.Equal(rec.Tags, prev.Tags) {
+			return errors.New("节点标签与已签名目标不一致")
+		}
+		if len(rec.Status.ExitEndpoints) > 0 {
+			if !CanProvideExit(rec.Role) {
+				return errors.New("非出口角色节点禁止携带出口端点")
+			}
+			for _, ep := range rec.Status.ExitEndpoints {
+				if err := ValidateExitEndpoint(ep, false); err != nil {
+					return errors.New("节点出口端点格式无效")
+				}
+				if rec.Status.Host != "" && ep.Host != rec.Status.Host {
+					return errors.New("节点出口端点主机与节点地址不一致")
+				}
+			}
+			if err := VerifyExitEndpointsProof(rec.Status.ExitEndpointsProof, trust.CACertPEM, st.ClusterID, id, rec.Status.Host, rec.Status.ExitEndpoints, id == trust.NodeID, now); err != nil {
+				if id != trust.NodeID || !controlPlaneEndpointsPreviouslySigned(st, trust, now, migrating, rec.Status.ExitEndpoints) {
+					return errors.New("节点出口端点缺少有效签名证明")
+				}
+			}
 		}
 		if id == trust.NodeID {
 			if err := prev.CheckGeneration(trust.AcceptedGen, trust.AcceptedHash); err != nil {
@@ -198,6 +225,42 @@ func (req targetRequest) validate(trust RootTrust, revoked []string, migrating b
 		}
 	}
 	return nil
+}
+
+// controlPlaneEndpointsPreviouslySigned checks whether every advertised
+// control-plane exit endpoint already exists verbatim inside a validly signed
+// DesiredSpec.Upstreams of another active cluster member (preserving seamless
+// pre-v1.11 upgrades without allowing unprivileged forgery).
+func controlPlaneEndpointsPreviouslySigned(st ClusterState, trust RootTrust, now time.Time, migrating bool, eps []ExitEndpoint) bool {
+	if len(eps) == 0 {
+		return true
+	}
+	var trusted []ExitEndpoint
+	for oid, orec := range st.Nodes {
+		if oid == trust.NodeID || orec.LeaseState == LeaseRemoved || orec.LeaseState == LeaseDraining {
+			continue
+		}
+		if _, deleted := st.DeletedNodeIDs[oid]; deleted {
+			continue
+		}
+		if orec.DesiredSpec.ClusterID != st.ClusterID || verifyNodeSpecSignature(orec.DesiredSpec, trust.CACertPEM, now, migrating) != nil {
+			continue
+		}
+		for _, up := range orec.DesiredSpec.Upstreams {
+			if up.PeerID == trust.NodeID {
+				trusted = append(trusted, up.Endpoint)
+			}
+		}
+	}
+	if len(trusted) == 0 {
+		return false
+	}
+	for _, ep := range eps {
+		if !slices.Contains(trusted, ep) {
+			return false
+		}
+	}
+	return true
 }
 
 // ValidateStoredTargets checks previous authorizations before recompilation.

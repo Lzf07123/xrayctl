@@ -317,3 +317,52 @@ func TestBatchedFirewallZoneQueries(t *testing.T) {
 	}
 	_ = f
 }
+
+func TestOfflineAllowsTCPPortChecksDefaultAndTargetZone(t *testing.T) {
+	allowPublic := true
+	allowWork := false
+	offline := firewallCmd(func(args ...string) (string, int, error) {
+		joined := strings.Join(args, " ")
+		switch joined {
+		case "--get-default-zone":
+			return "public", 0, nil
+		case "--zone=public --get-target", "--zone=work --get-target":
+			return "default", 0, nil
+		case "--zone=public --list-ports":
+			if allowPublic {
+				return "2222/tcp", 0, nil
+			}
+			return "", 0, nil
+		case "--zone=work --list-ports":
+			if allowWork {
+				return "2222/tcp", 0, nil
+			}
+			return "", 0, nil
+		default:
+			return "", 1, nil
+		}
+	})
+
+	// Default zone only: allowed.
+	if allowed, z, err := offlineAllowsTCPPort(offline, 2222); err != nil || !allowed || z != "public" {
+		t.Fatalf("default zone check: allowed=%v zone=%q err=%v", allowed, z, err)
+	}
+	// Target zone "work" lacks 2222/tcp: MUST be denied and identify "work".
+	if allowed, z, err := offlineAllowsTCPPort(offline, 2222, "work"); err != nil || allowed || z != "work" {
+		t.Fatalf("AUD-14 REGRESSION: expected work zone denial, got allowed=%v zone=%q err=%v", allowed, z, err)
+	}
+	// Both zones allow 2222/tcp: allowed.
+	allowWork = true
+	if allowed, z, err := offlineAllowsTCPPort(offline, 2222, "work"); err != nil || !allowed || z != "public" {
+		t.Fatalf("both zones allowed: allowed=%v zone=%q err=%v", allowed, z, err)
+	}
+	// Default zone disallows while target zone allows: MUST be denied and identify "public".
+	allowPublic = false
+	if allowed, z, err := offlineAllowsTCPPort(offline, 2222, "work"); err != nil || allowed || z != "public" {
+		t.Fatalf("default zone denial: allowed=%v zone=%q err=%v", allowed, z, err)
+	}
+	// Invalid target zone name rejected.
+	if _, _, err := offlineAllowsTCPPort(offline, 2222, "--reload"); err == nil {
+		t.Fatal("expected invalid target zone to return error")
+	}
+}

@@ -339,6 +339,11 @@ func (n node) pendingLinks() bool {
 			return true
 		}
 	}
+	for _, u := range n.RouteUUIDs {
+		if u == "" {
+			return true
+		}
+	}
 	return false
 }
 

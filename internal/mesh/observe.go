@@ -2,16 +2,24 @@ package mesh
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	SecurityAuditFile      = "security-audit.jsonl"
+	MaxSecurityAuditEvents = 1000
 )
 
 var (
@@ -200,6 +208,75 @@ func readEventsFromReader(r io.Reader) ([]Event, error) {
 		}
 	}
 	return events, scanner.Err()
+}
+
+// AppendSecurityAuditEvent appends a critical security audit event to the
+// root-only 0600 file <meshDir>/security-audit.jsonl so unprivileged
+// _xrayctl-mesh cannot truncate or forge security audit records.
+func AppendSecurityAuditEvent(meshDir string, ev Event, redactSecrets ...string) error {
+	if strings.TrimSpace(meshDir) == "" {
+		return errors.New("集群目录不能为空")
+	}
+	if ev.Timestamp.IsZero() {
+		ev.Timestamp = time.Now().UTC()
+	} else {
+		ev.Timestamp = ev.Timestamp.UTC()
+	}
+	if ev.Level == "" {
+		ev.Level = "warn"
+	}
+	ev.Type = StripControlChars(ev.Type)
+	ev.NodeID = StripControlChars(ev.NodeID)
+	ev.NodeName = StripControlChars(ev.NodeName)
+	ev.Subscription = StripControlChars(ev.Subscription)
+	ev.Reason = StripControlChars(ev.Reason)
+	ev.Message = SanitizeMessage(ev.Message, redactSecrets...)
+
+	unlock, err := LockFile(filepath.Join(meshDir, "security-audit.lock"), 0600)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	auditPath := filepath.Join(meshDir, SecurityAuditFile)
+	var events []Event
+	data, err := ReadPrivateFileSafe(auditPath, MaxMeshStateFileSize)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if len(data) > 0 {
+		events, _ = readEventsFromReader(bytes.NewReader(data))
+	}
+	events = append(events, ev)
+	if len(events) > MaxSecurityAuditEvents {
+		events = events[len(events)-MaxSecurityAuditEvents:]
+	}
+	return WriteFileAtomic(auditPath, encodeEventsJSONL(events), 0600)
+}
+
+// ReadSecurityAuditEvents reads critical security audit events from the
+// root-only 0600 <meshDir>/security-audit.jsonl file. When limit > 0, at most
+// the most recent limit events are returned.
+func ReadSecurityAuditEvents(meshDir string, limit int) ([]Event, error) {
+	if strings.TrimSpace(meshDir) == "" {
+		return nil, errors.New("集群目录不能为空")
+	}
+	auditPath := filepath.Join(meshDir, SecurityAuditFile)
+	data, err := ReadPrivateFileSafe(auditPath, MaxMeshStateFileSize)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	events, err := readEventsFromReader(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	if limit > 0 && len(events) > limit {
+		events = events[len(events)-limit:]
+	}
+	return events, nil
 }
 
 // EvaluateNodePhase determines the canonical 6-state convergence phase from
@@ -691,7 +768,10 @@ func BuildRolloutSummaryWithOptions(compiled CompiledCluster, records []ClusterN
 		row.RemoteEnabled = remoteRequired
 		targetMatches := meta.TargetID != "" && meta.LastPushedTargetID == meta.TargetID
 		revMatches := agg.SubRevision != "" && meta.SubRevision == agg.SubRevision && meta.LastPushedRev == agg.SubRevision
-		alreadyVerifiedCurrent := remoteRequired && hasMeta && revMatches && targetMatches && meta.State == SubStateVerified && !(agg.EmptyGuard && len(agg.Routes) == 0)
+		emptyClearedIntentionally := agg.EmptyGuard && len(agg.Routes) == 0 && meta.LastGuard != nil &&
+			meta.SubRevision == agg.SubRevision &&
+			(meta.LastGuard.Decision == GuardDecisionBypassRevocation || meta.LastGuard.Decision == GuardDecisionBypassForce)
+		alreadyVerifiedCurrent := remoteRequired && hasMeta && revMatches && targetMatches && meta.State == SubStateVerified && (!(agg.EmptyGuard && len(agg.Routes) == 0) || emptyClearedIntentionally)
 		if alreadyVerifiedCurrent && meta.LastGuard != nil && meta.SubRevision == agg.SubRevision &&
 			(meta.LastGuard.Decision == GuardDecisionBypassForce || meta.LastGuard.Decision == GuardDecisionBypassRevocation) {
 			row.GuardDecision = meta.LastGuard.Decision

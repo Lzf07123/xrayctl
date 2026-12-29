@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -76,6 +77,8 @@ func loadClusterRouteObservationReport(
 
 // evaluateClusterSubGuards evaluates v1.11 publish guards and local snapshot
 // sync status for all enabled subscriptions using the single canonical engine.
+// On unreadable security state (revoked.json / static-vault.json), every enabled
+// subscription fails closed as GuardDecisionHold instead of evaluating blind.
 func evaluateClusterSubGuards(
 	meshDir string,
 	spec mesh.ClusterSpec,
@@ -89,15 +92,69 @@ func evaluateClusterSubGuards(
 	force bool,
 	now time.Time,
 ) (guards map[string]mesh.SubGuardEvaluation, snapSynced map[string]bool, aggs map[string]mesh.AggregatedSubscription) {
+	guards, snapSynced, aggs, _ = evaluateClusterSubGuardsWithErr(meshDir, spec, st, records, revoked, compiled, meta, baselines, routeHealth, force, now)
+	return guards, snapSynced, aggs
+}
+
+// evaluateClusterSubGuardsWithErr evaluates v1.11 publish guards and propagates
+// any non-ErrNotExist error loading revoked.json or static cleanup status (AUD-13).
+func evaluateClusterSubGuardsWithErr(
+	meshDir string,
+	spec mesh.ClusterSpec,
+	st mesh.ClusterState,
+	records []mesh.ClusterNodeRecord,
+	revoked []string,
+	compiled mesh.CompiledCluster,
+	meta map[string]mesh.SubPushMeta,
+	baselines map[string]mesh.SubscriptionBaseline,
+	routeHealth map[mesh.SemanticRouteKey]mesh.RouteHealthState,
+	force bool,
+	now time.Time,
+) (guards map[string]mesh.SubGuardEvaluation, snapSynced map[string]bool, aggs map[string]mesh.AggregatedSubscription, err error) {
 	guards = make(map[string]mesh.SubGuardEvaluation, len(compiled.SubOrder))
 	snapSynced = make(map[string]bool, len(compiled.SubOrder))
 	aggs = make(map[string]mesh.AggregatedSubscription, len(compiled.SubOrder))
 
+	var secErr error
 	var revokedNodes []mesh.RevokedNode
-	if rs, err := mesh.LoadRevokedStore(filepath.Join(meshDir, "revoked.json")); err == nil {
+	if rs, rErr := mesh.LoadRevokedStore(filepath.Join(meshDir, "revoked.json")); rErr != nil {
+		if !errors.Is(rErr, os.ErrNotExist) {
+			secErr = errors.Join(secErr, fmt.Errorf("读取吊销列表失败：%w", rErr))
+		}
+	} else {
 		revokedNodes = rs.Revoked
 	}
-	staticCleanup, _ := mesh.StaticCleanupStatus(meshDir)
+	staticCleanup, scErr := mesh.StaticCleanupStatus(meshDir)
+	if scErr != nil && !errors.Is(scErr, os.ErrNotExist) {
+		secErr = errors.Join(secErr, fmt.Errorf("读取静态上游清理状态失败：%w", scErr))
+	}
+	if secErr != nil {
+		evalAt := now.UTC()
+		if evalAt.IsZero() {
+			evalAt = time.Now().UTC()
+		}
+		safeMsg := mesh.SanitizeMessage(fmt.Sprintf("安全状态不可读，已拒绝盲评发布保护：%v", secErr))
+		for _, name := range compiled.SubOrder {
+			csub := compiled.Subscriptions[name]
+			if !csub.Spec.IsEnabled() {
+				continue
+			}
+			eff := mesh.ResolvePublishGuard(compiled.SubStore, csub.Spec)
+			guards[name] = mesh.SubGuardEvaluation{
+				Configured:  eff.Configured,
+				Action:      eff.Action,
+				CountMode:   eff.CountMode,
+				MinRoutes:   eff.MinRoutes,
+				MinRatio:    eff.MinRatio,
+				Decision:    mesh.GuardDecisionHold,
+				Reason:      "security_state_unreadable",
+				Message:     safeMsg,
+				EvaluatedAt: evalAt,
+			}
+		}
+		return guards, snapSynced, aggs, secErr
+	}
+
 	specDigest := mesh.SpecDigest(spec)
 	var specPtr *mesh.ClusterSpec
 	if spec.Kind != "" {
@@ -109,8 +166,8 @@ func evaluateClusterSubGuards(
 		if !csub.Spec.IsEnabled() {
 			continue
 		}
-		agg, err := mesh.AggregateSubscription(csub, records)
-		if err != nil {
+		agg, aggErr := mesh.AggregateSubscription(csub, records)
+		if aggErr != nil {
 			continue
 		}
 		aggs[name] = agg
@@ -139,7 +196,7 @@ func evaluateClusterSubGuards(
 		})
 		guards[name] = eval
 	}
-	return guards, snapSynced, aggs
+	return guards, snapSynced, aggs, nil
 }
 
 func (rt meshRuntime) cmdSubDiff(opts meshCLIOptions, spec mesh.ClusterSpec) error {

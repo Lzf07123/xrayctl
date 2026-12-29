@@ -66,6 +66,7 @@ type node struct {
 	UnifiedNames  bool                    `json:",omitempty"`
 	Hy2           *hy2Listener            `json:",omitempty"`
 	Links         map[string]linkIdentity `json:",omitempty"`
+	RouteUUIDs    map[string]string       `json:",omitempty"`
 	Mesh          *meshNodeConfig         `json:",omitempty"`
 	// A verification client may dial an upstream directly, without the local entry.
 	remote *upstream
@@ -156,14 +157,54 @@ func (n *node) appendTags(values []string) {
 }
 
 func address(s string) (string, error) {
-	if ip, e := netip.ParseAddr(s); e == nil && ip.Is4() && ip.As4()[0] != 0 && ip.As4()[0] < 224 && ip.IsGlobalUnicast() && !ip.IsLoopback() {
+	if ip, e := netip.ParseAddr(s); e == nil && ip.Is4() && mesh.IsPublicMeshIPv4(ip) {
 		return ip.String(), nil
 	}
 	names, e := probe.Domains(s)
 	if e == nil && len(names) == 1 && names[0] == strings.ToLower(s) {
 		return names[0], nil
 	}
-	return "", errors.New("请用 --host 指定客户端连接的 IPv4 或域名，不含协议和端口")
+	return "", errors.New("请用 --host 指定客户端连接的公网 IPv4 或域名，不含协议和端口")
+}
+
+// freedomBlockedCIDRs blocks loopback, cloud IMDS, RFC1918 private, CGNAT,
+// link-local, multicast, unspecified, ULA, NAT64 well-known prefix, and
+// reserved ranges on general Xray freedom outbounds (AUD-01).
+// Note: "::ffff:0:0/96" is intentionally omitted because Xray-core's geodata
+// parser rejects IPv4-mapped CIDR literals (IPv4 CIDRs already match mapped v6).
+var freedomBlockedCIDRs = []string{
+	"0.0.0.0/8",
+	"10.0.0.0/8",
+	"100.64.0.0/10",
+	"127.0.0.0/8",
+	"169.254.0.0/16",
+	"172.16.0.0/12",
+	"192.0.0.0/24",
+	"192.168.0.0/16",
+	"198.18.0.0/15",
+	"224.0.0.0/3",
+	"::/128",
+	"::1/128",
+	"64:ff9b::/96",
+	"fc00::/7",
+	"fe80::/10",
+	"ff00::/8",
+}
+
+func safeFreedomOutbound(tag string) object {
+	out := object{
+		"protocol": "freedom",
+		"settings": object{
+			"finalRules": []object{
+				{"action": "block", "ip": slices.Clone(freedomBlockedCIDRs)},
+				{"action": "allow"},
+			},
+		},
+	}
+	if tag != "" {
+		out["tag"] = tag
+	}
+	return out
 }
 
 func newIdentity() (node, error) {
@@ -315,7 +356,7 @@ func (n node) render() (bundle, error) {
 	}
 	if len(n.Upstreams) == 0 && n.Hy2 == nil && n.Mesh == nil && !n.StaticBlocked {
 		users = []object{{"id": n.UUID, "flow": flow}}
-		outbounds = []object{{"protocol": "freedom"}}
+		outbounds = []object{safeFreedomOutbound("")}
 	} else {
 		// An unmatched user must never fall through to any authorized exit.
 		outbounds = []object{{"protocol": "blackhole"}}
@@ -347,7 +388,7 @@ func (n node) render() (bundle, error) {
 				addRoute(up, "exit-"+strconv.Itoa(i+1), up.outbound())
 			}
 			if n.directMode() != directOff {
-				addRoute(upstream{Name: directRoute}, "direct", object{"protocol": "freedom"})
+				addRoute(upstream{Name: directRoute}, "direct", safeFreedomOutbound(""))
 			}
 		}
 		if n.Mesh != nil {
@@ -381,7 +422,7 @@ func (n node) render() (bundle, error) {
 					hyUsers = append(hyUsers, object{"auth": n.Mesh.ExitHy2Auth, "email": mesh.ExitHy2UserEmail})
 					exitEmails = append(exitEmails, mesh.ExitHy2UserEmail)
 				}
-				outbounds = append(outbounds, object{"tag": "mesh-exit", "protocol": "freedom"})
+				outbounds = append(outbounds, safeFreedomOutbound("mesh-exit"))
 				rules = append(rules, object{"user": exitEmails, "outboundTag": "mesh-exit"})
 			}
 		}

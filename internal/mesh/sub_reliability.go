@@ -21,6 +21,12 @@ type SubPushedRouteRef struct {
 	StaticGrant uint64           `json:"static_grant,omitempty"`
 	StaticRef   string           `json:"static_ref,omitempty"`
 	PeerGen     uint64           `json:"peer_gen,omitempty"`
+	CredHash    string           `json:"credHash,omitempty"`
+}
+
+func routeCredHash(pr PublishedRoute) string {
+	sum := sha256.Sum256([]byte(pr.ConnectionFingerprint()))
+	return fmt.Sprintf("%x", sum[:8])
 }
 
 // EffectivePublishGuardConfig is the merged per-subscription publish guard
@@ -190,6 +196,7 @@ func BuildPushedRouteRefs(routes []PublishedRoute, records []ClusterNodeRecord) 
 			Key:         pr.SemanticKey(),
 			StaticGrant: pr.StaticGrant,
 			StaticRef:   pr.StaticRef,
+			CredHash:    routeCredHash(pr),
 		}
 		if pr.ExitKind == "mesh" {
 			ref.PeerGen = genByNodeID[pr.ExitKey]
@@ -206,7 +213,10 @@ func BuildPushedRouteRefs(routes []PublishedRoute, records []ClusterNodeRecord) 
 			}
 			return 1
 		}
-		return strings.Compare(a.StaticRef, b.StaticRef)
+		if c := strings.Compare(a.StaticRef, b.StaticRef); c != 0 {
+			return c
+		}
+		return strings.Compare(a.CredHash, b.CredHash)
 	})
 	return refs
 }
@@ -338,15 +348,32 @@ func EvaluateSubscriptionGuard(in SubGuardInput) SubGuardEvaluation {
 	}
 
 	// Decision matrix:
-	// 1. emptyGuard handles 0-route output independently.
+	// 1. When 0 routes remain under emptyGuard:
+	//    - Security revocation / explicit withdrawal MUST bypass emptyGuard so revoked
+	//      credentials are immediately purged from remote Sub-Store.
+	//    - Explicit --force bypasses emptyGuard so admins can intentionally clear remote.
+	//    - Otherwise emptyGuard blocks accidental empty wipe as before.
 	// 2. Security revocation / explicit withdrawal ALWAYS bypasses publishGuard hold.
 	// 3. Explicit --force bypasses publishGuard hold.
 	// 4. Configured threshold breach obeys action (hold | warn).
 	// 5. Unconfigured non-empty >= 50% shrinkage emits warn without holding.
 	if eval.OutputCount == 0 && in.Agg.EmptyGuard {
-		eval.Decision = GuardDecisionEmptyGuard
-		eval.Reason = "empty_guard"
-		eval.Message = fmt.Sprintf("订阅 %s 聚合结果为 0 条有效线路，受 emptyGuard 保护拒绝清空远端", in.Sub.Spec.Name)
+		switch {
+		case eval.RevocationDetected:
+			eval.Decision = GuardDecisionBypassRevocation
+			eval.Reason = "revocation_bypass_empty"
+			eval.Message = fmt.Sprintf("订阅 %s 聚合结果为 0 条有效线路，但检测到已撤权或撤回线路（%s），已绕过 emptyGuard 立即清空远端 Sub-Store 以摘除失效凭据",
+				in.Sub.Spec.Name, strings.Join(eval.RevocationReasons, ", "))
+		case in.Force:
+			eval.Decision = GuardDecisionBypassForce
+			eval.Reason = "force_bypass_empty"
+			eval.Message = fmt.Sprintf("订阅 %s 聚合结果为 0 条有效线路，已按管理员 --force 指令绕过 emptyGuard 清空远端 Sub-Store",
+				in.Sub.Spec.Name)
+		default:
+			eval.Decision = GuardDecisionEmptyGuard
+			eval.Reason = "empty_guard"
+			eval.Message = fmt.Sprintf("订阅 %s 聚合结果为 0 条有效线路，受 emptyGuard 保护拒绝清空远端", in.Sub.Spec.Name)
+		}
 		return eval
 	}
 
@@ -481,6 +508,10 @@ func detectRevocationsInPushed(in SubGuardInput) []string {
 	}
 
 	if len(in.Meta.LastPushedRoutes) > 0 {
+		currentCredByKey := make(map[SemanticRouteKey]string, len(in.Agg.Routes))
+		for _, pr := range in.Agg.Routes {
+			currentCredByKey[pr.SemanticKey()] = routeCredHash(pr)
+		}
 		idealSub := idealCompiled.Subscriptions[in.Sub.Spec.Name]
 		for _, ref := range in.Meta.LastPushedRoutes {
 			k := ref.Key
@@ -559,6 +590,12 @@ func detectRevocationsInPushed(in SubGuardInput) []string {
 				}
 				if !authorized {
 					addReason("spec_route_withdrawn")
+					continue
+				}
+			}
+			if ref.CredHash != "" {
+				if curHash, ok := currentCredByKey[k]; ok && curHash != ref.CredHash {
+					addReason("credential_rotated:" + k.String())
 				}
 			}
 		}

@@ -683,7 +683,11 @@ func TestDirectAlongsideRelay(t *testing.T) {
 			mixed := deployForTest(t, d, r)
 			direct := mixed.entry(directRoute)
 			up := mixed.entry(mixed.Upstreams[0].Name)
-			if mixed.id() != p.After.Revision || up.UUID == direct.UUID || !reflect.DeepEqual(checked, map[string]int{up.UUID: 1, direct.UUID: 1}) {
+			revisionOK := mixed.id() == p.After.Revision
+			if tt.mode == directSeparate {
+				revisionOK = p.After.Revision == ""
+			}
+			if !revisionOK || up.UUID == direct.UUID || !reflect.DeepEqual(checked, map[string]int{up.UUID: 1, direct.UUID: 1}) {
 				t.Fatal("expected two independently verified entries")
 			}
 			previousRelayName := "xrayctl-in-香港-01-out-" + mixed.Upstreams[0].Name
@@ -916,8 +920,9 @@ func TestDirectAlongsideRelay(t *testing.T) {
 					t.Fatal("removing default repurposed its UUID for direct access")
 				}
 				deployForTest(t, d, request{options: options{path: r.path}, noDirect: true})
-				if got := deployForTest(t, d, request{options: options{path: r.path}, allowDirect: true}); got.id() != renamed.id() {
-					t.Fatal("toggling direct access revived the removed default link")
+				got := deployForTest(t, d, request{options: options{path: r.path}, allowDirect: true})
+				if got.directMode() != directSeparate || got.entry(directRoute).UUID == base.UUID || got.entry(directRoute).UUID == renamed.entry(directRoute).UUID {
+					t.Fatal("toggling direct access must issue a fresh CSPRNG UUID without reviving removed links")
 				}
 			}
 			r = request{options: options{path: r.path}, edit: "upstream clear"}
@@ -925,8 +930,16 @@ func TestDirectAlongsideRelay(t *testing.T) {
 				t.Fatal("clear did not restore original standalone node")
 			}
 			r = request{options: options{path: r.path}, edit: "upstream add", upstreamName: tt.upstreamName, upstreamFile: file, allowDirect: true}
-			if got := deployForTest(t, d, r); got.id() != mixed.id() {
-				t.Fatal("setting both exits in one command changed identities")
+			got := deployForTest(t, d, r)
+			if got.directMode() != tt.mode || got.id() == mixed.id() {
+				t.Fatal("re-adding cleared standalone routes must rotate non-default CSPRNG UUIDs")
+			}
+			if tt.mode == directSeparate {
+				if got.entry(defaultRoute).UUID != base.UUID || got.entry(directRoute).UUID == mixed.entry(directRoute).UUID {
+					t.Fatal("expected default route to keep base UUID and directSeparate to rotate UUID")
+				}
+			} else if got.entry(directRoute).UUID != base.UUID || got.entry(tt.upstreamName).UUID == mixed.entry(tt.upstreamName).UUID {
+				t.Fatal("expected directOriginal to keep base UUID and re-added upstream to rotate UUID")
 			}
 		})
 	}

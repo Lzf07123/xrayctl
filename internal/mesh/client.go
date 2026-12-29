@@ -13,15 +13,18 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
 // ControlClient talks to the control plane over TLS 1.3 (either bootstrap CA-pin
 // or full mTLS) using a pluggable DialContext (direct loopback or Control-over-REALITY tunnel).
 type ControlClient struct {
-	HTTPClient *http.Client
-	BaseURL    string
-	caCertHash string
+	HTTPClient    *http.Client
+	BaseURL       string
+	caCertHash    string
+	clientCertPEM string
+	clientKeyPEM  string
 }
 
 type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -74,8 +77,10 @@ func NewMTLSClient(clientCertPEM, clientKeyPEM, caCertPEM string, dial DialFunc)
 		MaxIdleConns:          10,
 	}
 	return &ControlClient{
-		HTTPClient: &http.Client{Transport: tr, Timeout: 15 * time.Second, CheckRedirect: disableRedirects},
-		BaseURL:    fmt.Sprintf("https://%s:%d", ControlDomain, ControlVirtualPort),
+		HTTPClient:    &http.Client{Transport: tr, Timeout: 15 * time.Second, CheckRedirect: disableRedirects},
+		BaseURL:       fmt.Sprintf("https://%s:%d", ControlDomain, ControlVirtualPort),
+		clientCertPEM: clientCertPEM,
+		clientKeyPEM:  clientKeyPEM,
 	}, nil
 }
 
@@ -166,6 +171,20 @@ func (c *ControlClient) Bootstrap(ctx context.Context, req BootstrapRequest) (Bo
 }
 
 func (c *ControlClient) Heartbeat(ctx context.Context, req HeartbeatRequest) (HeartbeatResponse, error) {
+	if len(req.Status.ExitEndpoints) > 0 && req.Status.ExitEndpointsProof == nil &&
+		strings.TrimSpace(c.clientCertPEM) != "" && strings.TrimSpace(c.clientKeyPEM) != "" {
+		if cert, err := ParseCertPEM(c.clientCertPEM); err == nil {
+			if certNodeID, _, _, certClusterID, err := ExtractCertIdentity(cert); err == nil && certClusterID != "" && certNodeID != "" {
+				host := strings.TrimSpace(req.Status.Host)
+				if host == "" {
+					host = strings.TrimSpace(req.Status.ExitEndpoints[0].Host)
+				}
+				if proof, err := SignExitEndpointsProof(certClusterID, certNodeID, host, req.Status.ExitEndpoints, c.clientCertPEM, c.clientKeyPEM, time.Now().UTC()); err == nil {
+					req.Status.ExitEndpointsProof = proof
+				}
+			}
+		}
+	}
 	var resp HeartbeatResponse
 	err := c.doJSON(ctx, http.MethodPost, "/v1/heartbeat", req, &resp)
 	return resp, err

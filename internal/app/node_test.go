@@ -164,6 +164,12 @@ func TestUpstreamInput(t *testing.T) {
 		strings.Replace(link, hint, "unknown=true", 1),
 		strings.Replace(link, "sid=", "sid=00&sid=", 1), strings.Replace(link, "pbk=", "pbk=%0a", 1),
 		strings.Replace(link, n.UUID, "invalid", 1), strings.Replace(link, n.Host, "127.0.0.1", 1),
+		strings.Replace(link, n.Host, "10.0.0.1", 1), strings.Replace(link, n.Host, "172.16.0.1", 1),
+		strings.Replace(link, n.Host, "192.168.1.1", 1), strings.Replace(link, n.Host, "100.64.0.1", 1),
+		strings.Replace(link, n.Host, "169.254.169.254", 1), strings.Replace(link, n.Host, "198.18.0.1", 1),
+		strings.Replace(link, n.Host, "192.0.0.1", 1), strings.Replace(link, n.Host, "evil.localhost", 1),
+		strings.Replace(link, n.Host, "svc.internal", 1), strings.Replace(link, n.Host, "node.local", 1),
+		strings.Replace(link, n.Host, "1.0.0.127.in-addr.arpa", 1),
 	} {
 		if _, err := parseUpstream(invalid); err == nil || strings.Contains(err.Error(), n.UUID) {
 			t.Fatal("bad link accepted or disclosed in error")

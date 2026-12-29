@@ -95,7 +95,10 @@ func (rt meshRuntime) observeCluster() (clusterView, error) {
 	meta, metaErr := mesh.LoadCurrentSubPushMeta(dir, compiled)
 	view.subMeta, view.subMetaErr = meta, metaErr
 	routeRep, baselines := loadClusterRouteObservationReport(dir, trust.NodeID, spec, compiled, records, revoked, meta, nil, view.at)
-	guards, snapSynced, _ := evaluateClusterSubGuards(dir, spec, st, records, revoked, compiled, meta, baselines, buildRouteHealthMap(routeRep), false, view.at)
+	guards, snapSynced, _, guardErr := evaluateClusterSubGuardsWithErr(dir, spec, st, records, revoked, compiled, meta, baselines, buildRouteHealthMap(routeRep), false, view.at)
+	if guardErr != nil {
+		return clusterView{}, guardErr
+	}
 	view.RolloutSummary = mesh.BuildRolloutSummaryWithOptions(compiled, records, meta, mesh.RolloutSummaryOptions{
 		RemoteSubStoreRequired: mesh.IsRemoteSubStoreConfigured(dir, compiled.SubStore),
 		SubMetaErr:             metaErr,

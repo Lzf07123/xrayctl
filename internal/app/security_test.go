@@ -35,12 +35,12 @@ func TestSecurityFixMeshOwnershipSymlinkImmunity(t *testing.T) {
 	if err := os.Symlink(victim, filepath.Join(meshDir, "events.jsonl")); err != nil {
 		t.Fatal(err)
 	}
-	// safeChownChmodRegular must silently skip symlinks without touching victim's permissions.
-	if err := safeChownChmodRegular(filepath.Join(agentDir, "status.json"), os.Getuid(), os.Getgid(), 0600); err != nil {
-		t.Fatalf("safeChownChmodRegular on symlink returned unexpected error: %v", err)
+	// safeChownChmodRegular must return an error on symlinks (ELOOP) without touching victim's permissions.
+	if err := safeChownChmodRegular(filepath.Join(agentDir, "status.json"), os.Getuid(), os.Getgid(), 0600); err == nil {
+		t.Fatal("AUD-12 REGRESSION: safeChownChmodRegular silently ignored symlink on status.json")
 	}
-	if err := safeChownChmodRegular(filepath.Join(meshDir, "events.jsonl"), os.Getuid(), os.Getgid(), 0600); err != nil {
-		t.Fatalf("safeChownChmodRegular on events symlink returned unexpected error: %v", err)
+	if err := safeChownChmodRegular(filepath.Join(meshDir, "events.jsonl"), os.Getuid(), os.Getgid(), 0600); err == nil {
+		t.Fatal("AUD-12 REGRESSION: safeChownChmodRegular silently ignored symlink on events.jsonl")
 	}
 	info, err := os.Stat(victim)
 	if err != nil {

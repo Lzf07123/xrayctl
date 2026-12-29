@@ -1,11 +1,15 @@
 package mesh
 
 import (
+	"context"
 	"encoding/json"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -548,5 +552,318 @@ func TestCompareSubscriptionRemoteAllFormatsAndZeroSecretLeakage(t *testing.T) {
 				t.Fatalf("%s expected snapshot_drifted, got %+v", format, snapDiff)
 			}
 		})
+	}
+}
+
+func TestAuditAUD03ZeroRouteRevocationAndForceBypassEmptyGuard(t *testing.T) {
+	now := time.Now().UTC()
+	specYAML := `
+apiVersion: xrayctl/v1
+kind: ClusterSpec
+substore:
+  emptyGuard: true
+subscriptions:
+  - name: single-sub
+    format: uri
+    routes:
+      - kind: direct
+        entry:
+          nodes: [HK01]
+          protocol: vless
+`
+	spec, err := ParseClusterSpec([]byte(specYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hk := ClusterNodeRecord{
+		NodeID: "id-hk01", NodeName: "HK01", Region: "HK", Role: RoleEntry, LeaseState: LeaseReady,
+	}
+	rHK := makeGuardTestRoute(hk.NodeID, "HK01", "direct", DirectRoute, DirectRoute, ProtoVLESS, "direct", 0, "")
+	pushed1 := BuildPushedRouteRefs([]PublishedRoute{rHK}, []ClusterNodeRecord{hk})
+	meta := SubPushMeta{
+		Subscription:         "single-sub",
+		LastPushedRev:        "rev-1",
+		LastPushedTargetID:   "tgt-1",
+		LastPushedSpecDigest: SpecDigest(spec),
+		LastPushedRouteCount: 1,
+		LastPushedRoutes:     pushed1,
+		LastPushAt:           now.Add(-5 * time.Minute),
+	}
+	aggEmpty := AggregatedSubscription{
+		Name: "single-sub", Backend: "default", TargetKind: "sub", Format: "uri",
+		Enabled: true, EmptyGuard: true, Routes: nil, Content: nil,
+		SubRevision: ComputeSubContentRevision("uri", nil),
+	}
+
+	// 1. Accidental drop to 0 routes (node offline, NOT revoked, !force) -> MUST stay GuardDecisionEmptyGuard!
+	hkOff := hk
+	hkOff.LeaseState = LeaseOffline
+	stOff := ClusterState{ClusterID: "cid", SpecGen: 1, Nodes: map[string]ClusterNodeRecord{hk.NodeID: hkOff}}
+	compOff, err := CompileState(spec, stOff, nil, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evalAccidental := EvaluateSubscriptionGuard(SubGuardInput{
+		Spec: &spec, SpecDigest: SpecDigest(spec), State: stOff,
+		Compiled: compOff, Sub: compOff.Subscriptions["single-sub"], Agg: aggEmpty, Meta: meta, Now: now,
+	})
+	if evalAccidental.Decision != GuardDecisionEmptyGuard || evalAccidental.Reason != "empty_guard" || evalAccidental.RevocationDetected {
+		t.Fatalf("accidental 0-route drop must trigger empty_guard, got %+v", evalAccidental)
+	}
+
+	// 2. Revocation drops routes to 0 -> MUST bypass emptyGuard immediately (revocation_bypass_empty)!
+	stRev := ClusterState{ClusterID: "cid", SpecGen: 2, Nodes: map[string]ClusterNodeRecord{}}
+	revoked := []string{hk.NodeID}
+	compRev, err := CompileState(spec, stRev, revoked, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evalRev := EvaluateSubscriptionGuard(SubGuardInput{
+		Spec: &spec, SpecDigest: SpecDigest(spec), State: stRev, RevokedIDs: revoked,
+		Compiled: compRev, Sub: compRev.Subscriptions["single-sub"], Agg: aggEmpty, Meta: meta, Now: now,
+	})
+	if evalRev.Decision != GuardDecisionBypassRevocation || evalRev.Reason != "revocation_bypass_empty" || !evalRev.RevocationDetected {
+		t.Fatalf("0-route revocation MUST bypass emptyGuard with reason revocation_bypass_empty, got %+v", evalRev)
+	}
+	if !strings.Contains(evalRev.Message, "emptyGuard") {
+		t.Fatalf("expected descriptive emptyGuard bypass message, got %q", evalRev.Message)
+	}
+
+	// 3. Explicit --force on 0 routes -> MUST bypass emptyGuard (force_bypass_empty)!
+	evalForce := EvaluateSubscriptionGuard(SubGuardInput{
+		Spec: &spec, SpecDigest: SpecDigest(spec), State: stOff,
+		Compiled: compOff, Sub: compOff.Subscriptions["single-sub"], Agg: aggEmpty, Meta: meta, Force: true, Now: now,
+	})
+	if evalForce.Decision != GuardDecisionBypassForce || evalForce.Reason != "force_bypass_empty" {
+		t.Fatalf("0-route --force MUST bypass emptyGuard with reason force_bypass_empty, got %+v", evalForce)
+	}
+
+	// 4. PushDetailed with EmptyGuard=true and 0 routes:
+	//    - force=false rejects push and preserves remote content
+	//    - force=true clears remote Sub-Store content to ""
+	var mu sync.Mutex
+	remoteObj := map[string]any{
+		"name":    "single-sub",
+		"source":  "local",
+		"content": "vless://revoked-cred@203.0.113.10:54433#HK01\n",
+		"process": []any{},
+	}
+	patchCount := 0
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": remoteObj})
+		case http.MethodPatch:
+			var updated map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&updated); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			remoteObj = updated
+			patchCount++
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": updated})
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	client := &SubStoreClient{AllowInsecureForTest: true, HTTPClient: srv.Client()}
+	backend := SubStoreBackend{BackendURL: srv.URL, Timeout: Duration{Duration: 5 * time.Second}}
+	pushMeta := meta
+
+	if out, err := client.PushDetailed(context.Background(), backend, aggEmpty, &pushMeta, false); err == nil || out.Pushed || !pushMeta.EmptyGuarded {
+		t.Fatalf("PushDetailed(force=false) should block 0-route emptyGuard: out=%+v meta=%+v err=%v", out, pushMeta, err)
+	}
+	if patchCount != 0 {
+		t.Fatalf("PushDetailed(force=false) should not PATCH remote, got %d", patchCount)
+	}
+
+	out, err := client.PushDetailed(context.Background(), backend, aggEmpty, &pushMeta, true)
+	if err != nil || !out.Pushed || pushMeta.EmptyGuarded || pushMeta.State != SubStateVerified || pushMeta.LastPushedRouteCount != 0 {
+		t.Fatalf("PushDetailed(force=true) should clear remote on emptyGuard bypass: out=%+v meta=%+v err=%v", out, pushMeta, err)
+	}
+	if patchCount != 1 {
+		t.Fatalf("expected 1 PATCH to clear remote, got %d", patchCount)
+	}
+	mu.Lock()
+	gotContent, _ := remoteObj["content"].(string)
+	mu.Unlock()
+	if strings.TrimSpace(gotContent) != "" {
+		t.Fatalf("remote Sub-Store content was not cleared, still %q", gotContent)
+	}
+}
+
+func TestAuditAUD05PerNodeConnectionFingerprintDedup(t *testing.T) {
+	// Compromised node "0000-evil" sorts BEFORE honest node "ffff-honest" and
+	// advertises the exact same Host:Port:UUID:SNI:PublicKey:ShortID.
+	// Per-node ConnectionFingerprint scoping MUST keep BOTH routes so the
+	// compromised node can never silently suppress the honest node!
+	sharedHost := "203.0.113.88"
+	sharedUUID := "11111111-2222-4333-8444-555555555555"
+	evilRoute := PublishedRoute{
+		EntryNodeID: "0000-evil", EntryNodeName: "EV01", EntryRole: RoleEntry, EntryProtocol: ProtoVLESS,
+		ExitKind: "direct", ExitKey: DirectRoute, ExitProtocol: "direct", UpstreamName: DirectRoute,
+		DisplayName: "EV01-direct", Host: sharedHost, Port: 54433, SNI: "example.com",
+		UUID: sharedUUID, PublicKey: "pubA", ShortID: "aabbccdd",
+	}
+	honestRoute1 := PublishedRoute{
+		EntryNodeID: "ffff-honest", EntryNodeName: "HK01", EntryRole: RoleEntry, EntryProtocol: ProtoVLESS,
+		ExitKind: "direct", ExitKey: DirectRoute, ExitProtocol: "direct", UpstreamName: DirectRoute,
+		DisplayName: "HK01-direct", Host: sharedHost, Port: 54433, SNI: "example.com",
+		UUID: sharedUUID, PublicKey: "pubA", ShortID: "aabbccdd",
+	}
+	// Duplicate physical connection within the SAME honest node (different semantic key) MUST still dedup!
+	honestDupSameNode := PublishedRoute{
+		EntryNodeID: "ffff-honest", EntryNodeName: "HK01", EntryRole: RoleEntry, EntryProtocol: ProtoVLESS,
+		ExitKind: "mesh", ExitKey: "id-tw01", ExitNodeName: "TW01", ExitProtocol: ProtoVLESS, UpstreamName: "TW01",
+		DisplayName: "HK01-TW01", Host: sharedHost, Port: 54433, SNI: "example.com",
+		UUID: sharedUUID, PublicKey: "pubA", ShortID: "aabbccdd",
+	}
+
+	records := []ClusterNodeRecord{
+		{NodeID: "0000-evil", NodeName: "EV01", Role: RoleEntry, LeaseState: LeaseReady, Status: NodeStatus{PublishedRoutes: []PublishedRoute{evilRoute}}},
+		{NodeID: "ffff-honest", NodeName: "HK01", Role: RoleEntry, LeaseState: LeaseReady, Status: NodeStatus{PublishedRoutes: []PublishedRoute{honestRoute1, honestDupSameNode}}},
+	}
+	csub := CompiledSubscription{
+		Spec: SubscriptionSpec{Name: "sub-dedup", Format: "uri"},
+		DesiredRoutes: []DesiredRouteEntry{
+			{Key: evilRoute.SemanticKey(), Label: "EV01-direct"},
+			{Key: honestRoute1.SemanticKey(), Label: "HK01-direct"},
+			{Key: honestDupSameNode.SemanticKey(), Label: "HK01-TW01"},
+		},
+	}
+
+	agg, err := AggregateSubscription(csub, records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(agg.Routes) != 2 {
+		t.Fatalf("expected 2 routes (1 evil + 1 honest; same-node dup collapsed), got %d: %+v", len(agg.Routes), agg.Routes)
+	}
+	foundEvil, foundHonest := false, false
+	for _, r := range agg.Routes {
+		if r.EntryNodeID == "0000-evil" {
+			foundEvil = true
+		}
+		if r.EntryNodeID == "ffff-honest" {
+			foundHonest = true
+		}
+	}
+	if !foundEvil || !foundHonest {
+		t.Fatalf("honest node was suppressed by cross-node ConnectionFingerprint collision: %+v", agg.Routes)
+	}
+}
+
+func TestAuditAUD08CredentialRotationBypassesHoldAndNoSecretLeak(t *testing.T) {
+	now := time.Now().UTC()
+	specYAML := `
+apiVersion: xrayctl/v1
+kind: ClusterSpec
+subscriptions:
+  - name: rot-sub
+    format: uri
+    publishGuard:
+      minRoutes: 2
+      action: hold
+    routes:
+      - kind: direct
+        entry:
+          nodes: [HK01, SG01]
+          protocol: vless
+`
+	spec, err := ParseClusterSpec([]byte(specYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hk := ClusterNodeRecord{NodeID: "id-hk01", NodeName: "HK01", Region: "HK", Role: RoleEntry, LeaseState: LeaseReady}
+	sg := ClusterNodeRecord{NodeID: "id-sg01", NodeName: "SG01", Region: "SG", Role: RoleEntry, LeaseState: LeaseReady}
+
+	oldUUID := "11111111-1111-4111-8111-111111111111"
+	newUUID := "22222222-2222-4222-8222-222222222222"
+	rHK := makeGuardTestRoute(hk.NodeID, "HK01", "direct", DirectRoute, DirectRoute, ProtoVLESS, "direct", 0, "")
+	rHK.UUID = oldUUID
+	rSG := makeGuardTestRoute(sg.NodeID, "SG01", "direct", DirectRoute, DirectRoute, ProtoVLESS, "direct", 0, "")
+	rSG.Host = "203.0.113.11"
+	rSG.UUID = "33333333-3333-4333-8333-333333333333"
+
+	pushed := BuildPushedRouteRefs([]PublishedRoute{rHK, rSG}, []ClusterNodeRecord{hk, sg})
+	if len(pushed) != 2 || len(pushed[0].CredHash) != 16 || len(pushed[1].CredHash) != 16 {
+		t.Fatalf("expected 16-hex CredHash on all pushed refs, got %+v", pushed)
+	}
+	rawJSON, _ := json.Marshal(pushed)
+	for _, secret := range []string{oldUUID, rSG.UUID, rHK.Host, rSG.Host, rHK.PublicKey} {
+		if strings.Contains(string(rawJSON), secret) {
+			t.Fatalf("SubPushedRouteRef JSON leaked secret %q: %s", secret, string(rawJSON))
+		}
+	}
+
+	meta := SubPushMeta{
+		Subscription:         "rot-sub",
+		LastPushedRev:        "rev-2",
+		LastPushedTargetID:   "tgt-1",
+		LastPushedSpecDigest: SpecDigest(spec),
+		LastPushedRouteCount: 2,
+		LastPushedRoutes:     pushed,
+		LastPushAt:           now.Add(-5 * time.Minute),
+	}
+
+	// SG01 goes offline -> only 1/2 routes remain (< minRoutes 2).
+	sgOff := sg
+	sgOff.LeaseState = LeaseOffline
+	stOff := ClusterState{ClusterID: "cid", SpecGen: 1, Nodes: map[string]ClusterNodeRecord{hk.NodeID: hk, sg.NodeID: sgOff}}
+	compOff, err := CompileState(spec, stOff, nil, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Unchanged credentials on HK01 -> MUST HOLD!
+	aggSame := AggregatedSubscription{Name: "rot-sub", Format: "uri", Enabled: true, EmptyGuard: true, Routes: []PublishedRoute{rHK}}
+	evalHold := EvaluateSubscriptionGuard(SubGuardInput{
+		Spec: &spec, SpecDigest: SpecDigest(spec), State: stOff,
+		Compiled: compOff, Sub: compOff.Subscriptions["rot-sub"], Agg: aggSame, Meta: meta, Now: now,
+	})
+	if evalHold.Decision != GuardDecisionHold || evalHold.RevocationDetected {
+		t.Fatalf("unchanged credentials with offline peer should HOLD, got %+v", evalHold)
+	}
+
+	// 2. Rotated entry UUID on HK01 -> MUST detect credential_rotated and bypass Hold!
+	rHKRotated := rHK
+	rHKRotated.UUID = newUUID
+	aggRot := AggregatedSubscription{Name: "rot-sub", Format: "uri", Enabled: true, EmptyGuard: true, Routes: []PublishedRoute{rHKRotated}}
+	evalRot := EvaluateSubscriptionGuard(SubGuardInput{
+		Spec: &spec, SpecDigest: SpecDigest(spec), State: stOff,
+		Compiled: compOff, Sub: compOff.Subscriptions["rot-sub"], Agg: aggRot, Meta: meta, Now: now,
+	})
+	if evalRot.Decision != GuardDecisionBypassRevocation || !evalRot.RevocationDetected {
+		t.Fatalf("entry credential rotation MUST bypass Hold, got %+v", evalRot)
+	}
+	foundRotReason := false
+	for _, r := range evalRot.RevocationReasons {
+		if strings.HasPrefix(r, "credential_rotated:") {
+			foundRotReason = true
+			break
+		}
+	}
+	if !foundRotReason {
+		t.Fatalf("expected credential_rotated:<key> reason, got %+v", evalRot.RevocationReasons)
+	}
+
+	// 3. Legacy meta with empty CredHash does NOT false-trigger rotation bypass on offline drop.
+	legacyMeta := meta
+	legacyRefs := append([]SubPushedRouteRef(nil), pushed...)
+	for i := range legacyRefs {
+		legacyRefs[i].CredHash = ""
+	}
+	legacyMeta.LastPushedRoutes = legacyRefs
+	evalLegacy := EvaluateSubscriptionGuard(SubGuardInput{
+		Spec: &spec, SpecDigest: SpecDigest(spec), State: stOff,
+		Compiled: compOff, Sub: compOff.Subscriptions["rot-sub"], Agg: aggRot, Meta: legacyMeta, Now: now,
+	})
+	if evalLegacy.Decision != GuardDecisionHold || evalLegacy.RevocationDetected {
+		t.Fatalf("legacy ref with empty CredHash should still HOLD on offline drop, got %+v", evalLegacy)
 	}
 }

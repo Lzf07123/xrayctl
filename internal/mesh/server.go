@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -20,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 const (
@@ -194,6 +196,10 @@ func (r *RootIssuer) IssueBootstrap(_ context.Context, req IssuerBootstrapReques
 	if err != nil {
 		return IssuerBootstrapResult{}, err
 	}
+	csrReg, hasCSRReg, regErr := parseCSRRegion(req.CSRPEM)
+	if regErr != nil {
+		return IssuerBootstrapResult{}, regErr
+	}
 	if !NodeNamePattern.MatchString(req.AssignedName) {
 		return IssuerBootstrapResult{}, fmt.Errorf("无效的分配节点名称 %q", req.AssignedName)
 	}
@@ -246,6 +252,9 @@ func (r *RootIssuer) IssueBootstrap(_ context.Context, req IssuerBootstrapReques
 			if req.State.ClusterID != ca.ClusterID || member.NodeID != nodeID || member.NodeName != req.AssignedName ||
 				member.Role != role || member.LeaseState != LeaseReady || member.IsControlPlane || member.DesiredSpec.NodeID != "" {
 				return errors.New("待签发节点与入群授权不一致")
+			}
+			if hasCSRReg && NormalizeRegion(member.Region) != csrReg {
+				return errors.New("待签发节点地区与 CSR 声明不一致")
 			}
 			policy, err := LoadClusterSpecFile(filepath.Join(r.MeshDir, "cluster.yaml"))
 			if err != nil && !os.IsNotExist(err) {
@@ -322,7 +331,7 @@ func (r *RootIssuer) IssueRenew(_ context.Context, req IssuerRenewRequest) (Rene
 	}); err != nil {
 		return RenewResponse{}, fmt.Errorf("当前客户端证书未通过集群 CA 验证，%w", err)
 	}
-	curID, _, curName, curCluster, err := ExtractCertIdentity(curCert)
+	curID, curRole, curName, curCluster, err := ExtractCertIdentity(curCert)
 	if err != nil || curID != req.NodeID || curID != derivedID {
 		return RenewResponse{}, errors.New("当前客户端证书身份与续签请求不匹配")
 	}
@@ -331,6 +340,20 @@ func (r *RootIssuer) IssueRenew(_ context.Context, req IssuerRenewRequest) (Rene
 	}
 	if curName != "" && curName != req.NodeName {
 		return RenewResponse{}, errors.New("续签请求的节点名称与当前证书不一致")
+	}
+	trust, err := LoadRootTrust(r.MeshDir)
+	if err != nil || !trust.IsControlPlane || trust.ClusterID != ca.ClusterID {
+		return RenewResponse{}, errors.New("控制面根信任不可用或集群身份不匹配")
+	}
+	if req.NodeID != trust.NodeID && !ValidMemberRole(req.Role) {
+		return RenewResponse{}, errors.New("成员节点续签角色无效")
+	}
+	if pinned, ok := trust.MemberRoles[req.NodeID]; ok {
+		if req.Role != pinned {
+			return RenewResponse{}, errors.New("续签请求的节点角色与控制机授权不一致")
+		}
+	} else if curRole == "" || req.Role != curRole {
+		return RenewResponse{}, errors.New("续签请求的节点角色与当前证书不一致")
 	}
 	curPub, ok := curCert.PublicKey.(ed25519.PublicKey)
 	if !ok || !bytes.Equal(curPub, pub) {
@@ -688,6 +711,21 @@ type ControlPlaneServer struct {
 	limiter        bootstrapLimiter
 	hbLimiter      keyedLimiter
 	renewLimiter   keyedLimiter
+	obsEventMu     sync.Mutex
+	lastObsEventAt map[string]time.Time
+}
+
+func (s *ControlPlaneServer) allowObsEvent(nodeID string, now time.Time) bool {
+	s.obsEventMu.Lock()
+	defer s.obsEventMu.Unlock()
+	if s.lastObsEventAt == nil {
+		s.lastObsEventAt = make(map[string]time.Time)
+	}
+	if last, ok := s.lastObsEventAt[nodeID]; ok && now.Sub(last) < time.Minute {
+		return false
+	}
+	s.lastObsEventAt[nodeID] = now
+	return true
 }
 
 func diskFileChanged(prev, cur os.FileInfo) bool {
@@ -734,6 +772,9 @@ func newControlPlaneServer(meshDir string, issuer Issuer, remote *UnixSocketIssu
 			return nil, err
 		}
 		s.signingCertPEM, s.signingKeyPEM = keys.SpecCert, keys.SpecKey
+		if trust, tErr := LoadRootTrust(meshDir); tErr == nil {
+			s.signingCA = trust.CACertPEM
+		}
 	}
 	if err := s.ReloadFromDisk(); err != nil {
 		return nil, err
@@ -868,9 +909,19 @@ func (s *ControlPlaneServer) UpdateControlPlaneSelfStatus(selfNodeID string, sta
 	if status.UpdatedAt.IsZero() {
 		status.UpdatedAt = s.now()
 	}
+	if len(status.ExitEndpoints) > 0 && s.signingCertPEM != "" && s.signingKeyPEM != "" {
+		proof, pErr := SignExitEndpointsProof(s.state.ClusterID, selfNodeID, status.Host, status.ExitEndpoints, s.signingCertPEM, s.signingKeyPEM, s.now())
+		if pErr != nil {
+			return ClusterState{}, CompiledCluster{}, pErr
+		}
+		status.ExitEndpointsProof = proof
+	} else if len(status.ExitEndpoints) == 0 {
+		status.ExitEndpointsProof = nil
+	}
 	if nodeRoutingMetadataChanged(rec, status) {
 		rec.StateGen++
 	}
+	prevRegion, prevTags := rec.Region, slices.Clone(rec.Tags)
 	rec.Status = status
 	rec.LastHeartbeat = s.now()
 	rec.LeaseState = LeaseReady
@@ -891,6 +942,8 @@ func (s *ControlPlaneServer) UpdateControlPlaneSelfStatus(selfNodeID string, sta
 		} else {
 			compileErr = err
 		}
+	} else if (rec.Region != prevRegion || !slices.Equal(rec.Tags, prevTags)) && rec.DesiredSpec.NodeID != "" {
+		compileErr = s.ensureDefaultNodeSpecLocked(selfNodeID)
 	}
 	s.state.UpdatedAt = s.now()
 	if err := s.saveStateLockedNoFlock(); err != nil {
@@ -923,6 +976,16 @@ func (s *ControlPlaneServer) InitState(st ClusterState) error {
 		st.DeletedNodeIDs = map[string]time.Time{}
 	}
 	st.UpdatedAt = s.now()
+	if s.remoteSigner == nil && s.signingCertPEM != "" && s.signingKeyPEM != "" {
+		for id, rec := range st.Nodes {
+			if rec.IsControlPlane && len(rec.Status.ExitEndpoints) > 0 && rec.Status.ExitEndpointsProof == nil {
+				if proof, pErr := SignExitEndpointsProof(st.ClusterID, rec.NodeID, rec.Status.Host, rec.Status.ExitEndpoints, s.signingCertPEM, s.signingKeyPEM, st.UpdatedAt); pErr == nil {
+					rec.Status.ExitEndpointsProof = proof
+					st.Nodes[id] = rec
+				}
+			}
+		}
+	}
 	previous := s.state
 	s.state = st
 	if s.spec != nil {
@@ -1051,9 +1114,11 @@ func (s *ControlPlaneServer) SetNodeRole(nodeName, newRole string) error {
 	rec.Status.Role = newRole
 	if !CanProvideExit(newRole) {
 		rec.Status.ExitEndpoints = nil
+		rec.Status.ExitEndpointsProof = nil
 	}
 	if newRole == RoleNone {
 		rec.Status.ExitEndpoints = nil
+		rec.Status.ExitEndpointsProof = nil
 		rec.Status.PublishedRoutes = nil
 	}
 	rec.StateGen++
@@ -1097,12 +1162,16 @@ func (s *ControlPlaneServer) SetNodeRole(nodeName, newRole string) error {
 	compiledCopy := s.compiled
 	cb := s.OnStateChanged
 	s.mu.Unlock()
+	roleEv := Event{
+		Timestamp: s.now(), Level: "info", Type: "RoleChanged",
+		NodeID: rec.NodeID, NodeName: rec.NodeName,
+		Message: fmt.Sprintf("节点 %s (ip=%s) 角色从 %s 变更为 %s", rec.NodeName, rec.Status.Host, oldRole, newRole),
+	}
 	if s.Events != nil {
-		_ = s.Events.Append(Event{
-			Timestamp: s.now(), Level: "info", Type: "RoleChanged",
-			NodeID: rec.NodeID, NodeName: rec.NodeName,
-			Message: fmt.Sprintf("节点 %s (ip=%s) 角色从 %s 变更为 %s", rec.NodeName, rec.Status.Host, oldRole, newRole),
-		})
+		_ = s.Events.Append(roleEv)
+	}
+	if s.remoteSigner == nil && s.MeshDir != "" {
+		_ = AppendSecurityAuditEvent(s.MeshDir, roleEv)
 	}
 	if cb != nil {
 		cb(stateCopy, compiledCopy)
@@ -1179,6 +1248,7 @@ func (s *ControlPlaneServer) RevokeNode(nodeName, reason string) (ClusterNodeRec
 	target.LeaseState = LeaseRemoved
 	target.OfflineSince = now
 	target.Status.ExitEndpoints = nil
+	target.Status.ExitEndpointsProof = nil
 	target.Status.PublishedRoutes = nil
 	s.state.Nodes[target.NodeID] = target
 	var compileErr error
@@ -1211,12 +1281,16 @@ func (s *ControlPlaneServer) RevokeNode(nodeName, reason string) (ClusterNodeRec
 		return target, fmt.Errorf("吊销记录已提交但保存集群状态失败，%w", err)
 	}
 	_ = PruneRouteObservationCache(s.MeshDir, activeNodeIDSet(stateCopy))
+	revokeEv := Event{
+		Timestamp: now, Level: "warn", Type: "NodeRevoked",
+		NodeID: target.NodeID, NodeName: target.NodeName, Reason: reason,
+		Message: fmt.Sprintf("已吊销节点 %s (ip=%s, id=%s) 证书并从集群摘除", target.NodeName, target.Status.Host, target.NodeID),
+	}
 	if s.Events != nil {
-		_ = s.Events.Append(Event{
-			Timestamp: now, Level: "warn", Type: "NodeRevoked",
-			NodeID: target.NodeID, NodeName: target.NodeName, Reason: reason,
-			Message: fmt.Sprintf("已吊销节点 %s (ip=%s, id=%s) 证书并从集群摘除", target.NodeName, target.Status.Host, target.NodeID),
-		})
+		_ = s.Events.Append(revokeEv)
+	}
+	if s.remoteSigner == nil && s.MeshDir != "" {
+		_ = AppendSecurityAuditEvent(s.MeshDir, revokeEv)
 	}
 	if cb != nil {
 		cb(stateCopy, compiledCopy)
@@ -1303,12 +1377,16 @@ func (s *ControlPlaneServer) KickNode(nodeName, reason string) (ClusterNodeRecor
 		return target, fmt.Errorf("踢出与吊销已提交但保存集群状态失败，%w", err)
 	}
 	_ = PruneRouteObservationCache(s.MeshDir, activeNodeIDSet(stateCopy))
+	kickEv := Event{
+		Timestamp: now, Level: "warn", Type: "NodeKicked",
+		NodeID: target.NodeID, NodeName: target.NodeName, Reason: reason,
+		Message: fmt.Sprintf("已踢出节点 %s (ip=%s, id=%s)，证书已吊销并从集群移除", target.NodeName, target.Status.Host, target.NodeID),
+	}
 	if s.Events != nil {
-		_ = s.Events.Append(Event{
-			Timestamp: now, Level: "warn", Type: "NodeKicked",
-			NodeID: target.NodeID, NodeName: target.NodeName, Reason: reason,
-			Message: fmt.Sprintf("已踢出节点 %s (ip=%s, id=%s)，证书已吊销并从集群移除", target.NodeName, target.Status.Host, target.NodeID),
-		})
+		_ = s.Events.Append(kickEv)
+	}
+	if s.remoteSigner == nil && s.MeshDir != "" {
+		_ = AppendSecurityAuditEvent(s.MeshDir, kickEv)
 	}
 	if cb != nil {
 		cb(stateCopy, compiledCopy)
@@ -1577,6 +1655,13 @@ func (s *ControlPlaneServer) handleBootstrap(w http.ResponseWriter, r *http.Requ
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if csrReg, hasCSRReg, regErr := parseCSRRegion(req.CSRPEM); regErr != nil {
+		writeJSONError(w, http.StatusBadRequest, regErr.Error())
+		return
+	} else if hasCSRReg && NormalizeRegion(req.Region) != csrReg {
+		writeJSONError(w, http.StatusBadRequest, "请求地区与 CSR 声明不一致")
+		return
+	}
 	if req.Host != "" {
 		if err := ValidateHostForMesh(req.Host, false); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "节点地址无效: "+err.Error())
@@ -1821,6 +1906,26 @@ func (s *ControlPlaneServer) authenticateMTLS(r *http.Request) (nodeID string, l
 	return id, leaf, 0, ""
 }
 
+func validPublishedPublicKey(s string) bool {
+	if len(s) < 32 || len(s) > 64 {
+		return false
+	}
+	if strings.IndexFunc(s, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) >= 0 {
+		return false
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.RawURLEncoding,
+		base64.URLEncoding,
+		base64.RawStdEncoding,
+		base64.StdEncoding,
+	} {
+		if raw, err := enc.DecodeString(s); err == nil && len(raw) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func sanitizeWorkerHeartbeatStatus(rec ClusterNodeRecord, status *NodeStatus) error {
 	if p := status.StaticSync; p != nil && (len(p.PublicKey) != ed25519.PublicKeySize || len(p.Signature) != ed25519.SignatureSize) {
 		return errors.New("静态清理回执格式无效")
@@ -1878,7 +1983,7 @@ func sanitizeWorkerHeartbeatStatus(rec ClusterNodeRecord, status *NodeStatus) er
 		}
 	}
 
-	// Strictly validate ExitEndpoints (reject loopback/private/metadata SSRF & malformed configs).
+	// Strictly validate ExitEndpoints (reject loopback/private/metadata SSRF, third-party IPs & malformed configs).
 	if len(status.ExitEndpoints) > 8 {
 		status.ExitEndpoints = status.ExitEndpoints[:8]
 	}
@@ -1890,9 +1995,15 @@ func sanitizeWorkerHeartbeatStatus(rec ClusterNodeRecord, status *NodeStatus) er
 		if err := ValidateExitEndpoint(ep, false); err != nil {
 			return fmt.Errorf("心跳上报的 ExitEndpoint 无效: %w", err)
 		}
+		if status.Host != "" && ep.Host != status.Host {
+			return errors.New("拒绝上报与本节点地址不匹配的 ExitEndpoint Host")
+		}
 		validEPs = append(validEPs, ep)
 	}
 	status.ExitEndpoints = validEPs
+	if len(validEPs) == 0 {
+		status.ExitEndpointsProof = nil
+	}
 
 	// Strictly bind PublishedRoutes to the authenticated node (prevent cross-node subscription poisoning).
 	if rec.Role == RoleNone {
@@ -1924,6 +2035,27 @@ func sanitizeWorkerHeartbeatStatus(rec ClusterNodeRecord, status *NodeStatus) er
 			if status.Host != "" && pr.Host != status.Host {
 				return errors.New("拒绝上报与本节点地址不匹配的 PublishedRoute Host")
 			}
+			if pr.SNI != "" && ValidateHostForMesh(pr.SNI, false) != nil {
+				continue
+			}
+			switch pr.EntryProtocol {
+			case ProtoVLESS:
+				if !meshUUIDPattern.MatchString(pr.UUID) ||
+					!validPublishedPublicKey(pr.PublicKey) ||
+					!meshShortIDPat.MatchString(pr.ShortID) || len(pr.ShortID)%2 != 0 {
+					continue
+				}
+			case ProtoHy2:
+				if strings.TrimSpace(pr.Auth) == "" || len(pr.Auth) > 1024 || strings.IndexFunc(pr.Auth, unicode.IsControl) >= 0 {
+					continue
+				}
+				if pr.Pin != "" {
+					cleanPin := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(pr.Pin), ":", ""))
+					if !meshHex64Pattern.MatchString(cleanPin) {
+						continue
+					}
+				}
+			}
 			pr.EntryNodeID = rec.NodeID
 			pr.EntryNodeName = rec.NodeName
 			pr.EntryRole = rec.Role
@@ -1932,7 +2064,13 @@ func sanitizeWorkerHeartbeatStatus(rec ClusterNodeRecord, status *NodeStatus) er
 				pr.DisplayName = pr.DisplayName[:128]
 			}
 			pr.UpstreamName = StripControlChars(pr.UpstreamName)
+			if len(pr.UpstreamName) > 128 {
+				pr.UpstreamName = pr.UpstreamName[:128]
+			}
 			pr.ExitNodeName = StripControlChars(pr.ExitNodeName)
+			if len(pr.ExitNodeName) > 128 {
+				pr.ExitNodeName = pr.ExitNodeName[:128]
+			}
 			validRoutes = append(validRoutes, pr)
 		}
 		status.PublishedRoutes = validRoutes
@@ -1984,6 +2122,12 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	if rec.LeaseState == LeaseRemoved && !req.Draining && !req.Status.Draining {
+		unlock()
+		writeJSONError(w, http.StatusForbidden, "节点已主动退群，无法自动恢复，请重新入群")
+		return
+	}
+
 	if rec.StaticLeaving != "" && (!req.Draining || rec.StaticLeaving != req.StaticLeaving) ||
 		req.StaticReceipt != "" && req.StaticReceipt != rec.StaticLeaving ||
 		req.StaticLeaving != "" && (!req.Draining || !req.LeaveProof.valid(s.state.ClusterID, certNodeID, req.StaticLeaving, req.StaticReceipt != "")) ||
@@ -1998,7 +2142,9 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 			writeJSONError(w, http.StatusForbidden, "清理回执与退群授权清单不符")
 			return
 		}
-		rec.LeaveProof = req.LeaveProof
+		if rec.StaticReceipt == "" || (req.StaticReceipt == rec.StaticReceipt && rec.LeaveProof == nil) {
+			rec.LeaveProof = req.LeaveProof
+		}
 		rec.StaticLeaving = req.StaticLeaving
 	}
 	if req.StaticReceipt != "" {
@@ -2014,6 +2160,28 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 		unlock()
 		writeJSONError(w, http.StatusForbidden, err.Error())
 		return
+	}
+	if !req.Draining && !req.Status.Draining {
+		if req.Status.Host != "" && req.Status.Port > 0 {
+			for otherID, other := range s.state.Nodes {
+				if otherID == certNodeID || other.LeaseState == LeaseRemoved || other.LeaseState == LeaseDraining {
+					continue
+				}
+				if other.Status.Host != "" && other.Status.Port > 0 &&
+					strings.EqualFold(other.Status.Host, req.Status.Host) && other.Status.Port == req.Status.Port {
+					unlock()
+					writeJSONError(w, http.StatusForbidden, "心跳上报的节点地址与端口已被其他活跃节点占用")
+					return
+				}
+			}
+		}
+		if len(req.Status.ExitEndpoints) > 0 && s.signingCA != "" {
+			if err := VerifyExitEndpointsProof(req.Status.ExitEndpointsProof, s.signingCA, s.state.ClusterID, certNodeID, req.Status.Host, req.Status.ExitEndpoints, rec.IsControlPlane, time.Now().UTC()); err != nil {
+				unlock()
+				writeJSONError(w, http.StatusForbidden, "心跳上报的出口端点签名验证失败")
+				return
+			}
+		}
 	}
 	req.Status.UpdatedAt = now
 
@@ -2036,6 +2204,7 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 		}
 		rec.Status.PublishedRoutes = nil
 		rec.Status.ExitEndpoints = nil
+		rec.Status.ExitEndpointsProof = nil
 		if rec.StaticLeaving != "" {
 			rec.DesiredSpec = NodeSpec{Maintenance: rec.DesiredSpec.Maintenance}
 		}
@@ -2049,7 +2218,7 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 		rec.LeaseState = LeaseReady
 		rec.OfflineSince = time.Time{}
 		rec.DrainingSince = time.Time{}
-		if prevLease == LeaseSuspect || prevLease == LeaseOffline || prevLease == LeaseRemoved {
+		if prevLease == LeaseSuspect || prevLease == LeaseOffline {
 			needRecompile = true
 			ev = &Event{
 				Timestamp: now, Level: "info", Type: "NodeRecovered",
@@ -2106,9 +2275,9 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 	// telemetry never triggers recompilation, restarts, or Sub-Store pushes,
 	// and cache errors never interrupt normal heartbeats or static leases.
 	if req.RouteObservations != nil && rec.LeaseState != LeaseRemoved && s.MeshDir != "" {
-		if obsEvents, obsErr := MergeNodeObservationReport(s.MeshDir, rec, req.RouteObservations, validNodeIDs, now); obsErr == nil && s.Events != nil {
-			for _, obsEv := range obsEvents {
-				_ = s.Events.Append(obsEv)
+		if obsEvents, obsErr := MergeNodeObservationReport(s.MeshDir, rec, req.RouteObservations, validNodeIDs, now); obsErr == nil && s.Events != nil && len(obsEvents) > 0 {
+			if s.allowObsEvent(rec.NodeID, now) {
+				_ = s.Events.Append(obsEvents[0])
 			}
 		}
 	} else if rec.LeaseState == LeaseRemoved && s.MeshDir != "" {
@@ -2261,16 +2430,22 @@ func revokedIDsFromFile(path string) ([]string, error) {
 }
 
 func (s *ControlPlaneServer) emitRevocationCompileAlert(err error) {
-	if s.Events == nil || err == nil {
+	if err == nil {
 		return
 	}
-	_ = s.Events.Append(Event{
+	ev := Event{
 		Timestamp: s.now(),
 		Level:     "error",
 		Type:      "RevocationListError",
 		Reason:    "revoked_list_unreadable",
 		Message:   fmt.Sprintf("吊销表读取失败，已停止生成和签署新配置并保留最后一次有效配置：%s", SanitizeMessage(err.Error())),
-	})
+	}
+	if s.Events != nil {
+		_ = s.Events.Append(ev)
+	}
+	if s.remoteSigner == nil && s.MeshDir != "" {
+		_ = AppendSecurityAuditEvent(s.MeshDir, ev)
+	}
 }
 
 func (s *ControlPlaneServer) compileLocked() (CompiledCluster, error) {
@@ -2343,6 +2518,8 @@ func DefaultNodeSpec(st ClusterState, rec ClusterNodeRecord, revokedIDs []string
 		ClusterID:      st.ClusterID,
 		NodeID:         rec.NodeID,
 		NodeName:       rec.NodeName,
+		Region:         rec.Region,
+		Tags:           slices.Clone(rec.Tags),
 		Role:           rec.Role,
 		DesiredGen:     st.SpecGen,
 		ControlPlanes:  cps,

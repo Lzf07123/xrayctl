@@ -22,10 +22,10 @@ var defaultPublicIPv4Endpoints = []string{
 
 // IsPublicIPv4 reports whether s parses as a valid global unicast public IPv4
 // address (excluding loopback, RFC1918 private, CGNAT 100.64.0.0/10, link-local,
-// unspecified, and multicast ranges).
+// benchmark 198.18.0.0/15, IETF protocol 192.0.0.0/24, unspecified, and multicast ranges).
 func IsPublicIPv4(s string) bool {
 	ip, err := netip.ParseAddr(strings.TrimSpace(s))
-	return err == nil && publicIPv4(ip)
+	return err == nil && ip.Is4() && publicIPv4(ip)
 }
 
 // LocalPublicIPv4 inspects local network interfaces and returns the public IPv4

@@ -3,10 +3,12 @@ package app
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"xrayctl/internal/core"
@@ -114,8 +116,59 @@ func saveMode(path string, data []byte, mode os.FileMode) error {
 	return writeAtomic(path, data, mode, true)
 }
 
+func validateWriteTarget(path string, replace bool) error {
+	if path == "" {
+		return errors.New("写入路径不能为空")
+	}
+	dir := filepath.Dir(path)
+	dinfo, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if dinfo.Mode()&os.ModeSymlink != 0 || !dinfo.IsDir() {
+		return fmt.Errorf("拒绝写入符号链接或非目录父路径 %s", dir)
+	}
+	if runtime.GOOS == "linux" {
+		absDir, err := filepath.Abs(dir)
+		if err != nil {
+			return err
+		}
+		realDir, err := filepath.EvalSymlinks(absDir)
+		if err != nil {
+			return err
+		}
+		if filepath.Clean(realDir) != filepath.Clean(absDir) {
+			return fmt.Errorf("拒绝写入含符号链接的父目录 %s", dir)
+		}
+	}
+	df, err := openDirNoFollow(dir)
+	if err != nil {
+		return err
+	}
+	_ = df.Close()
+
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("拒绝写入符号链接目标 %s", path)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("拒绝覆盖非普通文件 %s", path)
+		}
+		if !replace {
+			return &os.PathError{Op: "link", Path: path, Err: os.ErrExist}
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
 func writeAtomic(path string, data []byte, mode os.FileMode, replace bool) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".selection-*")
+	if err := validateWriteTarget(path, replace); err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".selection-*")
 	if err != nil {
 		return err
 	}
@@ -139,6 +192,13 @@ func writeAtomic(path string, data []byte, mode os.FileMode, replace bool) error
 		return err
 	}
 	if replace {
+		if info, lerr := os.Lstat(path); lerr == nil {
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				return fmt.Errorf("拒绝覆盖符号链接或非普通文件 %s", path)
+			}
+		} else if !os.IsNotExist(lerr) {
+			return lerr
+		}
 		err = os.Rename(tmp, path)
 	} else {
 		// Link publishes a complete export only if the destination is absent.
@@ -151,7 +211,7 @@ func writeAtomic(path string, data []byte, mode os.FileMode, replace bool) error
 		return err
 	}
 	tmp = ""
-	return syncDir(filepath.Dir(path))
+	return syncDir(dir)
 }
 
 func managedFile(path string) (string, error) {

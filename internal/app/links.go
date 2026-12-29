@@ -174,10 +174,84 @@ func (n node) needsLinkIdentities() bool {
 		slices.ContainsFunc(n.Upstreams, func(up upstream) bool { return up.protocol() == hy2 })
 }
 
-func (n *node) prepareLinks(r request) error {
-	if !n.needsLinkIdentities() {
+func (n *node) prepareStandaloneRouteUUIDs(r request) error {
+	var keys []string
+	for _, p := range n.paths() {
+		if p.protocol != vless {
+			continue
+		}
+		if key := n.routeKey(p.name); key != defaultRoute {
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) == 0 {
+		n.RouteUUIDs = nil
 		return nil
 	}
+	// Preserve historical standalone multi-route revisions unchanged during
+	// core upgrades or non-route edits when RouteUUIDs was never initialized.
+	legacyEdit := n.RouteUUIDs == nil && r.path != "" &&
+		(r.upgradeCore || r.edit == "upstream update" || strings.HasPrefix(r.edit, "tag ") ||
+			(r.edit == "" && !r.allowDirect))
+	if legacyEdit {
+		return nil
+	}
+	old := n.RouteUUIDs
+	next := make(map[string]string, len(keys))
+	used := map[string]bool{}
+	if n.UUID != "" {
+		used[n.UUID] = true
+	}
+	for _, key := range keys {
+		if u := old[key]; u != "" {
+			next[key] = u
+			used[u] = true
+			continue
+		}
+		// When migrating from a legacy multi-route revision (old == nil), retain
+		// already-active routes on their existing derived UUID so active clients
+		// stay connected; newly added routes always get fresh CSPRNG UUIDs (AUD-14).
+		if old == nil && r.path != "" {
+			isNewRoute := (r.edit == "upstream add" && key == r.upstreamName) ||
+				(r.allowDirect && key == directRoute)
+			if !isNewRoute {
+				existing := n.entry(key).UUID
+				next[key] = existing
+				used[existing] = true
+				continue
+			}
+		}
+		if r.dry {
+			next[key] = ""
+			continue
+		}
+		for {
+			var secret [16]byte
+			if _, err := rand.Read(secret[:]); err != nil {
+				return err
+			}
+			u := formatUUID(secret[:])
+			if !used[u] {
+				next[key] = u
+				used[u] = true
+				break
+			}
+		}
+	}
+	if len(next) == 0 {
+		n.RouteUUIDs = nil
+	} else {
+		n.RouteUUIDs = next
+	}
+	return nil
+}
+
+func (n *node) prepareLinks(r request) error {
+	if !n.needsLinkIdentities() {
+		return n.prepareStandaloneRouteUUIDs(r)
+	}
+	oldRouteUUIDs := n.RouteUUIDs
+	n.RouteUUIDs = nil
 	paths := n.paths()
 	if len(paths) == 0 && n.directMode() == directOff {
 		n.Links = nil
@@ -198,6 +272,11 @@ func (n *node) prepareLinks(r request) error {
 		if link.Suffix == "" && link.Auth == "" && r.restoredLinks != nil {
 			if restored, ok := r.restoredLinks[key]; ok {
 				link = restored
+			}
+		}
+		if p.protocol == vless && link.Auth == "" && oldRouteUUIDs != nil {
+			if u := oldRouteUUIDs[n.routeKey(p.name)]; u != "" {
+				link.Auth = u
 			}
 		}
 		if link.Suffix == "" {

@@ -31,22 +31,24 @@ jobs:
           import re, subprocess, sys
           tracked = [p for p in subprocess.check_output(["git", "ls-files", "-z"]).decode("utf-8").split("\x00") if p]
           forbidden_names = {
-              "ca.key.json", "tokens.json", "root_trust.json",
+              "ca.key.json", "tokens.json", "tokens.json.lock", "root_trust.json",
               "substore.secret.yaml", "substore.secret.yml",
-              "identity.json", "revoked.json.bak",
+              "identity.json", "revoked.json.bak", "revoked.json.lock",
               "control.keys.json", "static-vault.json", "static-vault.lock",
               "static-lease.json", "static.key.lock", "static-purge.pending",
               "static-safety.json", "static-safety.lock", "static-cleanup.json",
-              "cluster_state.json", "server.json", "node.json", "client.json",
-              "mesh-leave.pending", "mesh-backup-audit.jsonl", "backup-manifest.json",
-              "spec.pending", "sync_meta.json", "tombstones.json", "events.jsonl",
+              "cluster_state.json", "cluster_state.json.lock",
+              "server.json", "node.json", "client.json", "uri.txt", ".env",
+              "mesh-leave.pending", "leave_tx.json", "mesh-backup-audit.jsonl", "backup-manifest.json",
+              "spec.pending", "spec.lock", "sync_meta.json", "tombstones.json",
+              "events.jsonl", "security-audit.jsonl", "security-audit.lock",
               "route_observe.json", "route_observe.json.lock", "route_observe_summary.json",
               "route_probe.lock", "route_observe_cache.json", "route_observe_cache.json.lock",
           }
           def sensitive(p):
               name = p.rsplit("/", 1)[-1]
               return (name in forbidden_names or name.endswith((".key", ".pem", ".uri"))
-                      or name.startswith((".mesh-tmp-", "mesh-retirement-"))
+                      or name.startswith((".mesh-tmp-", "mesh-retirement-", ".env."))
                       or any(d.startswith("mesh-leave-backup-") or d in {"agent", "subscriptions", "revisions", "xrayctl-upstreams"}
                              for d in p.split("/")[:-1]))
           bad = [p for p in tracked if sensitive(p)]
@@ -67,7 +69,8 @@ jobs:
       - name: Scan source and embedded dual-arch Xray-core binaries with govulncheck
         run: |
           set -euo pipefail
-          go install golang.org/x/vuln/cmd/govulncheck@latest
+          # Pin govulncheck release for supply-chain reproducibility (v1.11.0 supports CI Go 1.27.5 and embedded Go 1.27 binaries).
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           GOVULN="$(go env GOPATH)/bin/govulncheck"
           "$GOVULN" ./...
           "$GOVULN" -tags externalcore ./...

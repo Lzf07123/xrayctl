@@ -8,7 +8,7 @@
 
 | 组件 | 当前版本 | 固定校验方式 | 源码/官方来源 |
 | --- | --- | --- | --- |
-| `xrayctl` | `v1.9.1` | 仓库 `SHA256SUMS` + 发布清单 + GitHub Artifact Attestations | 本仓库 |
+| `xrayctl` | `v1.11` | 仓库 `SHA256SUMS` + 发布清单 + GitHub Artifact Attestations | 本仓库 |
 | `gopkg.in/yaml.v3` | `v3.0.1` | `go.sum` + `go mod verify` | 直接且唯一的零传递依赖 |
 | 内置 `Xray-core` | `v26.12.22` | `internal/core/archive.go` ZIP 与解压后 ELF 双重 SHA-256 固定 | [XTLS/Xray-core v26.12.22](https://github.com/XTLS/Xray-core/releases/tag/v26.12.22) |
 | 历史兼容 `Xray-core` | `v26.11.9` | `LegacyVersion` 保留双架构摘要，仅用于已有节点受控迁移与回滚校验 | [XTLS/Xray-core v26.11.9](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9) |
@@ -24,9 +24,9 @@
 
 ## 2. 内置核心剩余已知公告评估与例外台账
 
-CI 在每次提交、PR 及每周定时巡检中均会对 `xrayctl` 源码（默认构建与 `externalcore` 构建）执行零容忍 `govulncheck` 扫描，并同时解压两份官方 ZIP 对 `amd64` 与 `arm64` 的 `xray` ELF 二进制执行 `govulncheck -mode=binary` 扫描。
+CI 在每次提交、PR 及每周定时巡检中均会安装固定版本的扫描器（`golang.org/x/vuln/cmd/govulncheck@v1.11.0`，避免 `@latest` 浮动引入供应链漂移，并与 CI 的 Go `1.27.5` 工具链及内置 Go 1.27 二进制保持一致），对 `xrayctl` 源码（默认构建与 `externalcore` 构建）执行零容忍 `govulncheck` 扫描，并同时解压两份官方 ZIP 对 `amd64` 与 `arm64` 的 `xray` ELF 二进制执行 `govulncheck -mode=binary` 扫描。
 
-任何未登记在 `.github/core-vuln-allowlist.txt` 中的新增公告、扫描器执行异常、空报告或格式错误报告都会立即阻断 CI（由 `.github/scripts/check-govuln-report.py` 严格校验 `govulncheck` JSON 协议头与记录结构）。
+任何未登记在 `.github/core-vuln-allowlist.txt` 中的新增公告、扫描器执行异常、空报告或格式错误报告都会立即阻断 CI（由 `.github/scripts/check-govuln-report.py` 严格校验 `govulncheck` JSON 协议头与记录结构）。同时，CI 仓库卫生门禁与 `.gitattributes`（`export-ignore`）同步禁止跟踪或导出运行期敏感状态、密钥、锁文件与安全审计日志（含 `security-audit.jsonl`、`security-audit.lock`、`route_observe*.json`、`route_observe*.lock`、`route_probe.lock` 等）。
 
 | 公告编号 | 涉及上游组件 | 风险类型 | 上游修复版本参考 | `xrayctl` 可达性评估 | 当前处置与复核周期 |
 | --- | --- | --- | --- | --- | --- |
@@ -37,7 +37,7 @@ CI 在每次提交、PR 及每周定时巡检中均会对 `xrayctl` 源码（默
 | [GO-2026-7056](https://pkg.go.dev/vuln/GO-2026-7056) | `github.com/pion/dtls/v3` (`v3.1.5`) | DTLS 处理内存消耗 | `v3.1.13` | **不可达**：同上，未启用 DTLS 协议栈 | 同上 |
 | [GO-2026-7040](https://pkg.go.dev/vuln/GO-2026-7040) | `github.com/pion/dtls/v3` (`v3.1.5`) | DTLS 对端身份认证风险 | `v3.1.13` | **不可达**：同上，未启用 DTLS 协议栈 | 同上 |
 
-> **说明**：Hysteria2 底层采用 QUIC（基于 TLS 1.3），不使用 DTLS 协议栈。上述评估日期为 `2026-12-26`，下次强制复核不晚于 `2027-01-15` 或 `XTLS/Xray-core` 下一正式版发布时。
+> **说明**：Hysteria2 底层采用 QUIC（基于 TLS 1.3），不使用 DTLS 协议栈。上述评估最近复核日期为 `2026-12-30`，下次强制复核不晚于 `2027-01-15` 或 `XTLS/Xray-core` 下一正式版发布时。
 
 ## 3. 核心升级与回滚流程
 
@@ -57,5 +57,5 @@ CI 在每次提交、PR 及每周定时巡检中均会对 `xrayctl` 源码（默
 
 ```bash
 gh attestation verify xrayctl-linux-amd64 --repo Lzf07123/xrayctl
-gh attestation verify xrayctl-rhel-v1.9.1.tar.gz --repo Lzf07123/xrayctl
+gh attestation verify xrayctl-rhel-v1.11.tar.gz --repo Lzf07123/xrayctl
 ```

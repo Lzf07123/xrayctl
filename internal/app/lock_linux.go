@@ -9,7 +9,7 @@ import (
 // Never unlink this file: two different inodes would permit concurrent locks.
 // A v0.5 lock directory blocks opening it, so an older writer is not displaced.
 func acquire(path string) (func(), error) {
-	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
+	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0600)
 	if err != nil {
 		return nil, fmt.Errorf("无法打开状态锁，请检查旧版锁目录 %w", err)
 	}
@@ -17,6 +17,17 @@ func acquire(path string) (func(), error) {
 	if err != nil || !info.Mode().IsRegular() {
 		f.Close()
 		return nil, fmt.Errorf("状态锁不是普通文件 %s.lock", path)
+	}
+	if info.Mode().Perm()&0077 != 0 {
+		f.Close()
+		return nil, fmt.Errorf("状态锁权限过于宽松 %s.lock (%04o)", path, info.Mode().Perm())
+	}
+	if os.Geteuid() == 0 {
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || stat.Uid != 0 {
+			f.Close()
+			return nil, fmt.Errorf("状态锁必须归属 root %s.lock", path)
+		}
 	}
 	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
@@ -26,7 +37,7 @@ func acquire(path string) (func(), error) {
 }
 
 func syncDir(path string) error {
-	dir, err := os.Open(path)
+	dir, err := openDirNoFollow(path)
 	if err != nil {
 		return err
 	}

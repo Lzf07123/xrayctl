@@ -301,7 +301,11 @@ func (h hy2Listener) inbound(users []object) object {
 }
 
 func (up upstream) hy2Outbound() object {
-	tlsConfig := object{"serverName": up.SNI}
+	sni := up.SNI
+	if sni == "" {
+		sni = up.Host
+	}
+	tlsConfig := object{"serverName": sni}
 	if up.Pin != "" {
 		tlsConfig["pinnedPeerCertSha256"] = up.Pin
 	}

@@ -63,14 +63,37 @@ func TestPorts(t *testing.T) {
 }
 
 func TestCandidates(t *testing.T) {
-	for _, s := range []string{"*.example.com", "localhost", "127.0.0.1", "a.com:443", "https://a.com", "-name.test", "example..com", ""} {
+	for _, s := range []string{
+		"*.example.com", "localhost", "foo.localhost", "SUB.LOCALHOST", "printer.local",
+		"mesh.internal", "svc.INTERNAL", "1.0.0.127.in-addr.arpa", "router.home.arpa",
+		"127.0.0.1", "a.com:443", "https://a.com", "-name.test", "example..com", "",
+	} {
 		if _, e := Domains(s); e == nil {
-			t.Fatal(s)
+			t.Fatalf("expected invalid/internal domain rejected: %q", s)
 		}
 	}
-	for _, ip := range []string{"127.0.0.1", "10.0.1.2", "169.254.169.254", "100.64.0.1", "::1", "0.0.0.0"} {
+	for _, ip := range []string{
+		"127.0.0.1", "10.0.1.2", "169.254.169.254", "100.64.0.1",
+		"198.18.0.1", "198.19.255.254", "192.0.0.1", "224.0.0.1", "240.0.0.1",
+		"::1", "0.0.0.0", "::ffff:1.1.1.1",
+	} {
 		if publicIPv4(netip.MustParseAddr(ip)) {
-			t.Fatal(ip)
+			t.Fatalf("expected non-public IPv4 rejected: %s", ip)
+		}
+	}
+	for _, ip := range []string{
+		"::1", "::", "fe80::1", "fc00::1", "fd12::1", "ff02::1", "2001:db8::1",
+		"64:ff9b::127.0.0.1", "64:ff9b::169.254.169.254", "64:ff9b::10.0.0.1",
+		"64:ff9b:1::1", "100::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1",
+		"::ffff:169.254.169.254", "::ffff:198.18.0.1", "::ffff:192.0.0.1",
+	} {
+		if publicIP(netip.MustParseAddr(ip)) {
+			t.Fatalf("expected non-public IP rejected: %s", ip)
+		}
+	}
+	for _, ip := range []string{"1.1.1.1", "203.0.113.10", "2606:4700:4700::1111", "64:ff9b::1.1.1.1"} {
+		if !publicIP(netip.MustParseAddr(ip)) {
+			t.Fatalf("expected public IP accepted: %s", ip)
 		}
 	}
 	names, e := Domains("One.test # first\r\none.test\n# comment\ntwo.test\n")
@@ -85,6 +108,100 @@ func TestCandidates(t *testing.T) {
 	})
 	if e != nil || got != "two.test" {
 		t.Fatal(got, e)
+	}
+}
+
+func TestResolveValidatesAAAAAndReservedRanges(t *testing.T) {
+	origLookup := lookupNetIP
+	origIfaces := interfaceAddrs
+	t.Cleanup(func() {
+		lookupNetIP = origLookup
+		interfaceAddrs = origIfaces
+	})
+
+	interfaceAddrs = func() ([]net.Addr, error) {
+		return []net.Addr{
+			&net.IPNet{IP: net.ParseIP("127.0.0.1"), Mask: net.CIDRMask(8, 32)},
+			&net.IPNet{IP: net.ParseIP("198.51.100.9"), Mask: net.CIDRMask(32, 32)},
+			&net.IPNet{IP: net.ParseIP("2606:4700:4700::9999"), Mask: net.CIDRMask(128, 128)},
+		}, nil
+	}
+
+	var queriedNetwork string
+	lookupNetIP = func(_ context.Context, network, host string) ([]netip.Addr, error) {
+		queriedNetwork = network
+		switch host {
+		case "dual.example.com":
+			return []netip.Addr{
+				netip.MustParseAddr("203.0.113.10"),
+				netip.MustParseAddr("2606:4700:4700::1111"),
+			}, nil
+		case "mixed-ula.example.com":
+			return []netip.Addr{
+				netip.MustParseAddr("203.0.113.10"),
+				netip.MustParseAddr("fd00::1"),
+			}, nil
+		case "mixed-ll6.example.com":
+			return []netip.Addr{
+				netip.MustParseAddr("203.0.113.10"),
+				netip.MustParseAddr("fe80::1"),
+			}, nil
+		case "mixed-loop6.example.com":
+			return []netip.Addr{
+				netip.MustParseAddr("203.0.113.10"),
+				netip.MustParseAddr("::1"),
+			}, nil
+		case "mixed-nat64-imds.example.com":
+			return []netip.Addr{
+				netip.MustParseAddr("203.0.113.10"),
+				netip.MustParseAddr("64:ff9b::169.254.169.254"),
+			}, nil
+		case "mixed-mapped.example.com":
+			return []netip.Addr{
+				netip.MustParseAddr("203.0.113.10"),
+				netip.MustParseAddr("::ffff:127.0.0.1"),
+			}, nil
+		case "bench.example.com":
+			return []netip.Addr{netip.MustParseAddr("198.18.0.1")}, nil
+		case "ietf.example.com":
+			return []netip.Addr{netip.MustParseAddr("192.0.0.1")}, nil
+		case "v6only.example.com":
+			return []netip.Addr{netip.MustParseAddr("2606:4700:4700::1111")}, nil
+		case "self-v6.example.com":
+			return []netip.Addr{
+				netip.MustParseAddr("203.0.113.10"),
+				netip.MustParseAddr("2606:4700:4700::9999"),
+			}, nil
+		case "self-v4.example.com":
+			return []netip.Addr{netip.MustParseAddr("198.51.100.9")}, nil
+		default:
+			return nil, errors.New("nxdomain")
+		}
+	}
+
+	got, err := Resolve(context.Background(), "dual.example.com")
+	if err != nil || queriedNetwork != "ip" || len(got) != 1 || got[0].String() != "203.0.113.10" {
+		t.Fatalf("dual-stack public resolve failed: net=%q got=%v err=%v", queriedNetwork, got, err)
+	}
+	for _, host := range []string{
+		"foo.localhost",
+		"foo.local",
+		"foo.internal",
+		"foo.arpa",
+		"mixed-ula.example.com",
+		"mixed-ll6.example.com",
+		"mixed-loop6.example.com",
+		"mixed-nat64-imds.example.com",
+		"mixed-mapped.example.com",
+		"bench.example.com",
+		"ietf.example.com",
+		"v6only.example.com",
+		"self-v6.example.com",
+		"self-v4.example.com",
+	} {
+		if ips, err := Resolve(context.Background(), host); err == nil {
+			t.Fatalf("expected Resolve(%q) to fail, got %v", host, ips)
+		}
 	}
 }
 

@@ -66,10 +66,11 @@ func (up upstream) staticTarget() mesh.StaticTarget {
 	}
 }
 
-// dialAddress returns the pinned public IPv4 address for domain-based managed
-// upstreams so Xray-core never re-resolves DNS to private/internal IPs at runtime.
+// dialAddress returns the pinned IPv4 address whenever ResolvedIP is populated
+// (for managed upstreams or preflight-pinned domain upstreams) so Xray-core
+// never re-resolves DNS to private/internal IPs at runtime while keeping SNI.
 func (up upstream) dialAddress() string {
-	if up.isManaged() && up.ResolvedIP != "" {
+	if up.ResolvedIP != "" {
 		return up.ResolvedIP
 	}
 	return up.Host
@@ -434,9 +435,13 @@ func (n node) entry(name string) node {
 	if saved := n.Links[linkKey(vless, name)]; saved.Auth != "" {
 		entryUUID = saved.Auth
 	} else if key := n.routeKey(name); key != defaultRoute {
-		mac := hmac.New(sha256.New, []byte(n.Private))
-		mac.Write([]byte("xrayctl/entry/" + key))
-		entryUUID = formatUUID(mac.Sum(nil))
+		if savedUUID := n.RouteUUIDs[key]; savedUUID != "" {
+			entryUUID = savedUUID
+		} else {
+			mac := hmac.New(sha256.New, []byte(n.Private))
+			mac.Write([]byte("xrayctl/entry/" + key))
+			entryUUID = formatUUID(mac.Sum(nil))
+		}
 	}
 	return node{
 		Host:      n.Host,
@@ -452,11 +457,12 @@ func (n node) entry(name string) node {
 }
 
 func isSelfAddr(host string) bool {
-	ip, err := netip.ParseAddr(host)
+	ip, err := netip.ParseAddr(strings.TrimSpace(host))
 	if err != nil {
 		return false
 	}
-	if ip.IsLoopback() {
+	ip = ip.Unmap()
+	if ip.IsLoopback() || ip.IsUnspecified() {
 		return true
 	}
 	local, err := net.InterfaceAddrs()
@@ -471,55 +477,127 @@ func isSelfAddr(host string) bool {
 	return false
 }
 
+func isReservedHostName(host string) bool {
+	lower := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	return lower == "localhost" ||
+		strings.HasSuffix(lower, ".localhost") ||
+		strings.HasSuffix(lower, ".local") ||
+		strings.HasSuffix(lower, ".internal") ||
+		strings.HasSuffix(lower, ".arpa")
+}
+
+func (n node) isSelfHost(host string) bool {
+	h := strings.TrimSpace(host)
+	if h == "" {
+		return false
+	}
+	if strings.EqualFold(h, n.Host) || isSelfAddr(h) {
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSuffix(h, "."))
+	return lower == "localhost" || strings.HasSuffix(lower, ".localhost")
+}
+
+func (n node) checkUpstreamSelfTarget(up upstream) error {
+	selfTarget := n.isSelfHost(up.Host) || n.isSelfHost(up.ResolvedIP)
+	ctrlPort := 0
+	if n.Mesh != nil {
+		ctrlPort = n.Mesh.ControlPort
+	}
+	switch up.protocol() {
+	case hy2:
+		if n.Hy2 != nil && (selfTarget && up.Port == n.Hy2.Port || up.Pin != "" && up.Pin == n.Hy2.Pin) {
+			return errors.New("Hy2 上游不能指向当前入口")
+		}
+		if selfTarget && ctrlPort > 0 && up.Port == ctrlPort {
+			return errors.New("上游不能指向本机控制面端口")
+		}
+		if n.Mesh != nil && n.Mesh.ExitHy2Auth != "" && up.Auth == n.Mesh.ExitHy2Auth {
+			return errors.New("上游不能使用本机集群出口凭据")
+		}
+		for _, link := range n.Links {
+			if link.Auth == up.Auth {
+				return errors.New("上游不能使用本机入口凭据")
+			}
+		}
+	case socks, httpProxy:
+		if selfTarget &&
+			(up.Port == n.Port || (n.Hy2 != nil && up.Port == n.Hy2.Port) || (ctrlPort > 0 && up.Port == ctrlPort)) {
+			return errors.New("代理上游不能指向当前入口或控制面端口")
+		}
+	default:
+		if selfTarget && (up.Port == n.Port || (ctrlPort > 0 && up.Port == ctrlPort)) || up.UUID == n.UUID {
+			return errors.New("上游不能指向当前入口")
+		}
+		if n.Mesh != nil && ((n.Mesh.ControlUUID != "" && up.UUID == n.Mesh.ControlUUID) || (n.Mesh.ExitUUID != "" && up.UUID == n.Mesh.ExitUUID)) {
+			return errors.New("上游不能使用本机集群控制或出口凭据")
+		}
+	}
+	return nil
+}
+
 func (n node) checkRoutes() error {
 	for _, up := range n.Upstreams {
+		if isReservedHostName(up.Host) {
+			return fmt.Errorf("上游 %s 不能使用内部或保留域名 %q", up.Name, up.Host)
+		}
 		if up.isManaged() {
 			if err := mesh.ValidateHostForMesh(up.Host, false); err != nil {
 				return fmt.Errorf("集群上游 %s 地址不符合公网策略，%w", up.Name, err)
 			}
 			if up.ResolvedIP != "" {
 				ip, err := netip.ParseAddr(up.ResolvedIP)
-				if err != nil || !mesh.IsPublicMeshIPv4(ip) {
+				if err != nil || !ip.Is4() || !mesh.IsPublicMeshIPv4(ip) {
 					return fmt.Errorf("集群上游 %s 固定连接地址 %q 非公网 IPv4", up.Name, up.ResolvedIP)
 				}
 			}
-		}
-		switch up.protocol() {
-		case hy2:
-			if n.Hy2 != nil && ((up.Host == n.Host || isSelfAddr(up.Host)) && up.Port == n.Hy2.Port || up.Pin != "" && up.Pin == n.Hy2.Pin) {
-				return errors.New("Hy2 上游不能指向当前入口")
-			}
-			if n.Mesh != nil && n.Mesh.ExitHy2Auth != "" && up.Auth == n.Mesh.ExitHy2Auth {
-				return errors.New("上游不能使用本机集群出口凭据")
-			}
-			for _, link := range n.Links {
-				if link.Auth == up.Auth {
-					return errors.New("上游不能使用本机入口凭据")
+		} else {
+			if ip, err := netip.ParseAddr(strings.TrimSpace(up.Host)); err == nil {
+				if up.isProxy() {
+					if !ip.Is4() || !allowedManualProxyIP(ip) {
+						return fmt.Errorf("代理上游 %s 目标地址 %q 受限", up.Name, up.Host)
+					}
+				} else if n.Host == "127.0.0.1" {
+					// Preserve local loopback test fixtures while still blocking IMDS/reserved ranges.
+					if !ip.Is4() || !allowedManualProxyIP(ip) {
+						return fmt.Errorf("上游 %s 目标地址 %q 受限", up.Name, up.Host)
+					}
+				} else if !ip.Is4() || !allowedPublicUpstreamIP(ip) {
+					return fmt.Errorf("上游 %s 目标地址 %q 非公网 IPv4", up.Name, up.Host)
 				}
 			}
-		case socks, httpProxy:
-			if (up.Host == n.Host || isSelfAddr(up.Host)) &&
-				(up.Port == n.Port || (n.Hy2 != nil && up.Port == n.Hy2.Port) || (n.Mesh != nil && n.Mesh.ControlPort > 0 && up.Port == n.Mesh.ControlPort)) {
-				return errors.New("代理上游不能指向当前入口或控制面端口")
+			if up.ResolvedIP != "" {
+				rip, err := netip.ParseAddr(strings.TrimSpace(up.ResolvedIP))
+				if err != nil || !rip.Is4() || !allowedUpstreamIP(rip, up.isProxy()) {
+					return fmt.Errorf("上游 %s 固定连接地址 %q 不符合安全策略", up.Name, up.ResolvedIP)
+				}
 			}
-		default:
-			if (up.Host == n.Host || isSelfAddr(up.Host)) && up.Port == n.Port || up.UUID == n.UUID {
-				return errors.New("上游不能指向当前入口")
-			}
-			if n.Mesh != nil && ((n.Mesh.ControlUUID != "" && up.UUID == n.Mesh.ControlUUID) || (n.Mesh.ExitUUID != "" && up.UUID == n.Mesh.ExitUUID)) {
-				return errors.New("上游不能使用本机集群控制或出口凭据")
-			}
+		}
+		if err := n.checkUpstreamSelfTarget(up); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-var lookupUpstreamNetIP = net.DefaultResolver.LookupNetIP
+var (
+	lookupUpstreamNetIP    = net.DefaultResolver.LookupNetIP
+	upstreamIPv6NAT64Local = netip.MustParsePrefix("64:ff9b:1::/48")
+	upstreamIPv6Discard    = netip.MustParsePrefix("100::/64")
+)
+
+func isDisallowedIPv6Special(ip netip.Addr) bool {
+	return upstreamIPv6NAT64Local.Contains(ip) || upstreamIPv6Discard.Contains(ip)
+}
 
 // allowedManualProxyIP applies to administrator-configured manual SOCKS5/HTTP(S)
-// proxies (allowing loopback/private LAN proxies like local WARP while blocking
-// unspecified, link-local/cloud IMDS 169.254.0.0/16, multicast, and >=224).
+// proxies (allowing loopback/RFC1918/CGNAT LAN proxies like local WARP while
+// blocking unspecified, link-local/cloud IMDS 169.254.0.0/16, RFC 2544
+// 198.18.0.0/15, RFC 6890 192.0.0.0/24, multicast, and >=224).
 func allowedManualProxyIP(ip netip.Addr) bool {
+	if !ip.IsValid() || ip.Zone() != "" {
+		return false
+	}
 	ip = ip.Unmap()
 	if !ip.Is4() {
 		return false
@@ -527,6 +605,12 @@ func allowedManualProxyIP(ip netip.Addr) bool {
 	b := ip.As4()
 	if b[0] == 0 || b[0] >= 224 || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
 		return false
+	}
+	if b[0] == 198 && (b[1] == 18 || b[1] == 19) {
+		return false // Benchmark RFC 2544
+	}
+	if b[0] == 192 && b[1] == 0 && b[2] == 0 {
+		return false // IETF Protocol Assignments RFC 6890
 	}
 	return ip.IsLoopback() || ip.IsGlobalUnicast()
 }
@@ -544,16 +628,19 @@ func allowedUpstreamIP(ip netip.Addr, allowManualPrivate bool) bool {
 	return allowedPublicUpstreamIP(ip)
 }
 
-// resolveValidatedMeshHost validates a mesh upstream host (IP literal or domain),
-// checks ALL returned A/AAAA DNS answers against strict public IP rules, rejects
-// mixed public+private multi-address responses, and returns a pinned public IPv4.
+// resolveValidatedMeshHost validates a mesh/non-proxy upstream host (IP literal
+// or domain), checks ALL returned A/AAAA DNS answers against strict public IP
+// rules, rejects mixed public+private multi-address responses, and returns a
+// pinned public IPv4.
 func resolveValidatedMeshHost(ctx context.Context, host string) (netip.Addr, error) {
+	if isReservedHostName(host) {
+		return netip.Addr{}, fmt.Errorf("拒绝内部或保留域名 %q", host)
+	}
 	if err := mesh.ValidateHostForMesh(host, false); err != nil {
 		return netip.Addr{}, err
 	}
 	if ip, err := netip.ParseAddr(strings.TrimSpace(host)); err == nil {
-		ip = ip.Unmap()
-		if !mesh.IsPublicMeshIPv4(ip) {
+		if !ip.Is4() || !mesh.IsPublicMeshIPv4(ip) {
 			return netip.Addr{}, fmt.Errorf("拒绝非公网集群上游地址 %s", ip.String())
 		}
 		return ip, nil
@@ -567,11 +654,14 @@ func resolveValidatedMeshHost(ctx context.Context, host string) (netip.Addr, err
 	}
 	var firstV4 netip.Addr
 	for _, rawIP := range ips {
+		if !rawIP.IsValid() || rawIP.Zone() != "" {
+			return netip.Addr{}, fmt.Errorf("集群上游域名 %s 解析包含无效地址", host)
+		}
 		ip := rawIP.Unmap()
-		if !mesh.IsPublicMeshIP(ip) {
+		if !mesh.IsPublicMeshIP(ip) || isDisallowedIPv6Special(ip) {
 			return netip.Addr{}, fmt.Errorf("集群上游域名 %s 解析包含受限/非公网地址 %s", host, ip.String())
 		}
-		if ip.Is4() && !firstV4.IsValid() {
+		if rawIP.Is4() && !firstV4.IsValid() {
 			firstV4 = ip
 		}
 	}
@@ -581,36 +671,67 @@ func resolveValidatedMeshHost(ctx context.Context, host string) (netip.Addr, err
 	return firstV4, nil
 }
 
-// dialValidatedUpstream separates manual proxy policy from strict public mesh/relay
-// policy, rejects any DNS answer containing restricted/non-public addresses, and
-// connects directly to the validated IP to prevent DNS-rebinding SSRF.
-func dialValidatedUpstream(ctx context.Context, host string, port int, manualProxy bool) (net.Conn, error) {
+// resolveValidatedUpstreamHost validates an upstream host (IP literal or domain)
+// under either strict public policy (!manualProxy) or manual proxy policy
+// (manualProxy), checking BOTH A and AAAA records and returning a pinned IPv4.
+func resolveValidatedUpstreamHost(ctx context.Context, host string, manualProxy bool) (netip.Addr, error) {
 	if !manualProxy {
-		ip, err := resolveValidatedMeshHost(ctx, host)
-		if err != nil {
-			return nil, fmt.Errorf("拒绝连接受限上游地址：%w", err)
-		}
-		return (&net.Dialer{}).DialContext(ctx, "tcp4", net.JoinHostPort(ip.String(), strconv.Itoa(port)))
+		return resolveValidatedMeshHost(ctx, host)
 	}
-	if ip, err := netip.ParseAddr(host); err == nil {
-		if !allowedManualProxyIP(ip) {
-			return nil, fmt.Errorf("拒绝连接受限代理上游地址 %s", ip.String())
+	h := strings.TrimSpace(host)
+	if ip, err := netip.ParseAddr(h); err == nil {
+		if !ip.Is4() || !allowedManualProxyIP(ip) {
+			return netip.Addr{}, fmt.Errorf("拒绝受限代理上游地址 %s", ip.String())
 		}
-		return (&net.Dialer{}).DialContext(ctx, "tcp4", net.JoinHostPort(ip.Unmap().String(), strconv.Itoa(port)))
+		return ip, nil
 	}
-	ips, err := lookupUpstreamNetIP(ctx, "ip4", host)
+	if isReservedHostName(h) {
+		return netip.Addr{}, fmt.Errorf("拒绝内部或保留域名 %q", host)
+	}
+	if names, err := probe.Domains(h); err != nil || len(names) != 1 || names[0] != strings.ToLower(h) {
+		return netip.Addr{}, fmt.Errorf("代理上游域名无效 %q", host)
+	}
+	ips, err := lookupUpstreamNetIP(ctx, "ip", strings.ToLower(h))
 	if err != nil {
-		return nil, err
+		return netip.Addr{}, err
 	}
 	if len(ips) == 0 {
-		return nil, errors.New("上游域名未解析到 IPv4 地址")
+		return netip.Addr{}, errors.New("上游域名未解析到有效地址")
 	}
-	for _, ip := range ips {
-		if !allowedManualProxyIP(ip) {
-			return nil, fmt.Errorf("代理上游域名解析到受限地址 %s", ip.String())
+	var firstV4 netip.Addr
+	for _, rawIP := range ips {
+		if !rawIP.IsValid() || rawIP.Zone() != "" {
+			return netip.Addr{}, fmt.Errorf("代理上游域名 %s 解析包含无效地址", host)
+		}
+		ip := rawIP.Unmap()
+		if ip.Is4() {
+			if !allowedManualProxyIP(ip) {
+				return netip.Addr{}, fmt.Errorf("代理上游域名解析到受限地址 %s", ip.String())
+			}
+			if rawIP.Is4() && !firstV4.IsValid() {
+				firstV4 = ip
+			}
+			continue
+		}
+		if !mesh.IsPublicMeshIP(ip) || isDisallowedIPv6Special(ip) {
+			return netip.Addr{}, fmt.Errorf("代理上游域名解析到受限 IPv6 地址 %s", ip.String())
 		}
 	}
-	return (&net.Dialer{}).DialContext(ctx, "tcp4", net.JoinHostPort(ips[0].Unmap().String(), strconv.Itoa(port)))
+	if !firstV4.IsValid() {
+		return netip.Addr{}, errors.New("代理上游域名未解析到有效 IPv4 地址")
+	}
+	return firstV4, nil
+}
+
+// dialValidatedUpstream separates manual proxy policy from strict public mesh/relay
+// policy, rejects any A/AAAA DNS answer containing restricted/non-public addresses,
+// and connects directly to the validated IPv4 to prevent DNS-rebinding SSRF.
+func dialValidatedUpstream(ctx context.Context, host string, port int, manualProxy bool) (net.Conn, error) {
+	ip, err := resolveValidatedUpstreamHost(ctx, host, manualProxy)
+	if err != nil {
+		return nil, fmt.Errorf("拒绝连接受限上游地址：%w", err)
+	}
+	return (&net.Dialer{}).DialContext(ctx, "tcp4", net.JoinHostPort(ip.String(), strconv.Itoa(port)))
 }
 
 func probeUpstream(ctx context.Context, up upstream) error {

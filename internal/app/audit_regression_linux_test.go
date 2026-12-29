@@ -14,7 +14,7 @@ import (
 //     and fails closed (never falls back to root) when executable path is inaccessible
 //   - fixMeshOwnership returns errors on hardlinked files instead of swallowing them (SEC-08)
 func TestAuditSEC09PrivilegeDropStatusValidationAndFailClosed(t *testing.T) {
-	validStatus := "Name:\txray\nUid:\t65534\t65534\t65534\t65534\nGid:\t65534\t65534\t65534\t65534\nGroups:\t\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n"
+	validStatus := "Name:\txray\nUid:\t65534\t65534\t65534\t65534\nGid:\t65534\t65534\t65534\t65534\nGroups:\t\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapAmb:\t0000000000000000\n"
 	if err := parseProcStatusDroppedPrivileges(validStatus, 65534, 65534); err != nil {
 		t.Fatalf("valid dropped status rejected: %v", err)
 	}
@@ -23,11 +23,15 @@ func TestAuditSEC09PrivilegeDropStatusValidationAndFailClosed(t *testing.T) {
 		name   string
 		status string
 	}{
-		{"root_uid", "Uid:\t0\t0\t0\t0\nGid:\t65534\t65534\t65534\t65534\nGroups:\t\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n"},
-		{"root_gid", "Uid:\t65534\t65534\t65534\t65534\nGid:\t0\t0\t0\t0\nGroups:\t\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n"},
-		{"supplementary_root_group", "Uid:\t65534\t65534\t65534\t65534\nGid:\t65534\t65534\t65534\t65534\nGroups:\t0 65534\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n"},
-		{"nonzero_cap_eff", "Uid:\t65534\t65534\t65534\t65534\nGid:\t65534\t65534\t65534\t65534\nGroups:\t\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000400\n"},
-		{"nonzero_cap_prm", "Uid:\t65534\t65534\t65534\t65534\nGid:\t65534\t65534\t65534\t65534\nGroups:\t\nCapPrm:\t0000000000000400\nCapEff:\t0000000000000000\n"},
+		{"root_uid", "Uid:\t0\t0\t0\t0\nGid:\t65534\t65534\t65534\t65534\nGroups:\t\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapAmb:\t0000000000000000\n"},
+		{"root_gid", "Uid:\t65534\t65534\t65534\t65534\nGid:\t0\t0\t0\t0\nGroups:\t\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapAmb:\t0000000000000000\n"},
+		{"supplementary_root_group", "Uid:\t65534\t65534\t65534\t65534\nGid:\t65534\t65534\t65534\t65534\nGroups:\t0 65534\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapAmb:\t0000000000000000\n"},
+		{"malformed_groups", "Uid:\t65534\t65534\t65534\t65534\nGid:\t65534\t65534\t65534\t65534\nGroups:\tnotanumber\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapAmb:\t0000000000000000\n"},
+		{"nonzero_cap_eff", "Uid:\t65534\t65534\t65534\t65534\nGid:\t65534\t65534\t65534\t65534\nGroups:\t\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000400\nCapAmb:\t0000000000000000\n"},
+		{"nonzero_cap_prm", "Uid:\t65534\t65534\t65534\t65534\nGid:\t65534\t65534\t65534\t65534\nGroups:\t\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000400\nCapEff:\t0000000000000000\nCapAmb:\t0000000000000000\n"},
+		{"nonzero_cap_inh", "Uid:\t65534\t65534\t65534\t65534\nGid:\t65534\t65534\t65534\t65534\nGroups:\t\nCapInh:\t0000000000000400\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapAmb:\t0000000000000000\n"},
+		{"nonzero_cap_amb", "Uid:\t65534\t65534\t65534\t65534\nGid:\t65534\t65534\t65534\t65534\nGroups:\t\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapAmb:\t0000000000000400\n"},
+		{"missing_cap_inh_amb", "Uid:\t65534\t65534\t65534\t65534\nGid:\t65534\t65534\t65534\t65534\nGroups:\t\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n"},
 		{"missing_fields", "Uid:\t65534\t65534\t65534\t65534\n"},
 	}
 	for _, tc := range badCases {

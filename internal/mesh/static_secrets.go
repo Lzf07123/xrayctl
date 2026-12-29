@@ -119,6 +119,9 @@ func readVault(dir string) (staticVault, error) {
 		}
 		defer clear(raw)
 	} else {
+		if _, keyErr := os.Lstat(filepath.Join(dir, StaticVaultKey)); !os.IsNotExist(keyErr) {
+			return staticVault{}, errors.New("静态凭据库已启用加密，拒绝降级加载明文格式")
+		}
 		v.legacy = true
 	}
 	v.Cluster, v.Members, v.Secrets = "", nil, nil
@@ -601,13 +604,22 @@ func ReconcileStaticRetirement(dir string, st ClusterState, revoked []string) er
 		return errors.New("集群身份不一致，无法核实退群记录")
 	}
 	now := time.Now().UTC()
-	for id, rec := range st.Nodes {
+	var errs error
+	revokedCopy := slices.Clone(revoked)
+	nodeIDs := make([]string, 0, len(st.Nodes))
+	for id := range st.Nodes {
+		nodeIDs = append(nodeIDs, id)
+	}
+	slices.Sort(nodeIDs)
+	for _, id := range nodeIDs {
+		rec := st.Nodes[id]
 		if id == trust.NodeID || rec.NodeID != id || rec.LeaseState != LeaseRemoved ||
-			rec.StaticLeaving == "" || slices.Contains(revoked, id) {
+			rec.StaticLeaving == "" || slices.Contains(revokedCopy, id) {
 			continue
 		}
 		if !rec.LeaveProof.valid(st.ClusterID, id, rec.StaticLeaving, rec.StaticReceipt == rec.StaticLeaving) {
-			return errors.New("成员退群签名无效，拒绝写入吊销记录")
+			errs = errors.Join(errs, fmt.Errorf("成员 %s (%s) 退群签名无效，拒绝写入吊销记录", rec.NodeName, id))
+			continue
 		}
 		grace := rec.DesiredSpec.Maintenance.OfflineGrace.Duration
 		if grace <= 0 {
@@ -622,14 +634,21 @@ func ReconcileStaticRetirement(dir string, st ClusterState, revoked []string) er
 			}
 			return nil
 		}); err != nil {
-			return err
+			errs = errors.Join(errs, err)
+			continue
 		}
+		revokedCopy = append(revokedCopy, id)
+		_ = AppendSecurityAuditEvent(dir, Event{
+			Timestamp: now, Level: "warn", Type: "NodeRevoked",
+			NodeID: id, NodeName: rec.NodeName, Reason: "member_left",
+			Message: fmt.Sprintf("成员 %s (id=%s) 完成静态上游退群，证书已写入吊销列表", rec.NodeName, id),
+		})
 	}
-	return updateVault(dir, func(v *staticVault) error {
+	vaultErr := updateVault(dir, func(v *staticVault) error {
 		for id, p := range v.Members {
 			rec, ok := st.Nodes[id]
 			_, deleted := st.DeletedNodeIDs[id]
-			if deleted || slices.Contains(revoked, id) || ok && (rec.LeaseState == LeaseRemoved || rec.LeaseState == LeaseDraining) {
+			if !ok || deleted || slices.Contains(revokedCopy, id) || rec.LeaseState == LeaseRemoved || rec.LeaseState == LeaseDraining {
 				v.withdraw(id)
 				p = v.Members[id]
 				if ok && rec.StaticReceipt != "" && rec.StaticReceipt == rec.StaticLeaving &&
@@ -637,7 +656,7 @@ func ReconcileStaticRetirement(dir string, st ClusterState, revoked []string) er
 					p.Reported = true
 					v.Members[id] = p
 				}
-			} else if ok && !CanConsumeUpstreams(rec.Role) && len(p.Targets) > 0 {
+			} else if !CanConsumeUpstreams(rec.Role) && len(p.Targets) > 0 {
 				p.recordRemoved(nil, rec.DesiredSpec.DesiredGen, now)
 				p.Targets, p.Box = nil, nil
 				v.Members[id] = p
@@ -656,6 +675,7 @@ func ReconcileStaticRetirement(dir string, st ClusterState, revoked []string) er
 		}
 		return nil
 	})
+	return errors.Join(errs, vaultErr)
 }
 
 // A lease covers the exact signed target and ciphertext, with a separate
@@ -705,7 +725,7 @@ func IssueStaticLease(dir string, ns NodeSpec) (StaticLease, error) {
 		return l, errors.New("当前集群声明不可用，拒绝续期")
 	}
 	member := ClusterNodeRecord{
-		NodeID: ns.NodeID, NodeName: ns.NodeName, Role: ns.Role, LeaseState: LeaseReady, DesiredSpec: ns,
+		NodeID: ns.NodeID, NodeName: ns.NodeName, Region: ns.Region, Tags: slices.Clone(ns.Tags), Role: ns.Role, LeaseState: LeaseReady, DesiredSpec: ns,
 	}
 	declared, err := CompileWithRevoked(spec, ns.ClusterID, []ClusterNodeRecord{member}, nil, ns.DesiredGen, revoked)
 	if err != nil || !slices.Equal(declared.NodeSpecs[ns.NodeID].StaticUpstreams, p.Targets) ||

@@ -799,6 +799,8 @@ func (rt meshRuntime) cmdInit(opts meshCLIOptions) error {
 		NodeID:        nodeID,
 		NodeName:      nodeName,
 		Role:          role,
+		Region:        reg,
+		Tags:          slices.Clone(auxTags),
 		DesiredGen:    0,
 		ControlPlanes: []mesh.ControlPlaneEndpoint{cpEndpoint},
 		Maintenance:   mesh.DefaultMaintenanceConfig(),
@@ -1053,18 +1055,18 @@ func (rt meshRuntime) cmdTokenCreate(opts meshCLIOptions) error {
 	if opts.out != "" && !opts.showSecret {
 		if opts.printJoinCommand {
 			var cmdArgs []string
-			cmdArgs = append(cmdArgs, "xrayctl", "mesh", "join", "--file", opts.out)
+			cmdArgs = append(cmdArgs, "xrayctl", "mesh", "join", "--file", shellQuote(opts.out))
 			if roleHint != "" && roleHint != mesh.RoleAuto {
-				cmdArgs = append(cmdArgs, "--role", roleHint)
+				cmdArgs = append(cmdArgs, "--role", shellQuote(roleHint))
 			}
 			if rec.NodeName != "" {
-				cmdArgs = append(cmdArgs, "--name", rec.NodeName)
+				cmdArgs = append(cmdArgs, "--name", shellQuote(rec.NodeName))
 			}
 			_, err = fmt.Fprintf(rt.stdout, "# 令牌已保存至 %s (0600) · ID: %s · 角色边界: %s · 有效期至: %s · 次数: %d\n%s\n",
-				opts.out, rec.ID, strings.Join(rec.AllowedRoles, ","), rec.ExpiresAt.Format(time.RFC3339), rec.MaxUses, strings.Join(cmdArgs, " "))
+				mesh.StripControlChars(opts.out), rec.ID, strings.Join(rec.AllowedRoles, ","), rec.ExpiresAt.Format(time.RFC3339), rec.MaxUses, strings.Join(cmdArgs, " "))
 			return err
 		}
-		_, err = fmt.Fprintf(rt.stdout, "加入口令已保存至 %s (0600) · ID %s · 有效期至 %s · 次数 %d\n", opts.out, rec.ID, rec.ExpiresAt.Format(time.RFC3339), rec.MaxUses)
+		_, err = fmt.Fprintf(rt.stdout, "加入口令已保存至 %s (0600) · ID %s · 有效期至 %s · 次数 %d\n", mesh.StripControlChars(opts.out), rec.ID, rec.ExpiresAt.Format(time.RFC3339), rec.MaxUses)
 		return err
 	}
 	if opts.printJoinCommand {
@@ -1075,6 +1077,20 @@ func (rt meshRuntime) cmdTokenCreate(opts meshCLIOptions) error {
 	_, err = fmt.Fprintf(rt.stdout, "%s\n令牌 ID: %s · 角色: %s · 有效期至: %s · 次数: %d\n%s\n提示: 加 --print-join-command 可输出可直接复制粘贴的加入命令，或用 --output 保存至 0600 文件。\n",
 		secretWarn, rec.ID, strings.Join(rec.AllowedRoles, ","), rec.ExpiresAt.Format(time.RFC3339), rec.MaxUses, joinURI)
 	return err
+}
+
+func shellQuote(s string) string {
+	safe := s != "" && s[0] != '-'
+	for _, r := range s {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' || r == '/') {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func (rt meshRuntime) cmdTokenList(opts meshCLIOptions) error {
@@ -1225,7 +1241,7 @@ func (rt meshRuntime) cmdJoin(opts meshCLIOptions) error {
 	if err != nil {
 		return err
 	}
-	csrPEM, err := mesh.CreateNodeCSR(priv, nodeID, opts.name, reqRole, key)
+	csrPEM, err := mesh.CreateNodeCSRWithMeta(priv, nodeID, opts.name, reqRole, key, reg)
 	if err != nil {
 		return err
 	}
@@ -1928,22 +1944,28 @@ func buildClusterRolloutSummary(meshDir string, compiled mesh.CompiledCluster, r
 		RemoteSubStoreRequired: mesh.IsRemoteSubStoreConfigured(meshDir, compiled.SubStore),
 		SubMetaErr:             metaErr,
 	}
+	var guardErr error
 	if metaErr == nil {
 		if spec, sErr := currentDeclaration(meshDir); sErr == nil && spec.Kind != "" {
 			if trust, tErr := controlTrust(meshDir); tErr == nil {
 				if st, revoked, stErr := readSpecState(meshDir, trust); stErr == nil {
 					now := time.Now().UTC()
 					routeRep, baselines := loadClusterRouteObservationReport(meshDir, trust.NodeID, spec, compiled, recs, revoked, metaMap, nil, now)
-					guards, snapSynced, _ := evaluateClusterSubGuards(meshDir, spec, st, recs, revoked, compiled, metaMap, baselines, buildRouteHealthMap(routeRep), false, now)
-					opts.Guards = guards
-					opts.SnapshotSynced = snapSynced
+					guards, snapSynced, _, gErr := evaluateClusterSubGuardsWithErr(meshDir, spec, st, recs, revoked, compiled, metaMap, baselines, buildRouteHealthMap(routeRep), false, now)
+					if gErr != nil {
+						guardErr = gErr
+						opts.SubMetaErr = errors.Join(opts.SubMetaErr, gErr)
+					} else {
+						opts.Guards = guards
+						opts.SnapshotSynced = snapSynced
+					}
 				}
 			}
 		}
 	}
 	summary := mesh.BuildRolloutSummaryWithOptions(compiled, recs, metaMap, opts)
 	err := attachSecurityCleanup(meshDir, &summary, metaMap, metaErr)
-	return summary, errors.Join(metaErr, err)
+	return summary, errors.Join(metaErr, guardErr, err)
 }
 
 func (rt meshRuntime) waitForRollout(targetGen uint64, timeout time.Duration) (mesh.RolloutSummary, error) {
@@ -2530,6 +2552,13 @@ func (rt meshRuntime) cmdNodeKick(opts meshCLIOptions) error {
 		if kicked.NodeID != "" {
 			localCommitted = true
 			err = errors.Join(err, mesh.WithdrawStatic(meshDir, kicked.NodeID))
+			if aErr := mesh.AppendSecurityAuditEvent(meshDir, mesh.Event{
+				Level: "warn", Type: "NodeKicked",
+				NodeID: kicked.NodeID, NodeName: kicked.NodeName, Reason: "admin_kicked",
+				Message: fmt.Sprintf("管理员踢出节点 %s (ip=%s, id=%s)，证书已吊销并从集群移除", kicked.NodeName, formatHostOrDash(kicked.Status.Host), kicked.NodeID),
+			}); aErr != nil {
+				err = errors.Join(err, fmt.Errorf("写入安全审计日志失败：%w", aErr))
+			}
 		}
 		if err != nil {
 			return err
@@ -3222,7 +3251,10 @@ func (rt meshRuntime) cmdSubSync(opts meshCLIOptions, spec mesh.ClusterSpec) err
 		creds, _ := rt.loadSubStoreCreds()
 		now := time.Now().UTC()
 		routeRep, baselines := loadClusterRouteObservationReport(meshDir, trust.NodeID, spec, compiled, recs, revoked, metaMap, nil, now)
-		guards, _, _ := evaluateClusterSubGuards(meshDir, spec, st, recs, revoked, compiled, metaMap, baselines, buildRouteHealthMap(routeRep), opts.force, now)
+		guards, _, _, gErr := evaluateClusterSubGuardsWithErr(meshDir, spec, st, recs, revoked, compiled, metaMap, baselines, buildRouteHealthMap(routeRep), opts.force, now)
+		if gErr != nil {
+			return fmt.Errorf("评估订阅发布保护失败：%w", gErr)
+		}
 		var previews []object
 		for _, name := range compiled.SubOrder {
 			if opts.sub != "" && name != opts.sub {
@@ -3479,6 +3511,15 @@ func (rt meshRuntime) cmdRotateExit(opts meshCLIOptions) error {
 	if err := mesh.SaveAgentStatus(meshDir, st); err != nil {
 		return err
 	}
+	if id.IsControlPlane {
+		cpSrv, cpErr := mesh.NewControlPlaneServer(meshDir, nil)
+		if cpErr != nil {
+			return fmt.Errorf("已轮换本机出口凭据，但刷新控制面状态失败：%w", cpErr)
+		}
+		if _, _, uErr := cpSrv.UpdateControlPlaneSelfStatus(id.NodeID, st); uErr != nil {
+			return fmt.Errorf("已轮换本机出口凭据，但刷新控制面状态失败：%w", uErr)
+		}
+	}
 	if err := fixMeshOwnership(meshDir); err != nil {
 		return err
 	}
@@ -3539,6 +3580,13 @@ func (rt meshRuntime) cmdRevoke(opts meshCLIOptions) error {
 		if revoked.NodeID != "" {
 			localCommitted = true
 			err = errors.Join(err, mesh.WithdrawStatic(meshDir, revoked.NodeID))
+			if aErr := mesh.AppendSecurityAuditEvent(meshDir, mesh.Event{
+				Level: "warn", Type: "NodeRevoked",
+				NodeID: revoked.NodeID, NodeName: revoked.NodeName, Reason: "admin_revoked",
+				Message: fmt.Sprintf("管理员吊销节点 %s (ip=%s, id=%s) 证书并触发全网摘除", revoked.NodeName, formatHostOrDash(revoked.Status.Host), revoked.NodeID),
+			}); aErr != nil {
+				err = errors.Join(err, fmt.Errorf("写入安全审计日志失败：%w", aErr))
+			}
 		}
 		if err != nil {
 			return err

@@ -26,7 +26,7 @@ type meshSyncMeta struct {
 }
 
 func loadMeshSyncMeta(meshDir string) meshSyncMeta {
-	data, err := os.ReadFile(filepath.Join(meshDir, "sync_meta.json"))
+	data, err := mesh.ReadFileSafe(filepath.Join(meshDir, "sync_meta.json"), mesh.MaxMeshStateFileSize)
 	if err != nil {
 		return meshSyncMeta{}
 	}
@@ -797,8 +797,22 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 			})
 			continue
 		}
-		if pinnedIP.String() != up.Host {
-			up.ResolvedIP = pinnedIP.String()
+		pinnedStr := pinnedIP.String()
+		if pinnedStr != up.Host {
+			up.ResolvedIP = pinnedStr
+		}
+		// AUD-07: Prevent self-looping via either peer Host or resolved IP.
+		if isSelfAddr(up.Host) || (current.Host != "" && strings.EqualFold(up.Host, current.Host)) ||
+			isSelfAddr(pinnedStr) || (current.Host != "" && pinnedStr == current.Host) {
+			issue := fmt.Sprintf("%s (self_loop_upstream): 集群上游地址不能指向本机", pu.FinalName)
+			upstreamIssues = append(upstreamIssues, issue)
+			res.IsolatedPeers = append(res.IsolatedPeers, pu.FinalName)
+			_ = evLog.Append(mesh.Event{
+				Timestamp: now, Level: "warn", Type: "UpstreamPreflightFailed",
+				NodeID: id.NodeID, NodeName: id.NodeName, Reason: "self_loop_upstream",
+				Message: issue,
+			})
+			continue
 		}
 		if pu.Changed {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -1289,11 +1303,17 @@ func publishControlPlaneSubscriptionsDetailed(
 	prevMeta, _ := mesh.LoadSubPushMetaMap(meshDir)
 	routeRep, baselines := loadClusterRouteObservationReport(meshDir, controlNodeID, spec, compiled, records, revoked, prevMeta, nil, now)
 	routeHealth := buildRouteHealthMap(routeRep)
-	var revokedNodes []mesh.RevokedNode
-	if rs, rErr := mesh.LoadRevokedStore(filepath.Join(meshDir, "revoked.json")); rErr == nil {
-		revokedNodes = rs.Revoked
+	rs, rErr := mesh.LoadRevokedStore(filepath.Join(meshDir, "revoked.json"))
+	if rErr != nil {
+		pushErrors["_revoked"] = mesh.SanitizeMessage(fmt.Sprintf("读取吊销列表失败：%v", rErr))
+		return nil, nil, pushErrors
 	}
-	staticCleanup, _ := mesh.StaticCleanupStatus(meshDir)
+	revokedNodes := rs.Revoked
+	staticCleanup, scErr := mesh.StaticCleanupStatus(meshDir)
+	if scErr != nil && !errors.Is(scErr, os.ErrNotExist) {
+		pushErrors["_static_cleanup"] = mesh.SanitizeMessage(fmt.Sprintf("读取静态上游清理状态失败：%v", scErr))
+		return nil, nil, pushErrors
+	}
 
 	// Load optional external Sub-Store credentials strictly enforcing regular non-symlink,
 	// size cap, root ownership, and 0600 permissions.
@@ -1451,9 +1471,11 @@ func publishControlPlaneSubscriptionsDetailed(
 					meta.TargetID = targetID
 					prevTargetMatches := meta.LastPushedTargetID != "" && meta.LastPushedTargetID == targetID
 					alreadyCurrent := !forcePush && meta.LastPushedRev != "" && meta.LastPushedRev == agg.SubRevision && prevTargetMatches &&
-						(prevState == "" || prevState == mesh.SubStateVerified || prevState == mesh.SubStateHeld)
+						(prevState == "" || prevState == mesh.SubStateVerified || prevState == mesh.SubStateHeld) &&
+						eval.Decision != mesh.GuardDecisionBypassRevocation && eval.Decision != mesh.GuardDecisionBypassForce
+					alreadyVerifiedEmpty := len(agg.Routes) == 0 && agg.EmptyGuard && meta.LastPushedRouteCount == 0 && prevState == mesh.SubStateVerified
 
-					if alreadyCurrent && !(len(agg.Routes) == 0 && agg.EmptyGuard) {
+					if alreadyCurrent && (!(len(agg.Routes) == 0 && agg.EmptyGuard) || alreadyVerifiedEmpty) {
 						meta.State = mesh.SubStateVerified
 						meta.LastError = ""
 						meta.EmptyGuarded = false
@@ -1474,9 +1496,20 @@ func publishControlPlaneSubscriptionsDetailed(
 								Message: eval.Message,
 							})
 						}
+					} else if eval.Decision == mesh.GuardDecisionEmptyGuard {
+						safeErr := mesh.SanitizeMessage(eval.Message)
+						meta.EmptyGuarded = true
+						meta.State = mesh.SubStateFailed
+						meta.LastError = safeErr
+						pushErrors[name] = safeErr
+						_ = evLog.Append(mesh.Event{
+							Level: "error", Type: "SubStorePushFailed", Subscription: name, Reason: eval.Reason,
+							Message: safeErr,
+						}, backend.BackendURL)
 					} else {
+						allowEmptyOrForce := forcePush || eval.Decision == mesh.GuardDecisionBypassRevocation || eval.Decision == mesh.GuardDecisionBypassForce
 						ctx, cancel := context.WithTimeout(context.Background(), backend.Timeout.Duration+5*time.Second)
-						outcome, pErr := subClient.PushDetailed(ctx, backend, agg, &meta, forcePush)
+						outcome, pErr := subClient.PushDetailed(ctx, backend, agg, &meta, allowEmptyOrForce)
 						cancel()
 						if pErr != nil {
 							safeErr := mesh.SanitizeSubStoreError(pErr, backend).Error()
@@ -1493,22 +1526,38 @@ func publishControlPlaneSubscriptionsDetailed(
 							meta.LastPushedRoutes = mesh.BuildPushedRouteRefs(agg.Routes, records)
 							pushed = append(pushed, name)
 							if outcome.RemoteDriftedBefore {
-								_ = evLog.Append(mesh.Event{
+								driftEv := mesh.Event{
 									Level: "warn", Type: "SubStoreRemoteDriftDetected", Subscription: name,
 									Message: fmt.Sprintf("订阅 %s 推送前检测到远端内容已偏离本地上次确认记录（远端原 rev=%s），已按最新聚合覆盖恢复一致", name, shortHash(outcome.RemoteRevisionBefore)),
-								})
+								}
+								_ = evLog.Append(driftEv)
+								if aErr := mesh.AppendSecurityAuditEvent(meshDir, driftEv, backend.BackendURL); aErr != nil {
+									pushErrors["_audit"] = mesh.SanitizeMessage(fmt.Sprintf("写入安全审计日志失败：%v", aErr))
+								}
 							}
 							switch eval.Decision {
 							case mesh.GuardDecisionBypassRevocation:
-								_ = evLog.Append(mesh.Event{
-									Level: "warn", Type: "SubStoreGuardBypassedForRevocation", Subscription: name, Reason: eval.Reason,
+								evType := "SubStoreGuardBypassedForRevocation"
+								if eval.Reason == "revocation_bypass_empty" {
+									evType = "SubStoreEmptyGuardBypassedForRevocation"
+								}
+								bypassEv := mesh.Event{
+									Level: "warn", Type: evType, Subscription: name, Reason: eval.Reason,
 									Message: eval.Message,
-								})
+								}
+								_ = evLog.Append(bypassEv)
+								if aErr := mesh.AppendSecurityAuditEvent(meshDir, bypassEv, backend.BackendURL); aErr != nil {
+									pushErrors["_audit"] = mesh.SanitizeMessage(fmt.Sprintf("写入安全审计日志失败：%v", aErr))
+								}
 							case mesh.GuardDecisionBypassForce:
-								_ = evLog.Append(mesh.Event{
+								forceEv := mesh.Event{
 									Level: "warn", Type: "SubStoreGuardForced", Subscription: name, Reason: eval.Reason,
 									Message: eval.Message,
-								})
+								}
+								_ = evLog.Append(forceEv)
+								if aErr := mesh.AppendSecurityAuditEvent(meshDir, forceEv, backend.BackendURL); aErr != nil {
+									pushErrors["_audit"] = mesh.SanitizeMessage(fmt.Sprintf("写入安全审计日志失败：%v", aErr))
+								}
 							case mesh.GuardDecisionWarn:
 								_ = evLog.Append(mesh.Event{
 									Level: "warn", Type: "SubStorePublishWarned", Subscription: name, Reason: eval.Reason,
@@ -1517,7 +1566,7 @@ func publishControlPlaneSubscriptionsDetailed(
 							}
 							_ = evLog.Append(mesh.Event{
 								Level: "info", Type: "SubStorePushed", Subscription: name,
-								Message: fmt.Sprintf("订阅 %s 已无损推送并确认生效至外部 Sub-Store（%d 条有效线路，rev=%s）", name, len(agg.Routes), agg.SubRevision[:12]),
+								Message: fmt.Sprintf("订阅 %s 已无损推送并确认生效至外部 Sub-Store（%d 条有效线路，rev=%s）", name, len(agg.Routes), shortHash(agg.SubRevision)),
 							})
 						}
 					}

@@ -247,6 +247,39 @@ func requireControlPlaneRootTrust(meshDir, errMsg string) (mesh.RootTrust, mesh.
 	return trust, id, nil
 }
 
+func collectActivePublishedRoutes(recs []mesh.ClusterNodeRecord, revoked []string) []mesh.PublishedRoute {
+	sortedRecs := slices.Clone(recs)
+	slices.SortFunc(sortedRecs, func(a, b mesh.ClusterNodeRecord) int {
+		return strings.Compare(a.NodeID, b.NodeID)
+	})
+	var routes []mesh.PublishedRoute
+	for _, rec := range sortedRecs {
+		if rec.Role == mesh.RoleNone || (rec.LeaseState != mesh.LeaseReady && rec.LeaseState != mesh.LeaseSuspect) {
+			continue
+		}
+		for _, pr := range rec.Status.PublishedRoutes {
+			if pr.Host == "" || pr.Port <= 0 || pr.Port > 65535 {
+				continue
+			}
+			// Never allow one node to publish or spoof another node's routes.
+			if pr.EntryNodeID != rec.NodeID {
+				continue
+			}
+			if pr.ExitKind == "mesh" {
+				if _, exitRevoked := slices.BinarySearch(revoked, pr.ExitKey); exitRevoked {
+					continue
+				}
+			}
+			pr.EntryNodeName = rec.NodeName
+			pr.EntryRole = rec.Role
+			routes = append(routes, pr)
+		}
+	}
+	mesh.SortPublishedRoutes(routes)
+	mesh.DisambiguateDisplayNames(routes)
+	return routes
+}
+
 func showClusterList(statePath, subFilter, nodeFilter, roleFilter string, jsonOutput bool, out io.Writer) error {
 	meshDir := meshDirForState(statePath)
 	if _, _, err := requireControlPlaneRootTrust(meshDir, "--cluster 仅可在控制机上执行"); err != nil {
@@ -256,11 +289,12 @@ func showClusterList(statePath, subFilter, nodeFilter, roleFilter string, jsonOu
 	if err != nil {
 		return err
 	}
-	st := cpSrv.StateSnapshot()
-	recs := make([]mesh.ClusterNodeRecord, 0, len(st.Nodes))
-	for _, r := range st.Nodes {
-		recs = append(recs, r)
+	revoked, err := mesh.RevokedIDs(meshDir)
+	if err != nil {
+		return err
 	}
+	st := cpSrv.StateSnapshot()
+	recs := mesh.ManagedRecords(st, revoked)
 	compiled := cpSrv.CompiledSnapshot()
 	type publicClusterRoute struct {
 		EntryNodeName string `json:"entry_node"`
@@ -317,14 +351,8 @@ func showClusterList(statePath, subFilter, nodeFilter, roleFilter string, jsonOu
 			subs = append(subs, view)
 		}
 	} else {
-		// No cluster.yaml yet: list all verified routes published across active nodes.
-		var all []mesh.PublishedRoute
-		for _, r := range recs {
-			if r.LeaseState == mesh.LeaseReady || r.LeaseState == mesh.LeaseSuspect {
-				all = append(all, r.Status.PublishedRoutes...)
-			}
-		}
-		mesh.SortPublishedRoutes(all)
+		// No cluster.yaml yet: list all verified routes published across active non-revoked nodes.
+		all := collectActivePublishedRoutes(recs, revoked)
 		view := subListView{Name: "all", Format: "uri", Routes: make([]publicClusterRoute, 0, len(all))}
 		for _, r := range all {
 			if nodeFilter != "" && !strings.EqualFold(r.EntryNodeName, nodeFilter) {
@@ -367,11 +395,12 @@ func exportCluster(statePath, subName, format, protocolFilter, outPath string, s
 	if err != nil {
 		return err
 	}
-	st := cpSrv.StateSnapshot()
-	recs := make([]mesh.ClusterNodeRecord, 0, len(st.Nodes))
-	for _, r := range st.Nodes {
-		recs = append(recs, r)
+	revoked, err := mesh.RevokedIDs(meshDir)
+	if err != nil {
+		return err
 	}
+	st := cpSrv.StateSnapshot()
+	recs := mesh.ManagedRecords(st, revoked)
 	compiled := cpSrv.CompiledSnapshot()
 
 	var routes []mesh.PublishedRoute
@@ -404,24 +433,19 @@ func exportCluster(statePath, subName, format, protocolFilter, outPath string, s
 				return err
 			}
 			for _, r := range agg.Routes {
-				if seenSem[r.SemanticKey()] || seenConn[r.ConnectionFingerprint()] {
+				connKey := r.EntryNodeID + "|" + r.ConnectionFingerprint()
+				if seenSem[r.SemanticKey()] || seenConn[connKey] {
 					continue
 				}
 				seenSem[r.SemanticKey()] = true
-				seenConn[r.ConnectionFingerprint()] = true
+				seenConn[connKey] = true
 				routes = append(routes, r)
 			}
 		}
 		mesh.SortPublishedRoutes(routes)
 		mesh.DisambiguateDisplayNames(routes)
 	} else {
-		for _, rec := range recs {
-			if rec.LeaseState == mesh.LeaseReady || rec.LeaseState == mesh.LeaseSuspect {
-				routes = append(routes, rec.Status.PublishedRoutes...)
-			}
-		}
-		mesh.SortPublishedRoutes(routes)
-		mesh.DisambiguateDisplayNames(routes)
+		routes = collectActivePublishedRoutes(recs, revoked)
 	}
 
 	if protocolFilter != "" {

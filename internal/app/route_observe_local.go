@@ -148,14 +148,28 @@ func activeRouteTargets(n node, nodeID string) ([]route, []mesh.RouteTargetMeta)
 	return paths, metas
 }
 
-func loadLocalMeshIdentityForObserve(meshDir string) (nodeID, nodeName string, isCP bool, joined bool) {
-	if trust, err := mesh.LoadRootTrust(meshDir); err == nil {
-		return trust.NodeID, trust.NodeName, trust.IsControlPlane, true
+var effectiveUIDFunc = os.Geteuid
+
+func loadLocalMeshIdentityForObserve(meshDir string) (nodeID, nodeName string, isCP bool, joined bool, err error) {
+	trust, trustErr := mesh.LoadRootTrust(meshDir)
+	if trustErr == nil {
+		return trust.NodeID, trust.NodeName, trust.IsControlPlane, true, nil
 	}
-	if id, err := mesh.LoadAgentIdentity(meshDir); err == nil && id.NodeID != "" {
-		return id.NodeID, id.NodeName, id.IsControlPlane, true
+	// AUD-13: If root_trust.json exists (including symlink, bad permissions, or corrupt JSON),
+	// fail closed and NEVER fall back to unprivileged-writable agent/identity.json.
+	if !errors.Is(trustErr, mesh.ErrRootTrustMissing) && !os.IsNotExist(trustErr) {
+		return "", "", false, false, trustErr
 	}
-	return "", "", false, false
+	id, idErr := mesh.LoadAgentIdentity(meshDir)
+	if idErr != nil || id.NodeID == "" {
+		return "", "", false, false, nil
+	}
+	// When running as root (euid == 0), NEVER escalate IsControlPlane from
+	// _xrayctl-mesh-writable agent/identity.json.
+	if effectiveUIDFunc() == 0 {
+		return id.NodeID, id.NodeName, false, true, nil
+	}
+	return id.NodeID, id.NodeName, id.IsControlPlane, true, nil
 }
 
 func classifyRouteFailure(r routeResult) (mesh.RouteFailureStage, string) {
@@ -192,8 +206,8 @@ func routeKeyForResult(r routeResult) route {
 // Never affects deployment exit codes or standalone diagnostic behavior.
 func recordLocalRouteResults(statePath string, n node, source mesh.RouteSampleSource, results []routeResult, now time.Time) {
 	meshDir := meshDirForState(statePath)
-	nodeID, nodeName, isCP, joined := loadLocalMeshIdentityForObserve(meshDir)
-	if !joined || nodeID == "" {
+	nodeID, nodeName, isCP, joined, idErr := loadLocalMeshIdentityForObserve(meshDir)
+	if idErr != nil || !joined || nodeID == "" {
 		return
 	}
 	if now.IsZero() {
@@ -258,8 +272,8 @@ func recordLocalRouteResults(statePath string, n node, source mesh.RouteSampleSo
 // whose TargetVersion changed, and refreshes the ProbeEnabled flag in the summary.
 func syncLocalRouteObservations(statePath string, n node, now time.Time) {
 	meshDir := meshDirForState(statePath)
-	nodeID, nodeName, isCP, joined := loadLocalMeshIdentityForObserve(meshDir)
-	if !joined || nodeID == "" {
+	nodeID, nodeName, isCP, joined, idErr := loadLocalMeshIdentityForObserve(meshDir)
+	if idErr != nil || !joined || nodeID == "" {
 		return
 	}
 	if now.IsZero() {

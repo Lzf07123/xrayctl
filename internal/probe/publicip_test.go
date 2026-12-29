@@ -14,7 +14,11 @@ func TestIsPublicIPv4(t *testing.T) {
 			t.Fatalf("expected public IPv4: %s", valid)
 		}
 	}
-	for _, invalid := range []string{"127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "100.64.0.1", "169.254.169.254", "2001:db8::1", "example.com", ""} {
+	for _, invalid := range []string{
+		"127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "100.64.0.1", "169.254.169.254",
+		"198.18.0.1", "198.19.255.254", "192.0.0.1", "0.0.0.0", "224.0.0.1", "240.0.0.1",
+		"::ffff:1.1.1.1", "2001:db8::1", "example.com", "",
+	} {
 		if IsPublicIPv4(invalid) {
 			t.Fatalf("expected non-public IPv4 rejected: %s", invalid)
 		}

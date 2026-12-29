@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"encoding/pem"
@@ -10,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -17,7 +19,64 @@ import (
 	"xrayctl/internal/probe"
 )
 
-const defaultSNIDir = "/etc/xrayctl/sni.d"
+const (
+	defaultSNIDir    = "/etc/xrayctl/sni.d"
+	maxSNIDirEntries = 64
+	maxSNIPEMBlocks  = 16
+)
+
+func validateSNIPath(path string, isDir bool) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("授权路径不能是符号链接 %s", path)
+	}
+	if isDir {
+		if !info.IsDir() {
+			return errors.New("授权目录必须是普通目录")
+		}
+	} else if !info.Mode().IsRegular() {
+		return fmt.Errorf("授权文件必须是普通文件 %s", path)
+	}
+	if info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+		return fmt.Errorf("授权路径不得设置特殊权限位 %s", path)
+	}
+	if info.Mode().Perm()&0022 != 0 {
+		return fmt.Errorf("授权路径不得对同组或其他用户可写 %s", path)
+	}
+	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
+		if !rootOwned(info) {
+			return fmt.Errorf("授权路径必须归属 root %s", path)
+		}
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return err
+		}
+		strictDefault := abs == defaultSNIDir || strings.HasPrefix(abs, defaultSNIDir+string(filepath.Separator))
+		for p := filepath.Dir(abs); ; p = filepath.Dir(p) {
+			pinfo, err := os.Lstat(p)
+			if err != nil {
+				return err
+			}
+			if pinfo.Mode()&os.ModeSymlink != 0 || !pinfo.IsDir() {
+				return fmt.Errorf("授权父目录不能是符号链接 %s", p)
+			}
+			if !rootOwned(pinfo) || pinfo.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 {
+				return fmt.Errorf("授权父目录权限或归属异常 %s", p)
+			}
+			if pinfo.Mode().Perm()&0022 != 0 && (strictDefault || pinfo.Mode()&os.ModeSticky == 0) {
+				return fmt.Errorf("授权父目录不得对同组或其他用户可写 %s", p)
+			}
+			parent := filepath.Dir(p)
+			if parent == p {
+				break
+			}
+		}
+	}
+	return nil
+}
 
 // The directory is an explicit inventory. Never follow links or expand
 // wildcards, and never use names from certificates fetched over the network.
@@ -25,6 +84,9 @@ func candidates(o options) ([]string, error) {
 	if o.pool != "" {
 		if o.sniDir != "" {
 			return nil, errors.New("--sni-directory 与 --sni-file 互斥")
+		}
+		if err := validateSNIPath(o.pool, false); err != nil {
+			return nil, err
 		}
 		data, err := managedFile(o.pool)
 		if err != nil {
@@ -36,17 +98,27 @@ func candidates(o options) ([]string, error) {
 	if dir == "" {
 		dir = defaultSNIDir
 	}
-	info, err := os.Lstat(dir)
+	if err := validateSNIPath(dir, true); err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("请提供授权目录或 --sni-file，%w", err)
+		}
+		return nil, err
+	}
+	dirFile, err := openDirNoFollow(dir)
 	if err != nil {
 		return nil, fmt.Errorf("请提供授权目录或 --sni-file，%w", err)
 	}
-	if !info.IsDir() {
-		return nil, errors.New("授权目录必须是普通目录")
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
+	entries, err := dirFile.ReadDir(maxSNIDirEntries + 1)
+	_ = dirFile.Close()
+	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
+	if len(entries) > maxSNIDirEntries {
+		return nil, fmt.Errorf("授权目录 %s 文件数量超过上限 (%d)", dir, maxSNIDirEntries)
+	}
+	slices.SortFunc(entries, func(a, b os.DirEntry) int {
+		return strings.Compare(a.Name(), b.Name())
+	})
 	var pool strings.Builder
 	for _, entry := range entries {
 		ext := filepath.Ext(entry.Name())
@@ -54,6 +126,9 @@ func candidates(o options) ([]string, error) {
 			continue
 		}
 		path := filepath.Join(dir, entry.Name())
+		if err := validateSNIPath(path, false); err != nil {
+			return nil, err
+		}
 		data, err := managedFile(path)
 		if err != nil {
 			return nil, err
@@ -62,25 +137,52 @@ func candidates(o options) ([]string, error) {
 			pool.WriteString(data)
 			pool.WriteByte('\n')
 		} else {
-			block, _ := pem.Decode([]byte(data))
-			if block == nil || block.Type != "CERTIFICATE" || strings.Contains(data, "PRIVATE KEY-----") {
+			if strings.Contains(data, "PRIVATE KEY-----") {
 				return nil, fmt.Errorf("%s 应只包含 PEM 公共证书", path)
 			}
-			cert, err := x509.ParseCertificate(block.Bytes)
-			if err != nil || cert.IsCA {
-				return nil, fmt.Errorf("%s 缺少有效站点证书", path)
-			}
-			for _, name := range cert.DNSNames {
-				if strings.HasPrefix(name, "*.") {
+			rest := []byte(data)
+			leafCount := 0
+			blockCount := 0
+			for {
+				rest = bytes.TrimSpace(rest)
+				if len(rest) == 0 {
+					break
+				}
+				blockCount++
+				if blockCount > maxSNIPEMBlocks {
+					return nil, fmt.Errorf("%s 包含过多 PEM 区块", path)
+				}
+				block, next := pem.Decode(rest)
+				if block == nil {
+					return nil, fmt.Errorf("%s 包含无效或截断的 PEM 数据", path)
+				}
+				if block.Type != "CERTIFICATE" {
+					return nil, fmt.Errorf("%s 应只包含 PEM 公共证书", path)
+				}
+				cert, err := x509.ParseCertificate(block.Bytes)
+				if err != nil {
+					return nil, fmt.Errorf("%s 缺少有效站点证书，%w", path, err)
+				}
+				rest = next
+				if cert.IsCA {
 					continue
 				}
-				// A SAN must be one exact name, never a list or a comment.
-				names, err := probe.Domains(name)
-				if err != nil || len(names) != 1 || names[0] != strings.ToLower(name) {
-					return nil, fmt.Errorf("%s 包含无效的 DNS 名称", path)
+				leafCount++
+				for _, name := range cert.DNSNames {
+					if strings.HasPrefix(name, "*.") {
+						continue
+					}
+					// A SAN must be one exact name, never a list or a comment.
+					names, err := probe.Domains(name)
+					if err != nil || len(names) != 1 || names[0] != strings.ToLower(name) {
+						return nil, fmt.Errorf("%s 包含无效的 DNS 名称", path)
+					}
+					pool.WriteString(names[0])
+					pool.WriteByte('\n')
 				}
-				pool.WriteString(names[0])
-				pool.WriteByte('\n')
+			}
+			if leafCount == 0 {
+				return nil, fmt.Errorf("%s 缺少有效站点证书", path)
 			}
 		}
 		if pool.Len() > 65536 {

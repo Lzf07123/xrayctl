@@ -1,14 +1,18 @@
 package app
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
+	"unsafe"
 )
 
 // hasCapSysPtrace reports whether the current process holds CAP_SYS_PTRACE
@@ -137,7 +141,10 @@ func verifyChildDroppedPrivileges(pid int, wantUID, wantGID uint32) error {
 }
 
 func parseProcStatusDroppedPrivileges(status string, wantUID, wantGID uint32) error {
-	var seenUID, seenGID, seenCapEff, seenCapPrm bool
+	if wantUID == 0 || wantGID == 0 {
+		return errors.New("临时核心进程目标降权 UID/GID 不能为 0")
+	}
+	var seenUID, seenGID, seenGroups, seenCapEff, seenCapPrm, seenCapInh, seenCapAmb bool
 	for _, line := range strings.Split(status, "\n") {
 		if val, ok := strings.CutPrefix(line, "Uid:"); ok {
 			fields := strings.Fields(val)
@@ -165,10 +172,15 @@ func parseProcStatusDroppedPrivileges(status string, wantUID, wantGID uint32) er
 			seenGID = true
 		} else if val, ok := strings.CutPrefix(line, "Groups:"); ok {
 			for _, f := range strings.Fields(val) {
-				if v, err := strconv.ParseUint(f, 10, 32); err == nil && v == 0 {
+				v, err := strconv.ParseUint(f, 10, 32)
+				if err != nil {
+					return fmt.Errorf("临时核心进程 Groups 状态格式异常 (%q)", strings.TrimSpace(val))
+				}
+				if v == 0 {
 					return errors.New("临时核心进程仍保留 root (gid=0) 附加用户组")
 				}
 			}
+			seenGroups = true
 		} else if val, ok := strings.CutPrefix(line, "CapEff:"); ok {
 			mask, err := strconv.ParseUint(strings.TrimSpace(val), 16, 64)
 			if err != nil || mask != 0 {
@@ -181,12 +193,107 @@ func parseProcStatusDroppedPrivileges(status string, wantUID, wantGID uint32) er
 				return fmt.Errorf("临时核心进程仍保留许可特权能力 (CapPrm=%s)", strings.TrimSpace(val))
 			}
 			seenCapPrm = true
+		} else if val, ok := strings.CutPrefix(line, "CapInh:"); ok {
+			mask, err := strconv.ParseUint(strings.TrimSpace(val), 16, 64)
+			if err != nil || mask != 0 {
+				return fmt.Errorf("临时核心进程仍保留可继承特权能力 (CapInh=%s)", strings.TrimSpace(val))
+			}
+			seenCapInh = true
+		} else if val, ok := strings.CutPrefix(line, "CapAmb:"); ok {
+			mask, err := strconv.ParseUint(strings.TrimSpace(val), 16, 64)
+			if err != nil || mask != 0 {
+				return fmt.Errorf("临时核心进程仍保留环境特权能力 (CapAmb=%s)", strings.TrimSpace(val))
+			}
+			seenCapAmb = true
 		}
 	}
-	if !seenUID || !seenGID || !seenCapEff || !seenCapPrm {
+	if !seenUID || !seenGID || !seenGroups || !seenCapEff || !seenCapPrm || !seenCapInh || !seenCapAmb {
 		return errors.New("临时核心进程 /proc/pid/status 缺少必需的降权校验字段")
 	}
 	return nil
+}
+
+// verifyUnixPeerPID confirms via SO_PEERCRED that the peer listening on a local
+// Unix domain socket matches the expected child process PID (and UID when
+// privilege drop was enforced).
+func verifyUnixPeerPID(conn net.Conn, wantPID int, wantUID uint32, checkUID bool) error {
+	uc, ok := conn.(*net.UnixConn)
+	if !ok {
+		return errors.New("本地隧道连接不是 Unix 域套接字")
+	}
+	rawConn, err := uc.SyscallConn()
+	if err != nil {
+		return fmt.Errorf("无法校验本地隧道套接字进程凭据，%w", err)
+	}
+	var ucred *syscall.Ucred
+	var ctlErr error
+	if err := rawConn.Control(func(fd uintptr) {
+		ucred, ctlErr = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
+	}); err != nil {
+		return fmt.Errorf("读取本地隧道套接字进程凭据失败，%w", err)
+	}
+	if ctlErr != nil {
+		return fmt.Errorf("本地隧道 SO_PEERCRED 校验失败，%w", ctlErr)
+	}
+	if wantPID <= 0 || int(ucred.Pid) != wantPID {
+		return fmt.Errorf("本地隧道套接字归属进程不匹配（pid=%d，期望 %d）", ucred.Pid, wantPID)
+	}
+	if checkUID && ucred.Uid != wantUID {
+		return fmt.Errorf("本地隧道套接字归属用户不匹配（uid=%d，期望 %d）", ucred.Uid, wantUID)
+	}
+	return nil
+}
+
+func parseProcStatusNameAndPPid(status string) (string, int) {
+	var name string
+	var ppid int
+	for _, line := range strings.Split(status, "\n") {
+		if val, ok := strings.CutPrefix(line, "Name:"); ok {
+			name = strings.TrimSpace(val)
+		} else if val, ok := strings.CutPrefix(line, "PPid:"); ok {
+			ppid, _ = strconv.Atoi(strings.TrimSpace(val))
+		}
+	}
+	return name, ppid
+}
+
+// hasSSHDAncestor walks /proc/<pid>/status upward from the parent process to
+// detect an active SSH session even when sudo env_reset strips SSH_* variables.
+func hasSSHDAncestor() bool {
+	pid := os.Getppid()
+	seen := make(map[int]bool, 16)
+	for range 64 {
+		if pid <= 1 || seen[pid] {
+			return false
+		}
+		seen[pid] = true
+		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+		if err != nil {
+			return false
+		}
+		name, ppid := parseProcStatusNameAndPPid(string(data))
+		if name == "sshd" || name == "sshd-session" || strings.HasPrefix(name, "sshd:") {
+			return true
+		}
+		pid = ppid
+	}
+	return false
+}
+
+func openDirNoFollow(dir string) (*os.File, error) {
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("拒绝打开符号链接目录 %s", dir)
+		}
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), dir)
+	if f == nil {
+		_ = syscall.Close(fd)
+		return nil, fmt.Errorf("无法打开目录 %s", dir)
+	}
+	return f, nil
 }
 
 func rootOwned(info os.FileInfo) bool {
@@ -210,12 +317,15 @@ func meshGroupOwned(info os.FileInfo) bool {
 }
 
 // safeChownChmodDir opens dir with O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC and applies
-// fchown/fchmod on the file descriptor (never following symlinks).
+// fchmod(tight) -> fchown -> fchmod(mode) on the file descriptor (never following symlinks).
 func safeChownChmodDir(dir string, uid, gid int, mode uint32) error {
 	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) {
 			return nil
+		}
+		if errors.Is(err, syscall.ELOOP) {
+			return fmt.Errorf("拒绝修改托管目录路径上的符号链接 %s", dir)
 		}
 		return err
 	}
@@ -227,6 +337,9 @@ func safeChownChmodDir(dir string, uid, gid int, mode uint32) error {
 	if st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
 		return fmt.Errorf("拒绝修改非目录 %s", dir)
 	}
+	if err := syscall.Fchmod(fd, mode&0700); err != nil {
+		return err
+	}
 	if err := syscall.Fchown(fd, uid, gid); err != nil {
 		return err
 	}
@@ -235,7 +348,8 @@ func safeChownChmodDir(dir string, uid, gid int, mode uint32) error {
 
 // safeChownChmodRegular opens dir/name with openat(O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC),
 // verifies it is a regular non-hardlinked file (S_IFREG, Nlink == 1), and applies
-// fchown/fchmod strictly on the open file descriptor (preventing root symlink/hardlink LPE).
+// fchmod(tight) -> fchown -> fchmod(mode) strictly on the open file descriptor
+// (preventing root symlink/hardlink LPE and over-permissive transition windows).
 func safeChownChmodRegular(path string, uid, gid int, mode uint32) error {
 	dir := filepath.Dir(path)
 	base := filepath.Base(path)
@@ -244,14 +358,20 @@ func safeChownChmodRegular(path string, uid, gid int, mode uint32) error {
 		if errors.Is(err, syscall.ENOENT) {
 			return nil
 		}
+		if errors.Is(err, syscall.ELOOP) {
+			return fmt.Errorf("拒绝修改托管目录路径上的符号链接 %s", dir)
+		}
 		return err
 	}
 	defer syscall.Close(dirfd)
 
 	fd, err := syscall.Openat(dirfd, base, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ELOOP) {
+		if errors.Is(err, syscall.ENOENT) {
 			return nil
+		}
+		if errors.Is(err, syscall.ELOOP) {
+			return fmt.Errorf("拒绝修改托管路径上的符号链接 %s", path)
 		}
 		return err
 	}
@@ -264,10 +384,104 @@ func safeChownChmodRegular(path string, uid, gid int, mode uint32) error {
 	if st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Nlink != 1 {
 		return fmt.Errorf("拒绝修改非普通文件或硬链接 %s", path)
 	}
+	if err := syscall.Fchmod(fd, mode&0700); err != nil {
+		return err
+	}
 	if err := syscall.Fchown(fd, uid, gid); err != nil {
 		return err
 	}
 	return syscall.Fchmod(fd, mode)
+}
+
+func unlinkatDir(dirfd int, base string) error {
+	const atRemoveDir = 0x200
+	p, err := syscall.BytePtrFromString(base)
+	if err != nil {
+		return err
+	}
+	_, _, errno := syscall.Syscall(syscall.SYS_UNLINKAT, uintptr(dirfd), uintptr(unsafe.Pointer(p)), uintptr(atRemoveDir))
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+// safeRepairAgentTrigger enforces ownership/mode on an agent-writable trigger
+// file (agent/sync.trigger). If a compromised unprivileged agent planted a
+// symlink, directory, FIFO, socket, or hardlink (Nlink > 1), it safely unlinks
+// or atomically quarantines the entry relative to dirfd without dereferencing
+// or descending into it, then recreates a clean regular file with the target
+// owner and mode so root reconciliation cannot be bricked.
+func safeRepairAgentTrigger(path string, uid, gid int, mode uint32) error {
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+	dirfd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ENOENT) {
+			return nil
+		}
+		if errors.Is(err, syscall.ELOOP) {
+			return fmt.Errorf("拒绝修改托管目录路径上的符号链接 %s", dir)
+		}
+		return err
+	}
+	defer syscall.Close(dirfd)
+
+	fd, err := syscall.Openat(dirfd, base, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err == nil {
+		var st syscall.Stat_t
+		statErr := syscall.Fstat(fd, &st)
+		if statErr == nil && st.Mode&syscall.S_IFMT == syscall.S_IFREG && st.Nlink == 1 {
+			defer syscall.Close(fd)
+			if err := syscall.Fchmod(fd, mode&0700); err != nil {
+				return err
+			}
+			if err := syscall.Fchown(fd, uid, gid); err != nil {
+				return err
+			}
+			return syscall.Fchmod(fd, mode)
+		}
+		isDir := statErr == nil && st.Mode&syscall.S_IFMT == syscall.S_IFDIR
+		_ = syscall.Close(fd)
+		if statErr != nil {
+			return statErr
+		}
+		if isDir {
+			if rmErr := unlinkatDir(dirfd, base); rmErr != nil {
+				var rnd [8]byte
+				_, _ = rand.Read(rnd[:])
+				quarantine := fmt.Sprintf(".%s.quarantine-%s", base, hex.EncodeToString(rnd[:]))
+				if renErr := syscall.Renameat(dirfd, base, dirfd, quarantine); renErr != nil {
+					return fmt.Errorf("隔离异常目录 %s 失败，%w", path, renErr)
+				}
+			}
+		} else {
+			if ulErr := syscall.Unlinkat(dirfd, base); ulErr != nil && !errors.Is(ulErr, syscall.ENOENT) {
+				return fmt.Errorf("移除异常触发文件 %s 失败，%w", path, ulErr)
+			}
+		}
+	} else if errors.Is(err, syscall.ENOENT) {
+		return nil
+	} else if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENXIO) {
+		if ulErr := syscall.Unlinkat(dirfd, base); ulErr != nil && !errors.Is(ulErr, syscall.ENOENT) {
+			return fmt.Errorf("移除异常符号链接/套接字 %s 失败，%w", path, ulErr)
+		}
+	} else {
+		return err
+	}
+
+	newFD, err := syscall.Openat(dirfd, base, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	if err != nil {
+		return fmt.Errorf("重建触发文件 %s 失败，%w", path, err)
+	}
+	defer syscall.Close(newFD)
+	if err := syscall.Fchmod(newFD, mode&0700); err != nil {
+		return err
+	}
+	if err := syscall.Fchown(newFD, uid, gid); err != nil {
+		return err
+	}
+	return syscall.Fchmod(newFD, mode)
 }
 
 // safeCreateRegularIfMissing atomically creates an empty regular file with

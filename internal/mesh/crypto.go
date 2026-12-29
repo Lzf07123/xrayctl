@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -175,8 +176,20 @@ func VerifyCACertHash(cert *x509.Certificate, expected string) error {
 	return nil
 }
 
+var oidNodeRegion = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 59999, 1, 1}
+
 // CreateNodeCSR builds a signed PKCS#10 CSR for a node.
 func CreateNodeCSR(priv ed25519.PrivateKey, nodeID, nodeName, role string, staticKey ...string) (string, error) {
+	var sk string
+	if len(staticKey) > 0 {
+		sk = staticKey[0]
+	}
+	return CreateNodeCSRWithMeta(priv, nodeID, nodeName, role, sk, "")
+}
+
+// CreateNodeCSRWithMeta builds a signed PKCS#10 CSR binding optional static
+// recipient key and normalized region into the signed CSR attributes.
+func CreateNodeCSRWithMeta(priv ed25519.PrivateKey, nodeID, nodeName, role, staticKey, region string) (string, error) {
 	tmpl := &x509.CertificateRequest{
 		Subject: pkix.Name{
 			CommonName:         nodeID,
@@ -184,8 +197,18 @@ func CreateNodeCSR(priv ed25519.PrivateKey, nodeID, nodeName, role string, stati
 			OrganizationalUnit: []string{"role:" + role, "name:" + nodeName},
 		},
 	}
-	if len(staticKey) > 0 {
-		tmpl.Subject.SerialNumber = "static-v1:" + staticKey[0]
+	if staticKey != "" {
+		tmpl.Subject.SerialNumber = "static-v1:" + staticKey
+	}
+	if reg := NormalizeRegion(region); reg != "" {
+		val, err := asn1.Marshal(reg)
+		if err != nil {
+			return "", err
+		}
+		tmpl.ExtraExtensions = append(tmpl.ExtraExtensions, pkix.Extension{
+			Id:    oidNodeRegion,
+			Value: val,
+		})
 	}
 	der, err := x509.CreateCertificateRequest(rand.Reader, tmpl, priv)
 	if err != nil {
@@ -209,6 +232,46 @@ func csrStaticKey(req string) string {
 		return ""
 	}
 	return key
+}
+
+// parseCSRRegion extracts the optional signed region extension from a CSR.
+// Read only after ParseAndVerifyCSR has authenticated the request.
+func parseCSRRegion(req string) (region string, present bool, err error) {
+	block, _ := pem.Decode([]byte(req))
+	if block == nil {
+		return "", false, errors.New("无法解析 CSR PEM")
+	}
+	csr, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		return "", false, err
+	}
+	for _, ext := range csr.Extensions {
+		if ext.Id.Equal(oidNodeRegion) {
+			if present {
+				return "", true, errors.New("CSR 包含重复的地区扩展")
+			}
+			var raw string
+			rest, err := asn1.Unmarshal(ext.Value, &raw)
+			if err != nil || len(rest) != 0 {
+				return "", true, errors.New("CSR 地区扩展格式无效")
+			}
+			norm := NormalizeRegion(raw)
+			if norm == "" {
+				return "", true, errors.New("CSR 地区扩展值无效")
+			}
+			region = norm
+			present = true
+		}
+	}
+	return region, present, nil
+}
+
+func csrRegion(req string) string {
+	reg, present, err := parseCSRRegion(req)
+	if err != nil || !present {
+		return ""
+	}
+	return reg
 }
 
 // ParseAndVerifyCSR parses a PEM CSR, checks its signature, and returns the
@@ -542,6 +605,166 @@ func verifyNodeSpecSignature(spec NodeSpec, caCertPEM string, now time.Time, mig
 	}
 	if !ed25519.Verify(pub, nodeSpecSigningPayload(spec), sigBytes) {
 		return errors.New("NodeSpec 控制面签名校验失败")
+	}
+	return nil
+}
+
+// ExitEndpointsSignPayload builds the deterministic domain-separated JSON
+// payload covered by ExitEndpointsProof.
+func ExitEndpointsSignPayload(clusterID, nodeID, host string, eps []ExitEndpoint) []byte {
+	norm := make([]ExitEndpoint, len(eps))
+	for i, ep := range eps {
+		norm[i] = ExitEndpoint{
+			Protocol:  strings.ToLower(strings.TrimSpace(ep.Protocol)),
+			Host:      strings.TrimSpace(ep.Host),
+			Port:      ep.Port,
+			SNI:       strings.TrimSpace(ep.SNI),
+			UUID:      strings.TrimSpace(ep.UUID),
+			PublicKey: strings.TrimSpace(ep.PublicKey),
+			ShortID:   strings.TrimSpace(ep.ShortID),
+			Auth:      strings.TrimSpace(ep.Auth),
+			Pin:       strings.TrimSpace(ep.Pin),
+		}
+	}
+	slices.SortFunc(norm, func(a, b ExitEndpoint) int {
+		if c := strings.Compare(a.Protocol, b.Protocol); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.Host, b.Host); c != 0 {
+			return c
+		}
+		if a.Port != b.Port {
+			if a.Port < b.Port {
+				return -1
+			}
+			return 1
+		}
+		if c := strings.Compare(a.SNI, b.SNI); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.UUID, b.UUID); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.PublicKey, b.PublicKey); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.ShortID, b.ShortID); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.Auth, b.Auth); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Pin, b.Pin)
+	})
+	raw, _ := json.Marshal(struct {
+		Domain    string         `json:"domain"`
+		ClusterID string         `json:"cluster_id"`
+		NodeID    string         `json:"node_id"`
+		Host      string         `json:"host"`
+		Endpoints []ExitEndpoint `json:"endpoints"`
+	}{
+		Domain:    "xrayctl-mesh-exit-endpoints-v1",
+		ClusterID: strings.TrimSpace(clusterID),
+		NodeID:    strings.TrimSpace(nodeID),
+		Host:      strings.TrimSpace(host),
+		Endpoints: norm,
+	})
+	return raw
+}
+
+// SignExitEndpointsProof signs a node's advertised ExitEndpoints with either
+// the member's CA-issued client certificate/key or the control plane's root-only
+// SpecCert/SpecKey.
+func SignExitEndpointsProof(clusterID, nodeID, host string, eps []ExitEndpoint, certPEM, keyPEM string, now time.Time) (*ExitEndpointsProof, error) {
+	if strings.TrimSpace(clusterID) == "" || strings.TrimSpace(nodeID) == "" || len(eps) == 0 {
+		return nil, errors.New("缺少出口端点或节点身份，无法签名")
+	}
+	if strings.TrimSpace(certPEM) == "" || strings.TrimSpace(keyPEM) == "" {
+		return nil, errors.New("缺少签名证书或私钥")
+	}
+	cert, err := ParseCertPEM(certPEM)
+	if err != nil || cert.IsCA {
+		return nil, errors.New("出口端点签名证书无效")
+	}
+	priv, err := ParsePrivateKeyPEM(keyPEM)
+	if err != nil {
+		return nil, err
+	}
+	pub, ok := cert.PublicKey.(ed25519.PublicKey)
+	if !ok || !priv.Public().(ed25519.PublicKey).Equal(pub) {
+		return nil, errors.New("出口端点签名证书与私钥不匹配")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	sig := ed25519.Sign(priv, ExitEndpointsSignPayload(clusterID, nodeID, host, eps))
+	return &ExitEndpointsProof{
+		CertPEM:   strings.TrimSpace(certPEM),
+		Signature: base64.RawURLEncoding.EncodeToString(sig),
+		SignedAt:  now.UTC(),
+	}, nil
+}
+
+// VerifyExitEndpointsProof verifies a node's ExitEndpointsProof against the
+// cluster CA. Member proofs require a non-expired clientAuth cert bound to
+// (clusterID, nodeID); control-plane proofs require the root-only SpecCert
+// (ExtKeyUsageCodeSigning, ControlDomain, Locality==clusterID).
+func VerifyExitEndpointsProof(proof *ExitEndpointsProof, caCertPEM, clusterID, nodeID, host string, eps []ExitEndpoint, isControlPlane bool, now time.Time) error {
+	if proof == nil || strings.TrimSpace(proof.CertPEM) == "" || strings.TrimSpace(proof.Signature) == "" {
+		return errors.New("缺少出口端点签名证明")
+	}
+	if strings.TrimSpace(caCertPEM) == "" || strings.TrimSpace(clusterID) == "" || strings.TrimSpace(nodeID) == "" || len(eps) == 0 {
+		return errors.New("出口端点签名校验参数无效")
+	}
+	cert, err := ParseCertPEM(proof.CertPEM)
+	if err != nil || cert.IsCA {
+		return errors.New("出口端点证明证书无效")
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM([]byte(caCertPEM)) {
+		return errors.New("加载集群 CA 证书失败")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	pub, ok := cert.PublicKey.(ed25519.PublicKey)
+	if !ok {
+		return errors.New("出口端点证明证书公钥类型非 Ed25519")
+	}
+	if isControlPlane {
+		if !slices.Contains(cert.ExtKeyUsage, x509.ExtKeyUsageCodeSigning) {
+			return errors.New("控制机出口端点证明必须使用专用配置签名证书")
+		}
+		if _, err := cert.Verify(x509.VerifyOptions{
+			DNSName:     ControlDomain,
+			Roots:       roots,
+			CurrentTime: now,
+			KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning},
+		}); err != nil {
+			return fmt.Errorf("控制机出口端点证明证书未通过 CA 验证，%w", err)
+		}
+		if len(cert.Subject.Locality) == 0 || cert.Subject.Locality[0] != clusterID {
+			return errors.New("控制机出口端点证明证书集群 ID 不匹配")
+		}
+	} else {
+		if _, err := cert.Verify(x509.VerifyOptions{
+			Roots:       roots,
+			CurrentTime: now,
+			KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		}); err != nil {
+			return fmt.Errorf("成员出口端点证明证书未通过 CA 验证，%w", err)
+		}
+		certID, _, _, certCluster, err := ExtractCertIdentity(cert)
+		if err != nil || certID != nodeID || certCluster != clusterID || NodeIDFromPublicKey(pub) != nodeID {
+			return errors.New("成员出口端点证明证书身份与节点不匹配")
+		}
+	}
+	sigBytes, err := base64.RawURLEncoding.DecodeString(proof.Signature)
+	if err != nil || len(sigBytes) != ed25519.SignatureSize {
+		return errors.New("出口端点证明签名编码无效")
+	}
+	if !ed25519.Verify(pub, ExitEndpointsSignPayload(clusterID, nodeID, host, eps), sigBytes) {
+		return errors.New("出口端点证明签名校验失败")
 	}
 	return nil
 }

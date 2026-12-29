@@ -14,11 +14,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
 	"xrayctl/internal/core"
-	"xrayctl/internal/mesh"
 	"xrayctl/internal/probe"
 )
 
@@ -105,17 +105,19 @@ func prepareVerification(ctx context.Context, version, sni string) (routeVerifie
 // preflightCandidateUpstream checks a single candidate upstream in isolation
 // during mesh reconciliation so one bad peer never blocks healthy peers.
 func (d deployment) preflightCandidateUpstream(ctx context.Context, sni string, up upstream) (reason string, err error) {
-	// SEC-10: Uniformly enforce strict public IPv4 validation across ALL protocols
-	// (both VLESS and Hy2) for cluster-managed upstreams before connecting.
-	if up.isManaged() {
-		if _, rErr := resolveValidatedMeshHost(ctx, up.Host); rErr != nil {
-			return "restricted_upstream_address", fmt.Errorf("集群上游 %s 目标地址未通过公网策略校验，%w", up.Name, rErr)
+	// SEC-10 / AUD-07: Uniformly enforce host & A/AAAA DNS validation across ALL
+	// protocols (VLESS, Hy2, Proxy) and pin ResolvedIP before launching Xray.
+	manualProxy := up.isProxy() && !up.isManaged()
+	resolvedIP, rErr := resolveValidatedUpstreamHost(ctx, up.dialAddress(), manualProxy)
+	if rErr != nil {
+		return "restricted_upstream_address", fmt.Errorf("上游 %s 目标地址未通过安全校验，%w", up.Name, rErr)
+	}
+	if up.ResolvedIP != "" {
+		if rip, pErr := netip.ParseAddr(strings.TrimSpace(up.ResolvedIP)); pErr != nil || !rip.Is4() || !allowedUpstreamIP(rip, manualProxy) {
+			return "restricted_upstream_address", fmt.Errorf("上游 %s 固定连接地址 %q 不符合安全策略", up.Name, up.ResolvedIP)
 		}
-		if up.ResolvedIP != "" {
-			if rip, pErr := netip.ParseAddr(up.ResolvedIP); pErr != nil || !mesh.IsPublicMeshIPv4(rip) {
-				return "restricted_upstream_address", fmt.Errorf("集群上游 %s 固定连接地址 %q 非公网 IPv4", up.Name, up.ResolvedIP)
-			}
-		}
+	} else if resolvedIP.String() != up.Host {
+		up.ResolvedIP = resolvedIP.String()
 	}
 	if up.protocol() == hy2 {
 		if d.prepareVerify == nil {
@@ -175,11 +177,24 @@ func (d deployment) preflightRemotes(n node) error {
 	_, err = runChecks(ctx, len(remotes), 2, true, func(ctx context.Context, i int) error {
 		attempt, stop := context.WithTimeout(ctx, 15*time.Second)
 		defer stop()
-		if err := verify(attempt, node{SNI: n.SNI, remote: &remotes[i]}); err != nil {
-			if remotes[i].protocol() == hy2 {
-				return fmt.Errorf("Hy2 上游 %s QUIC 转发预检失败，请检查 UDP、认证、证书和测试目标", remotes[i].Name)
+		target := remotes[i]
+		manualProxy := target.isProxy() && !target.isManaged()
+		resolvedIP, rErr := resolveValidatedUpstreamHost(attempt, target.dialAddress(), manualProxy)
+		if rErr != nil {
+			if target.protocol() == hy2 {
+				return fmt.Errorf("Hy2 上游 %s 地址未通过安全校验，%w", target.Name, rErr)
 			}
-			return fmt.Errorf("代理上游 %s 转发预检失败，请检查地址、认证、证书和测试目标", remotes[i].Name)
+			return fmt.Errorf("代理上游 %s 地址未通过安全校验，%w", target.Name, rErr)
+		}
+		target.ResolvedIP = resolvedIP.String()
+		if err := n.checkUpstreamSelfTarget(target); err != nil {
+			return err
+		}
+		if err := verify(attempt, node{SNI: n.SNI, remote: &target}); err != nil {
+			if target.protocol() == hy2 {
+				return fmt.Errorf("Hy2 上游 %s QUIC 转发预检失败，请检查 UDP、认证、证书和测试目标", target.Name)
+			}
+			return fmt.Errorf("代理上游 %s 转发预检失败，请检查地址、认证、证书和测试目标", target.Name)
 		}
 		return nil
 	})
@@ -236,6 +251,16 @@ func verifyTransport(ctx context.Context, exe string, n node, dst netip.AddrPort
 		cancel()
 		return fmt.Errorf("%w，%w", errVerifierFailed, err)
 	}
+	pid := cmd.Process.Pid
+	// Verify privilege drop BEFORE spawning cmd.Wait() so the child PID cannot
+	// be reaped or recycled while /proc/<pid>/status is inspected (AUD-06).
+	if attr != nil && attr.Credential != nil {
+		if privErr := verifyChildDroppedPrivileges(pid, attr.Credential.Uid, attr.Credential.Gid); privErr != nil {
+			cancel()
+			_ = cmd.Wait()
+			return fmt.Errorf("%w，%w", errVerifierFailed, privErr)
+		}
+	}
 	done := make(chan struct{})
 	var waitErr error
 	go func() {
@@ -246,11 +271,6 @@ func verifyTransport(ctx context.Context, exe string, n node, dst netip.AddrPort
 		cancel()
 		<-done
 	}()
-	if attr != nil && attr.Credential != nil {
-		if privErr := verifyChildDroppedPrivileges(cmd.Process.Pid, attr.Credential.Uid, attr.Credential.Gid); privErr != nil {
-			return fmt.Errorf("%w，%w", errVerifierFailed, privErr)
-		}
-	}
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
 	for {
@@ -260,8 +280,13 @@ func verifyTransport(ctx context.Context, exe string, n node, dst netip.AddrPort
 		case <-done:
 			return errors.Join(errVerifierFailed, errors.New("本机 Xray 验证客户端提前退出"), waitErr)
 		case <-tick.C:
+			select {
+			case <-done:
+				return errors.Join(errVerifierFailed, errors.New("本机 Xray 验证客户端提前退出"), waitErr)
+			default:
+			}
 			// A different process may have taken the ephemeral port.
-			if !ownsSocket(cmd.Process.Pid, addr.Port) {
+			if !ownsSocket(pid, addr.Port) {
 				continue
 			}
 			// Measure exclusively from client readiness through target TLS + HTTP/2 negotiation.

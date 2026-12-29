@@ -63,6 +63,15 @@ func TestSecurityIssuerRenewCannotForgeWithoutValidCert(t *testing.T) {
 	if err := WriteFileAtomic(filepath.Join(dir, "ca.key.json"), MarshalPrettyJSON(ca), 0600); err != nil {
 		t.Fatal(err)
 	}
+	if err := SaveRootTrust(dir, RootTrust{
+		ClusterID:      ca.ClusterID,
+		NodeID:         "cp-node",
+		NodeName:       "CP01",
+		IsControlPlane: true,
+		CACertPEM:      ca.CertPEM,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := InitRevokedStore(filepath.Join(dir, "revoked.json")); err != nil {
 		t.Fatal(err)
 	}

@@ -123,10 +123,14 @@ StandardOutput=journal
 StandardError=journal
 UMask=0077
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
 TimeoutStartSec=300
 `
 
@@ -136,6 +140,8 @@ Description=Watch xrayctl mesh spec sync trigger
 [Path]
 PathChanged=/var/lib/xrayctl/mesh/agent/sync.trigger
 Unit=xrayctl-sync.service
+TriggerLimitIntervalSec=10s
+TriggerLimitBurst=5
 
 [Install]
 WantedBy=multi-user.target
@@ -175,6 +181,10 @@ ExecStart=` + xrayctlBinPath + ` mesh _static-guard
 UMask=0077
 ProtectHome=yes
 PrivateTmp=yes
+PrivateDevices=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
 TimeoutStartSec=60
 `
 
@@ -203,10 +213,14 @@ StandardOutput=journal
 StandardError=journal
 UMask=0077
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
 TimeoutStartSec=45
 `
 
@@ -224,25 +238,75 @@ var allMeshUnits = []string{
 }
 
 type meshUnitState struct {
-	Name    string `json:"name"`
-	Loaded  bool   `json:"loaded"`
-	Active  bool   `json:"active"`
-	Enabled bool   `json:"enabled"`
+	Name           string   `json:"name"`
+	Loaded         bool     `json:"loaded"`
+	Active         bool     `json:"active"`
+	Enabled        bool     `json:"enabled"`
+	FragmentPath   string   `json:"fragment_path,omitempty"`
+	DropInPaths    []string `json:"drop_in_paths,omitempty"`
+	UnexpectedUnit bool     `json:"unexpected_unit,omitempty"`
 }
 
 type meshSystemd struct {
 	unitDir string
+	binPath string
 	ctl     func(...string) (string, error)
 	label   func(string) error
+}
+
+func restoreMeshLabel(path string) error {
+	if _, err := os.Stat("/sys/fs/selinux/enforce"); os.IsNotExist(err) {
+		return nil
+	}
+	if _, err := os.Stat("/usr/sbin/restorecon"); os.IsNotExist(err) {
+		return nil
+	}
+	return restoreLabel(path)
+}
+
+// verifyXrayctlBinary validates the executable referenced by root systemd units
+// before installing or enabling units, rejecting symlinks, non-regular files,
+// missing execute bits, group/world-writable binaries, and (as root on Linux)
+// non-root ownership or untrusted/symlink parent directories.
+func verifyXrayctlBinary(path string) error {
+	if path == "" {
+		return errors.New("托管可执行文件路径不能为空")
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("无法校验托管可执行文件 %s，%w", path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("拒绝使用符号链接或非普通文件作为托管可执行程序 %s", path)
+	}
+	if info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+		return fmt.Errorf("托管可执行文件不得设置特殊权限位 %s", path)
+	}
+	if info.Mode().Perm()&0111 == 0 {
+		return fmt.Errorf("托管可执行文件缺少可执行权限 %s (%04o)", path, info.Mode().Perm())
+	}
+	if info.Mode().Perm()&0022 != 0 {
+		return fmt.Errorf("托管可执行文件不得对同组或其他用户可写 %s (%04o)", path, info.Mode().Perm())
+	}
+	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
+		if !rootOwned(info) {
+			return fmt.Errorf("托管可执行文件必须归属 root %s", path)
+		}
+		if err := preparePath(path, true); err != nil {
+			return fmt.Errorf("托管可执行文件路径安全校验失败 %s，%w", path, err)
+		}
+	}
+	return nil
 }
 
 func defaultMeshSystemd() meshSystemd {
 	return meshSystemd{
 		unitDir: "/etc/systemd/system",
+		binPath: xrayctlBinPath,
 		ctl: func(args ...string) (string, error) {
 			return command(30*time.Second, "/usr/bin/systemctl", args...)
 		},
-		label: restoreLabel,
+		label: restoreMeshLabel,
 	}
 }
 
@@ -254,12 +318,38 @@ func (m meshSystemd) unitPath(name string) string {
 	return filepath.Join(dir, name)
 }
 
+func (m meshSystemd) verifyManagedBinary() (string, error) {
+	bin := m.binPath
+	if bin == "" {
+		if m.unitDir == "" || m.unitDir == "/etc/systemd/system" {
+			bin = xrayctlBinPath
+		} else {
+			return "", nil
+		}
+	}
+	if err := verifyXrayctlBinary(bin); err != nil {
+		return "", err
+	}
+	return bin, nil
+}
+
+func (m meshSystemd) verifyInstalledUnit(name string) error {
+	st := m.inspectUnit(name)
+	if len(st.DropInPaths) > 0 {
+		return fmt.Errorf("发现未受控的 systemd 覆盖配置 %s (%s)，拒绝接管", name, strings.Join(st.DropInPaths, ", "))
+	}
+	if (m.unitDir == "" || m.unitDir == "/etc/systemd/system") && st.Loaded && st.FragmentPath != "" && st.FragmentPath != m.unitPath(name) {
+		return fmt.Errorf("托管单元 %s 实际加载路径异常 (%s != %s)，拒绝接管", name, st.FragmentPath, m.unitPath(name))
+	}
+	return nil
+}
+
 func (m meshSystemd) inspectUnit(name string) meshUnitState {
 	st := meshUnitState{Name: name}
 	if m.ctl == nil {
 		return st
 	}
-	out, err := m.ctl("show", "--property=LoadState,ActiveState,UnitFileState", name)
+	out, err := m.ctl("show", "--property=LoadState,ActiveState,UnitFileState,FragmentPath,DropInPaths", name)
 	if err != nil {
 		return st
 	}
@@ -275,7 +365,14 @@ func (m meshSystemd) inspectUnit(name string) meshUnitState {
 			st.Active = v == "active" || v == "listening"
 		case "UnitFileState":
 			st.Enabled = v == "enabled" || v == "static"
+		case "FragmentPath":
+			st.FragmentPath = v
+		case "DropInPaths":
+			st.DropInPaths = unexpectedSystemdDropIns(v)
 		}
+	}
+	if len(st.DropInPaths) > 0 || (st.Loaded && st.FragmentPath != "" && st.FragmentPath != m.unitPath(name)) {
+		st.UnexpectedUnit = true
 	}
 	return st
 }
@@ -283,6 +380,10 @@ func (m meshSystemd) inspectUnit(name string) meshUnitState {
 func (m meshSystemd) installUnits(isControlPlane bool) error {
 	if m.ctl == nil {
 		return nil
+	}
+	bin, err := m.verifyManagedBinary()
+	if err != nil {
+		return err
 	}
 	files := map[string]string{
 		meshAgentUnit:      meshAgentUnitText,
@@ -304,16 +405,23 @@ func (m meshSystemd) installUnits(isControlPlane bool) error {
 			return err
 		}
 		if m.label != nil {
-			_ = m.label(p)
+			if err := m.label(p); err != nil {
+				return fmt.Errorf("恢复单元文件 SELinux 标签失败 %s，%w", p, err)
+			}
 		}
 	}
-	if m.label != nil {
-		if _, err := os.Stat(xrayctlBinPath); err == nil {
-			_ = m.label(xrayctlBinPath)
+	if m.label != nil && bin != "" {
+		if err := m.label(bin); err != nil {
+			return fmt.Errorf("恢复可执行文件 SELinux 标签失败 %s，%w", bin, err)
 		}
 	}
 	if _, err := m.ctl("daemon-reload"); err != nil {
 		return err
+	}
+	for name := range files {
+		if err := m.verifyInstalledUnit(name); err != nil {
+			return err
+		}
 	}
 	if isControlPlane {
 		// enable --now alone leaves an already active socket on the old
@@ -361,20 +469,37 @@ func (m meshSystemd) enableRouteProbe() error {
 	if m.ctl == nil {
 		return nil
 	}
-	for name, content := range map[string]string{
+	bin, err := m.verifyManagedBinary()
+	if err != nil {
+		return err
+	}
+	units := map[string]string{
 		routeProbeService: routeProbeServiceText,
 		routeProbeTimer:   routeProbeTimerText,
-	} {
+	}
+	for name, content := range units {
 		p := m.unitPath(name)
 		if err := saveMode(p, []byte(content), 0644); err != nil {
 			return err
 		}
 		if m.label != nil {
-			_ = m.label(p)
+			if err := m.label(p); err != nil {
+				return fmt.Errorf("恢复单元文件 SELinux 标签失败 %s，%w", p, err)
+			}
+		}
+	}
+	if m.label != nil && bin != "" {
+		if err := m.label(bin); err != nil {
+			return fmt.Errorf("恢复可执行文件 SELinux 标签失败 %s，%w", bin, err)
 		}
 	}
 	if _, err := m.ctl("daemon-reload"); err != nil {
 		return err
+	}
+	for name := range units {
+		if err := m.verifyInstalledUnit(name); err != nil {
+			return err
+		}
 	}
 	if _, err := m.ctl("enable", "--now", routeProbeTimer); err != nil {
 		return fmt.Errorf("启用 %s 失败，%w", routeProbeTimer, err)
@@ -536,7 +661,8 @@ func fixMeshOwnership(meshDir string) error {
 	for _, name := range []string{
 		"ca.key.json", mesh.ControlKeysFile, "tokens.json", "tokens.json.lock", "revoked.json.lock", "revoked.json.bak",
 		"substore.secret.yaml", "local_policy.json", "tombstones.json", "sync_meta.json", "root_trust.json",
-		"leave_tx.json", mesh.StaticKeyFile, mesh.StaticVaultKey, "static-vault.json", "static-purge.pending", "static-safety.json", "static-safety.lock",
+		"leave_tx.json", "security-audit.jsonl", "security-audit.lock",
+		mesh.StaticKeyFile, mesh.StaticVaultKey, "static-vault.json", "static-purge.pending", "static-safety.json", "static-safety.lock",
 		mesh.RouteObserveLocalFile, mesh.RouteObserveLocalFile + ".lock", "route_probe.lock",
 	} {
 		errs = errors.Join(errs, safeChownChmodRegular(filepath.Join(meshDir, name), 0, 0, 0600))
@@ -553,11 +679,14 @@ func fixMeshOwnership(meshDir string) error {
 		errs = errors.Join(errs, safeChownChmodDir(agentDir, uid, gid, 0700))
 		for _, name := range []string{
 			"identity.json", "spec.json", "status.json", "static-lease.json",
-			"cluster_state.json", "cluster_state.json.lock", "sync.trigger",
+			"cluster_state.json", "cluster_state.json.lock",
 			mesh.RouteObserveCacheFile, mesh.RouteObserveCacheFile + ".lock",
 		} {
 			errs = errors.Join(errs, safeChownChmodRegular(filepath.Join(agentDir, name), uid, gid, 0600))
 		}
+		// Safely repair or quarantine malicious non-regular/symlink/hardlink files
+		// planted at agent/sync.trigger so root reconciliation cannot be DoS'd.
+		errs = errors.Join(errs, safeRepairAgentTrigger(filepath.Join(agentDir, "sync.trigger"), uid, gid, 0660))
 	}
 	return errs
 }
@@ -639,39 +768,137 @@ func randomHy2Secret() (string, error) {
 	return id.Private, nil
 }
 
-// realityTunnel runs a local Xray-core tunnel client forwarding loopback TCP
-// connections to mesh-ctrl.xrayctl.internal:443 over the control plane's
-// VLESS+REALITY endpoint.
+// realityTunnel runs a local Xray-core tunnel client listening on a private 0600
+// Unix domain socket inside a 0700 temporary directory and forwarding streams
+// to mesh-ctrl.xrayctl.internal:443 over the control plane's VLESS+REALITY endpoint.
 type realityTunnel struct {
-	addr   string
-	cancel context.CancelFunc
-	done   chan struct{}
+	sockPath string
+	tmpDir   string
+	pid      int
+	wantUID  uint32
+	checkUID bool
+	cancel   context.CancelFunc
+	done     chan struct{}
+}
+
+func validateTunnelCorePath(exe string) error {
+	if runtime.GOOS == "linux" && os.Geteuid() == 0 && exe == corePath {
+		return preparePath(exe, true)
+	}
+	abs, err := filepath.Abs(exe)
+	if err != nil {
+		return err
+	}
+	for p := abs; ; p = filepath.Dir(p) {
+		info, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("核心路径不能包含符号链接 %s", p)
+		}
+		if p == abs {
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("核心路径必须为普通文件 %s", p)
+			}
+			if info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+				return fmt.Errorf("核心文件不得设置特殊权限位 %s", p)
+			}
+			if info.Mode().Perm() != 0755 {
+				return fmt.Errorf("核心文件权限必须为 0755，当前为 %04o (%s)", info.Mode().Perm(), p)
+			}
+			if runtime.GOOS == "linux" && os.Geteuid() == 0 && !rootOwned(info) {
+				return fmt.Errorf("核心文件必须归属 root %s", p)
+			}
+		} else {
+			if !info.IsDir() {
+				return fmt.Errorf("核心父路径必须为目录 %s", p)
+			}
+			if info.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 {
+				return fmt.Errorf("核心父目录不得设置 SUID/SGID %s", p)
+			}
+			if runtime.GOOS == "linux" && os.Geteuid() == 0 {
+				if !rootOwned(info) {
+					return fmt.Errorf("核心父目录必须归属 root %s", p)
+				}
+				if info.Mode().Perm()&0022 != 0 && info.Mode()&os.ModeSticky == 0 {
+					return fmt.Errorf("核心父目录不得对同组或其他用户可写 %s", p)
+				}
+			}
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			break
+		}
+	}
+	return nil
+}
+
+func verifyTunnelCoreExecutable(exe, arch string) error {
+	asset, ok := core.ForArch(arch)
+	if !ok {
+		return fmt.Errorf("不支持的架构 %s，缺少受信任的内置核心摘要，拒绝启动本地隧道", arch)
+	}
+	if err := validateTunnelCorePath(exe); err != nil {
+		return fmt.Errorf("核心路径安全校验失败 %s，%w", exe, err)
+	}
+	info, err := core.VerifyExecutable(exe, asset.ExeHash)
+	if err != nil {
+		return fmt.Errorf("拒绝启动未通过摘要校验的核心 %s，%w", exe, err)
+	}
+	if info.Mode().Perm() != 0755 {
+		return fmt.Errorf("核心文件权限必须为 0755，当前为 %04o (%s)", info.Mode().Perm(), exe)
+	}
+	return nil
 }
 
 func startRealityTunnel(ctx context.Context, exe string, ep mesh.ControlPlaneEndpoint) (*realityTunnel, error) {
 	if exe == "" {
 		exe = corePath
 	}
-	if asset, ok := core.ForArch(runtime.GOARCH); ok {
-		info, err := core.VerifyExecutable(exe, asset.ExeHash)
-		if err != nil {
-			return nil, fmt.Errorf("拒绝启动未通过摘要校验的核心 %s，%w", exe, err)
-		}
-		if info.Mode().Perm()&0111 == 0 {
-			return nil, fmt.Errorf("核心文件缺少可执行权限 %s", exe)
-		}
-	}
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
+	if err := verifyTunnelCoreExecutable(exe, runtime.GOARCH); err != nil {
 		return nil, err
 	}
-	localPort := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
+	attr, attrErr := unprivilegedClientProcess(exe, false)
+	if attrErr != nil {
+		return nil, fmt.Errorf("启动 Control-over-REALITY 本地隧道失败，%w", attrErr)
+	}
+
+	baseTmp := ""
+	if runtime.GOOS == "linux" && attr != nil && attr.Credential != nil {
+		baseTmp = "/tmp"
+	}
+	tmpDir, err := os.MkdirTemp(baseTmp, "xrayctl-tun-*")
+	if err != nil {
+		return nil, fmt.Errorf("创建本地隧道临时目录失败，%w", err)
+	}
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.RemoveAll(tmpDir)
+		}
+	}()
+	if err := os.Chmod(tmpDir, 0700); err != nil {
+		return nil, fmt.Errorf("设置本地隧道临时目录权限失败，%w", err)
+	}
+	var wantUID uint32
+	var checkUID bool
+	if attr != nil && attr.Credential != nil {
+		wantUID = attr.Credential.Uid
+		checkUID = true
+		if err := os.Chown(tmpDir, int(attr.Credential.Uid), int(attr.Credential.Gid)); err != nil {
+			return nil, fmt.Errorf("设置本地隧道临时目录归属失败，%w", err)
+		}
+		if err := os.Chmod(tmpDir, 0700); err != nil {
+			return nil, fmt.Errorf("确认本地隧道临时目录权限失败，%w", err)
+		}
+	}
+	sockPath := filepath.Join(tmpDir, "tunnel.sock")
 
 	cfg := object{
 		"log": object{"loglevel": "warning", "access": "none"},
 		"inbounds": []object{{
-			"listen": "127.0.0.1", "port": localPort, "protocol": "tunnel",
+			"listen": sockPath + ",0600", "protocol": "tunnel",
 			"settings": object{
 				"allowedNetwork": "tcp",
 				"rewriteAddress": mesh.ControlDomain,
@@ -690,10 +917,6 @@ func startRealityTunnel(ctx context.Context, exe string, ep mesh.ControlPlaneEnd
 			}),
 		}},
 	}
-	attr, attrErr := unprivilegedClientProcess(exe, true)
-	if attrErr != nil {
-		return nil, fmt.Errorf("启动 Control-over-REALITY 本地隧道失败，%w", attrErr)
-	}
 	tctx, cancel := context.WithCancel(ctx)
 	cmd := exec.CommandContext(tctx, exe, "run", "-format", "json", "-c", "stdin:")
 	if runtime.GOOS == "linux" {
@@ -710,20 +933,21 @@ func startRealityTunnel(ctx context.Context, exe string, ep mesh.ControlPlaneEnd
 		cancel()
 		return nil, fmt.Errorf("启动 Control-over-REALITY 本地隧道失败，%w", err)
 	}
+	// Verify privilege drop BEFORE spawning cmd.Wait() so the child PID cannot
+	// be reaped and reused prior to inspecting /proc/<pid>/status.
+	if attr != nil && attr.Credential != nil {
+		if privErr := verifyChildDroppedPrivileges(cmd.Process.Pid, attr.Credential.Uid, attr.Credential.Gid); privErr != nil {
+			cancel()
+			_ = cmd.Wait()
+			return nil, fmt.Errorf("Control-over-REALITY 本地隧道权限校验失败，%w", privErr)
+		}
+	}
 	done := make(chan struct{})
 	go func() {
 		_ = cmd.Wait()
 		close(done)
 	}()
-	if attr != nil && attr.Credential != nil {
-		if privErr := verifyChildDroppedPrivileges(cmd.Process.Pid, attr.Credential.Uid, attr.Credential.Gid); privErr != nil {
-			cancel()
-			<-done
-			return nil, fmt.Errorf("Control-over-REALITY 本地隧道权限校验失败，%w", privErr)
-		}
-	}
 
-	addr := fmt.Sprintf("127.0.0.1:%d", localPort)
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
@@ -735,13 +959,43 @@ func startRealityTunnel(ctx context.Context, exe string, ep mesh.ControlPlaneEnd
 			return nil, errors.New("Control-over-REALITY 本地隧道提前退出")
 		default:
 		}
-		if runtime.GOOS == "linux" {
-			if ownsSocket(cmd.Process.Pid, localPort) {
-				return &realityTunnel{addr: addr, cancel: cancel, done: done}, nil
+		info, lerr := os.Lstat(sockPath)
+		if lerr != nil {
+			if !os.IsNotExist(lerr) {
+				cancel()
+				<-done
+				return nil, fmt.Errorf("检查本地隧道套接字失败，%w", lerr)
 			}
-		} else if c, err := net.DialTimeout("tcp4", addr, 100*time.Millisecond); err == nil {
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 || info.Mode()&os.ModeSocket == 0 {
+			cancel()
+			<-done
+			return nil, errors.New("本地隧道路径被篡改为非套接字文件")
+		}
+		if info.Mode().Perm()&0077 != 0 {
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		if c, err := net.DialTimeout("unix", sockPath, 100*time.Millisecond); err == nil {
+			peerErr := verifyUnixPeerPID(c, cmd.Process.Pid, wantUID, checkUID)
 			_ = c.Close()
-			return &realityTunnel{addr: addr, cancel: cancel, done: done}, nil
+			if peerErr != nil {
+				cancel()
+				<-done
+				return nil, fmt.Errorf("Control-over-REALITY 本地隧道套接字校验失败，%w", peerErr)
+			}
+			cleanupTmp = false
+			return &realityTunnel{
+				sockPath: sockPath,
+				tmpDir:   tmpDir,
+				pid:      cmd.Process.Pid,
+				wantUID:  wantUID,
+				checkUID: checkUID,
+				cancel:   cancel,
+				done:     done,
+			}, nil
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -756,7 +1010,15 @@ func (t *realityTunnel) DialContext(ctx context.Context, _, _ string) (net.Conn,
 		return nil, errors.New("Control-over-REALITY 本地隧道已退出")
 	default:
 	}
-	return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp4", t.addr)
+	conn, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "unix", t.sockPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyUnixPeerPID(conn, t.pid, t.wantUID, t.checkUID); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
 }
 
 func (t *realityTunnel) Close() {
@@ -765,4 +1027,7 @@ func (t *realityTunnel) Close() {
 	}
 	t.cancel()
 	<-t.done
+	if t.tmpDir != "" {
+		_ = os.RemoveAll(t.tmpDir)
+	}
 }

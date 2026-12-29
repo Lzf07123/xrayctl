@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -27,6 +28,7 @@ const unitText = "[Unit]\nDescription=Xray-core managed by xrayctl\nAfter=networ
 type serviceState struct {
 	active, enabled, loaded, failed bool
 	pid                             int
+	fragmentPath                    string
 	overwriteHash                   string // Only the exact server.json seen during --force preflight.
 }
 
@@ -67,6 +69,32 @@ func (m service) expectedUnit(s selection) (string, error) {
 	return strings.Replace(unit, corePath, corePrefix+version, 1), nil
 }
 
+func unexpectedSystemdDropIns(raw string) []string {
+	var unexpected []string
+	for _, override := range strings.Fields(raw) {
+		clean := filepath.Clean(override)
+		// RHEL derivatives can ship distribution-wide service defaults only
+		// directly under /usr/lib/systemd/system/service.d.
+		if !filepath.IsAbs(clean) || clean != override || filepath.Dir(clean) != "/usr/lib/systemd/system/service.d" {
+			unexpected = append(unexpected, override)
+			continue
+		}
+		base := filepath.Base(clean)
+		if base == "." || base == ".." || base == "/" {
+			unexpected = append(unexpected, override)
+			continue
+		}
+		if runtime.GOOS == "linux" && os.Geteuid() == 0 {
+			if info, err := os.Lstat(clean); err == nil {
+				if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || !rootOwned(info) || info.Mode().Perm()&0022 != 0 {
+					unexpected = append(unexpected, override)
+				}
+			}
+		}
+	}
+	return unexpected
+}
+
 func (m service) inspect() (serviceState, error) {
 	var s serviceState
 	data, e := m.ctl("show", "--property=LoadState,ActiveState,UnitFileState,FragmentPath,DropInPaths,MainPID", unitName)
@@ -80,11 +108,9 @@ func (m service) inspect() (serviceState, error) {
 			props[k] = v
 		}
 	}
-	for _, override := range strings.Fields(props["DropInPaths"]) {
-		// RHEL derivatives can ship distribution-wide service defaults.
-		if filepath.Dir(override) != "/usr/lib/systemd/system/service.d" {
-			return s, errors.New("发现额外 systemd 覆盖配置，停止接管")
-		}
+	s.fragmentPath = props["FragmentPath"]
+	if unexpected := unexpectedSystemdDropIns(props["DropInPaths"]); len(unexpected) > 0 {
+		return s, fmt.Errorf("发现额外 systemd 覆盖配置 (%s)，停止接管", strings.Join(unexpected, ", "))
 	}
 	if props["LoadState"] == "not-found" {
 		s.failed = props["ActiveState"] == "failed"

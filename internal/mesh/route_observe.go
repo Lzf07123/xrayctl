@@ -667,6 +667,10 @@ func SanitizeRouteObservationReport(rec ClusterNodeRecord, raw *RouteObservation
 			out.Truncated = true
 			continue // Never allow cross-node route observation forgery.
 		}
+		if len(item.Key.EntryNodeID) > 64 || len(item.Key.ExitKey) > 128 || StripControlChars(item.Key.ExitKey) != item.Key.ExitKey {
+			out.Truncated = true
+			continue
+		}
 		if !validSemanticKey(item.Key) || seen[item.Key] {
 			continue
 		}
@@ -712,7 +716,41 @@ func SanitizeRouteObservationReport(rec ClusterNodeRecord, raw *RouteObservation
 	slices.SortFunc(out.Routes, func(a, b RouteObservationSummary) int {
 		return compareSemanticKeys(a.Key, b.Key)
 	})
-	return out, true
+	return capNodeObservationReport(out, MaxRouteObservationReportBytes), true
+}
+
+// capNodeObservationReport enforces a strict per-node serialized byte budget
+// (prioritizing unhealthy/suspect routes) so one noisy member can never bloat
+// the shared observation cache or evict honest peers.
+func capNodeObservationReport(rep RouteObservationReport, maxBytes int) RouteObservationReport {
+	if maxBytes <= 0 {
+		maxBytes = MaxRouteObservationReportBytes
+	}
+	if raw := MarshalPrettyJSON(rep); len(raw) <= maxBytes {
+		return rep
+	}
+	slices.SortFunc(rep.Routes, func(a, b RouteObservationSummary) int {
+		pa, pb := summaryPriority(a), summaryPriority(b)
+		if pa != pb {
+			return pa - pb
+		}
+		return compareSemanticKeys(a.Key, b.Key)
+	})
+	rep.Truncated = true
+	for len(rep.Routes) > 0 {
+		cut := len(rep.Routes) / 2
+		if cut == len(rep.Routes) {
+			cut = len(rep.Routes) - 1
+		}
+		rep.Routes = rep.Routes[:cut]
+		if raw := MarshalPrettyJSON(rep); len(raw) <= maxBytes {
+			break
+		}
+	}
+	slices.SortFunc(rep.Routes, func(a, b RouteObservationSummary) int {
+		return compareSemanticKeys(a.Key, b.Key)
+	})
+	return rep
 }
 
 func truncateASCII(s string, maxLen int) string {
@@ -900,6 +938,7 @@ func MergeNodeObservationReport(
 		return nil, nil
 	}
 
+	sanitized = capNodeObservationReport(sanitized, MaxRouteObservationReportBytes)
 	cache.Nodes[rec.NodeID] = sanitized
 	cache.UpdatedAt = now
 	if sanitized.Truncated {
@@ -909,29 +948,32 @@ func MergeNodeObservationReport(
 	raw := MarshalPrettyJSON(cache)
 	if len(raw) > MaxRouteObserveCacheBytes {
 		cache.Incomplete = true
-		// Evict oldest other nodes first until within bounded cache limit.
-		otherIDs := make([]string, 0, len(cache.Nodes))
-		for nid := range cache.Nodes {
-			if nid != rec.NodeID {
-				otherIDs = append(otherIDs, nid)
+		// Never evict other honest nodes' reports because one node spammed.
+		// Trim ONLY the reporting node's own routes until within budget.
+		cur := cache.Nodes[rec.NodeID]
+		cur.Truncated = true
+		for len(cur.Routes) > 0 {
+			cut := len(cur.Routes) / 2
+			if cut == len(cur.Routes) {
+				cut = len(cur.Routes) - 1
 			}
-		}
-		slices.SortFunc(otherIDs, func(a, b string) int {
-			return cache.Nodes[a].GeneratedAt.Compare(cache.Nodes[b].GeneratedAt)
-		})
-		for _, nid := range otherIDs {
-			delete(cache.Nodes, nid)
+			cur.Routes = cur.Routes[:cut]
+			cache.Nodes[rec.NodeID] = cur
 			raw = MarshalPrettyJSON(cache)
 			if len(raw) <= MaxRouteObserveCacheBytes {
 				break
 			}
 		}
 		if len(raw) > MaxRouteObserveCacheBytes {
-			cur := cache.Nodes[rec.NodeID]
-			cur.Truncated = true
-			cur.Routes = nil
-			cache.Nodes[rec.NodeID] = cur
+			if hadPrev {
+				cache.Nodes[rec.NodeID] = prevReport
+			} else {
+				delete(cache.Nodes, rec.NodeID)
+			}
 			raw = MarshalPrettyJSON(cache)
+			if len(raw) > MaxRouteObserveCacheBytes {
+				return events, nil
+			}
 		}
 	}
 	if err := WriteFileAtomic(RouteObservationCachePath(meshDir), raw, 0600); err != nil {
@@ -1033,7 +1075,55 @@ func diffObservationTransitionEvents(nodeName string, prev RouteObservationRepor
 			})
 		}
 	}
-	return events
+	if len(events) <= 1 {
+		return events
+	}
+	// Aggregate multiple route transitions from a single heartbeat into at most
+	// 1 summary event per node so a member cannot flood events.jsonl.
+	var unhealthyCnt, suspectCnt, recoveredCnt int
+	sharedCert := false
+	for _, ev := range events {
+		switch ev.Type {
+		case "RouteUnhealthy":
+			unhealthyCnt++
+		case "RouteSuspect":
+			suspectCnt++
+		case "RouteRecovered":
+			recoveredCnt++
+		case "RouteSharedTargetCert":
+			sharedCert = true
+		}
+	}
+	level := "info"
+	evType := "RouteHealthSummary"
+	reason := "route_transitions"
+	switch {
+	case unhealthyCnt > 0:
+		level = "error"
+		reason = "routes_unhealthy"
+	case sharedCert || suspectCnt > 0:
+		level = "warn"
+		if sharedCert {
+			reason = "target_certificate"
+		} else {
+			reason = "routes_suspect"
+		}
+	default:
+		reason = "routes_recovered"
+	}
+	extra := ""
+	if sharedCert {
+		extra = "，含共享目标站点证书异常"
+	}
+	return []Event{{
+		Timestamp: now,
+		Level:     level,
+		Type:      evType,
+		NodeID:    next.NodeID,
+		NodeName:  nodeName,
+		Reason:    reason,
+		Message:   fmt.Sprintf("节点 %s 本次心跳共有 %d 项线路状态变化（异常 %d / 待复查 %d / 恢复 %d%s）", nodeName, len(events), unhealthyCnt, suspectCnt, recoveredCnt, extra),
+	}}
 }
 
 func countTargetCertFailures(routes []RouteObservationSummary) int {

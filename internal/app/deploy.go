@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -85,18 +86,18 @@ func (d deployment) deploymentZone(want string) (string, error) {
 	}
 	sshPort := d.sshPort
 	if sshPort == 0 {
-		sshPort = parseSSHConnectionPort(os.Getenv("SSH_CONNECTION"))
+		sshPort = detectActiveSSHPort(os.Getenv, hasSSHDAncestor, readSystemSSHDPort)
 	}
 	if sshPort > 0 && d.offlineFw != nil {
-		allowed, defZone, checkErr := offlineAllowsTCPPort(d.offlineFw, sshPort)
+		allowed, failZone, checkErr := offlineAllowsTCPPort(d.offlineFw, sshPort, want)
 		if checkErr != nil {
 			return "", fmt.Errorf("firewalld 未运行且无法检查当前 SSH 端口 %d/TCP 的离线放行策略，拒绝自动启动以防失联（%w）", sshPort, checkErr)
 		}
 		if !allowed {
-			if defZone == "" {
-				defZone = "public"
+			if failZone == "" {
+				failZone = "public"
 			}
-			return "", fmt.Errorf("firewalld 未运行且离线默认区域 %s 未放行当前 SSH 端口 %d/TCP，拒绝自动启动以防失联；请先执行: sudo firewall-offline-cmd --zone=%s --add-port=%d/tcp", defZone, sshPort, defZone, sshPort)
+			return "", fmt.Errorf("firewalld 未运行且离线区域 %s 未放行当前 SSH 端口 %d/TCP，拒绝自动启动以防失联；请先执行: sudo firewall-offline-cmd --zone=%s --add-port=%d/tcp", failZone, sshPort, failZone, sshPort)
 		}
 	}
 	fmt.Fprintln(os.Stderr, "firewalld 未运行，正在启动，现有防火墙策略将生效")
@@ -814,10 +815,46 @@ func exportProtocol(path, format, out, name, protocol string) error {
 	return writeExport(out, data)
 }
 
+func validateExportParent(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("导出目标父目录不能是符号链接 %s", dir)
+	}
+	if runtime.GOOS == "linux" {
+		absDir, err := filepath.Abs(dir)
+		if err != nil {
+			return err
+		}
+		realDir, err := filepath.EvalSymlinks(absDir)
+		if err != nil {
+			return err
+		}
+		if filepath.Clean(realDir) != filepath.Clean(absDir) {
+			return fmt.Errorf("导出目标父目录路径包含符号链接 %s", dir)
+		}
+	}
+	if info.Mode()&os.ModeSticky == 0 {
+		permMask := os.FileMode(0002)
+		if runtime.GOOS == "linux" && os.Geteuid() == 0 {
+			permMask = 0022
+		}
+		if info.Mode().Perm()&permMask != 0 {
+			return fmt.Errorf("导出目标父目录权限过于宽松，拒绝写入敏感凭据 %s", dir)
+		}
+	}
+	return nil
+}
+
 func writeExport(out string, data []byte) error {
 	if out == "" {
 		_, e := os.Stdout.Write(data)
 		return e
+	}
+	if err := validateExportParent(filepath.Dir(out)); err != nil {
+		return err
 	}
 	return writeAtomic(out, data, 0600, false)
 }

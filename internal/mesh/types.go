@@ -743,6 +743,8 @@ type NodeSpec struct {
 	ClusterID         string                 `json:"cluster_id"`
 	NodeID            string                 `json:"node_id"`
 	NodeName          string                 `json:"node_name"`
+	Region            string                 `json:"region,omitempty"`
+	Tags              []string               `json:"tags,omitempty"`
 	Role              string                 `json:"role"`
 	DesiredGen        uint64                 `json:"desired_gen"`
 	DesiredHash       string                 `json:"desired_hash"`
@@ -819,6 +821,7 @@ func (s NodeSpec) Redacted() NodeSpec {
 			out.Upstreams[i] = u
 		}
 	}
+	out.Tags = slices.Clone(s.Tags)
 	out.RevokedPeerIDs = slices.Clone(s.RevokedPeerIDs)
 	out.SubMemberships = slices.Clone(s.SubMemberships)
 	out.Signature = ""
@@ -1022,43 +1025,52 @@ func (v SoftwareVersion) Validated() SoftwareVersion {
 	return v
 }
 
+// ExitEndpointsProof cryptographically binds a node's advertised ExitEndpoints
+// to its CA-issued identity (member clientAuth cert or control-plane SpecCert).
+type ExitEndpointsProof struct {
+	CertPEM   string    `json:"certPEM"`
+	Signature string    `json:"signature"`
+	SignedAt  time.Time `json:"signedAt"`
+}
+
 type NodeStatus struct {
-	StaticPurgePending bool             `json:"static_purge_pending,omitempty"`
-	StaticSync         *StaticSyncProof `json:"static_sync,omitempty"`
-	Software           SoftwareVersion  `json:"software,omitzero"`
-	UptimeSeconds      int64            `json:"uptime_seconds,omitempty"`
-	NodeID             string           `json:"node_id"`
-	NodeName           string           `json:"node_name"`
-	Region             string           `json:"region,omitempty"`
-	Tags               []string         `json:"tags,omitempty"`
-	Role               string           `json:"role"`
-	Host               string           `json:"host"`
-	Port               int              `json:"port"`
-	SNI                string           `json:"sni"`
-	PublicKey          string           `json:"public_key,omitempty"`
-	ShortID            string           `json:"short_id,omitempty"`
-	Hy2Enabled         bool             `json:"hy2_enabled,omitempty"`
-	Hy2Port            int              `json:"hy2_port,omitempty"`
-	Hy2SNI             string           `json:"hy2_sni,omitempty"`
-	Hy2Pin             string           `json:"hy2_pin,omitempty"`
-	Hy2SelfSigned      bool             `json:"hy2_self_signed,omitempty"`
-	Hy2ExpiresAt       time.Time        `json:"hy2_expires_at,omitempty"`
-	ExitEndpoints      []ExitEndpoint   `json:"exit_endpoints,omitempty"`
-	StaticUpstreams    []string         `json:"static_upstreams,omitempty"`
-	SeenGen            uint64           `json:"seen_gen"`
-	SeenHash           string           `json:"seen_hash,omitempty"`
-	AppliedGen         uint64           `json:"applied_gen"`
-	AppliedHash        string           `json:"applied_hash,omitempty"`
-	ActiveRevision     string           `json:"active_revision,omitempty"`
-	SyncPhase          SyncPhase        `json:"sync_phase"`
-	SyncError          string           `json:"sync_error,omitempty"`
-	EgressMode         string           `json:"egress_mode,omitempty"`
-	RetryAfter         time.Time        `json:"retry_after,omitempty"`
-	CertExpiresAt      time.Time        `json:"cert_expires_at,omitempty"`
-	Conditions         []Condition      `json:"conditions,omitempty"`
-	PublishedRoutes    []PublishedRoute `json:"published_routes,omitempty"`
-	Draining           bool             `json:"draining,omitempty"`
-	UpdatedAt          time.Time        `json:"updated_at"`
+	StaticPurgePending bool                `json:"static_purge_pending,omitempty"`
+	StaticSync         *StaticSyncProof    `json:"static_sync,omitempty"`
+	Software           SoftwareVersion     `json:"software,omitzero"`
+	UptimeSeconds      int64               `json:"uptime_seconds,omitempty"`
+	NodeID             string              `json:"node_id"`
+	NodeName           string              `json:"node_name"`
+	Region             string              `json:"region,omitempty"`
+	Tags               []string            `json:"tags,omitempty"`
+	Role               string              `json:"role"`
+	Host               string              `json:"host"`
+	Port               int                 `json:"port"`
+	SNI                string              `json:"sni"`
+	PublicKey          string              `json:"public_key,omitempty"`
+	ShortID            string              `json:"short_id,omitempty"`
+	Hy2Enabled         bool                `json:"hy2_enabled,omitempty"`
+	Hy2Port            int                 `json:"hy2_port,omitempty"`
+	Hy2SNI             string              `json:"hy2_sni,omitempty"`
+	Hy2Pin             string              `json:"hy2_pin,omitempty"`
+	Hy2SelfSigned      bool                `json:"hy2_self_signed,omitempty"`
+	Hy2ExpiresAt       time.Time           `json:"hy2_expires_at,omitempty"`
+	ExitEndpoints      []ExitEndpoint      `json:"exit_endpoints,omitempty"`
+	ExitEndpointsProof *ExitEndpointsProof `json:"exitEndpointsProof,omitempty"`
+	StaticUpstreams    []string            `json:"static_upstreams,omitempty"`
+	SeenGen            uint64              `json:"seen_gen"`
+	SeenHash           string              `json:"seen_hash,omitempty"`
+	AppliedGen         uint64              `json:"applied_gen"`
+	AppliedHash        string              `json:"applied_hash,omitempty"`
+	ActiveRevision     string              `json:"active_revision,omitempty"`
+	SyncPhase          SyncPhase           `json:"sync_phase"`
+	SyncError          string              `json:"sync_error,omitempty"`
+	EgressMode         string              `json:"egress_mode,omitempty"`
+	RetryAfter         time.Time           `json:"retry_after,omitempty"`
+	CertExpiresAt      time.Time           `json:"cert_expires_at,omitempty"`
+	Conditions         []Condition         `json:"conditions,omitempty"`
+	PublishedRoutes    []PublishedRoute    `json:"published_routes,omitempty"`
+	Draining           bool                `json:"draining,omitempty"`
+	UpdatedAt          time.Time           `json:"updated_at"`
 }
 
 type ClusterNodeRecord struct {

@@ -144,9 +144,15 @@ func TestProxyParse(t *testing.T) {
 		"socks5://0.1.2.3:1080",
 		"socks5://169.254.169.254:80",
 		"http://169.254.169.254:80",
+		"socks5://198.18.0.1:1080",
+		"socks5://192.0.0.1:1080",
 		"socks5://224.0.0.1:1080",
 		"socks5://255.255.255.255:1080",
 		"socks5://localhost:1080",
+		"socks5://sub.localhost:1080",
+		"socks5://gw.local:1080",
+		"socks5://ctrl.internal:1080",
+		"socks5://host.home.arpa:1080",
 		"socks5://[::1]:1080",
 		"socks5://[2001:db8::1]:1080",
 	}
@@ -170,6 +176,9 @@ func TestProxySelfLoopAndDedup(t *testing.T) {
 		{Name: "loop3", Host: n.Host, Port: n.Port, Protocol: socks},
 		{Name: "loop4", Host: "127.0.0.1", Port: n.Hy2.Port, Protocol: httpProxy},
 		{Name: "loop5", Host: n.Host, Port: n.Hy2.Port, Protocol: socks},
+		{Name: "loop6", Host: "proxy.example.com", ResolvedIP: "127.0.0.1", Port: n.Port, Protocol: socks},
+		{Name: "loop7", Host: "proxy.example.com", ResolvedIP: n.Host, Port: n.Hy2.Port, Protocol: httpProxy},
+		{Name: "loop8", Host: "sub.localhost", Port: 40000, Protocol: socks},
 	} {
 		check := n
 		check.Upstreams = []upstream{self}
@@ -616,6 +625,14 @@ func TestProbeProxy(t *testing.T) {
 }
 
 func TestProxyDeploymentLifecycle(t *testing.T) {
+	origLookup := lookupUpstreamNetIP
+	t.Cleanup(func() { lookupUpstreamNetIP = origLookup })
+	lookupUpstreamNetIP = func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		if host == "proxy.example.com" {
+			return []netip.Addr{netip.MustParseAddr("203.0.113.52")}, nil
+		}
+		return nil, errors.New("unexpected lookup: " + host)
+	}
 	d, r, m, _ := setup(t)
 	dir := filepath.Dir(r.path)
 	r.tags = []string{"HK"}

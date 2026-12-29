@@ -39,6 +39,8 @@ spec.lock
 tombstones.json
 sync_meta.json
 events.jsonl
+security-audit.jsonl
+security-audit.lock
 route_observe.json
 route_observe.json.lock
 route_observe_summary.json

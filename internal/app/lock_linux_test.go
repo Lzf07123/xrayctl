@@ -84,3 +84,46 @@ func TestLockRejectsLegacyDirectoryAndSymlink(t *testing.T) {
 		}
 	}
 }
+
+func TestLockRejectsLoosePermissionsAndForeignOwner(t *testing.T) {
+	dir := t.TempDir()
+	for _, perm := range []os.FileMode{0644, 0640, 0604, 0660} {
+		path := filepath.Join(dir, "loose")
+		_ = os.Remove(path + ".lock")
+		if err := os.WriteFile(path+".lock", nil, perm); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path+".lock", perm); err != nil {
+			t.Fatal(err)
+		}
+		if unlock, err := acquire(path); err == nil {
+			unlock()
+			t.Fatalf("AUD-14 REGRESSION: acquire accepted loose lock mode %04o", perm)
+		}
+	}
+	// Clean 0600 lock succeeds.
+	okPath := filepath.Join(dir, "ok")
+	if err := os.WriteFile(okPath+".lock", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := acquire(okPath)
+	if err != nil {
+		t.Fatalf("acquire on 0600 lock failed: %v", err)
+	}
+	unlock()
+
+	// When running as root, a non-root owned lock file must be rejected.
+	if os.Geteuid() == 0 {
+		foreignPath := filepath.Join(dir, "foreign")
+		if err := os.WriteFile(foreignPath+".lock", nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chown(foreignPath+".lock", 65534, 65534); err != nil {
+			t.Fatal(err)
+		}
+		if unlock, err := acquire(foreignPath); err == nil {
+			unlock()
+			t.Fatal("AUD-14 REGRESSION: acquire as root accepted non-root owned lock file")
+		}
+	}
+}

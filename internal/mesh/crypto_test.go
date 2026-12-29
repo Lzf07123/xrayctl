@@ -40,12 +40,19 @@ func TestStaticLeaseRecipientAndWithdrawal(t *testing.T) {
 	if raw, err := os.ReadFile(vaultFile); err != nil || strings.Contains(string(raw), value) {
 		t.Fatal("vault is not sealed")
 	}
-	// A v1.9 vault must migrate even on an otherwise idempotent mutation.
+	// Plaintext downgrade must be rejected while static-vault.key already exists (AUD-13).
 	legacy, err := readVault(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := WriteFileAtomic(vaultFile, MarshalPrettyJSON(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readVault(dir); err == nil {
+		t.Fatal("plaintext downgrade accepted while static-vault.key exists")
+	}
+	// A genuine v1.9 vault (no static-vault.key on disk yet) must migrate even on an idempotent mutation.
+	if err := os.Remove(filepath.Join(dir, StaticVaultKey)); err != nil {
 		t.Fatal(err)
 	}
 	if err := ImportStatic(dir, "us-v1", "socks5", value, []byte(value)); err != nil {

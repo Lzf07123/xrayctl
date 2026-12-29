@@ -119,6 +119,14 @@ func PickPortWithUDP(lo, hi, exclude int, needUDP bool) (int, error) {
 var label = regexp.MustCompile("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 var tld = regexp.MustCompile("^[a-z][a-z0-9-]+$")
 
+func isReservedDomain(name string) bool {
+	return name == "localhost" ||
+		strings.HasSuffix(name, ".localhost") ||
+		strings.HasSuffix(name, ".local") ||
+		strings.HasSuffix(name, ".internal") ||
+		strings.HasSuffix(name, ".arpa")
+}
+
 // Domains parses, normalizes and deduplicates a user-supplied candidate list.
 func Domains(s string) ([]string, error) {
 	var names []string
@@ -136,6 +144,9 @@ func Domains(s string) ([]string, error) {
 		}
 		if !valid {
 			return nil, fmt.Errorf("第 %d 行应为纯域名，请去除协议、端口及路径", i+1)
+		}
+		if isReservedDomain(name) {
+			return nil, fmt.Errorf("第 %d 行不能使用内部或保留域名 %q", i+1, name)
 		}
 		if !seen[name] {
 			names = append(names, name)
@@ -164,36 +175,89 @@ func Handshake(ctx context.Context, addr, name string, roots *x509.CertPool) (ti
 	return state.PeerCertificates[0].NotAfter, nil
 }
 
-var shared = netip.MustParsePrefix("100.64.0.0/10")
+var (
+	shared          = netip.MustParsePrefix("100.64.0.0/10")
+	benchmark       = netip.MustParsePrefix("198.18.0.0/15")
+	ietfProtocol    = netip.MustParsePrefix("192.0.0.0/24")
+	ipv6NAT64Prefix = netip.MustParsePrefix("64:ff9b::/96")
+	ipv6NAT64Local  = netip.MustParsePrefix("64:ff9b:1::/48")
+	ipv6DocPrefix   = netip.MustParsePrefix("2001:db8::/32")
+	ipv6Discard     = netip.MustParsePrefix("100::/64")
+
+	lookupNetIP    = net.DefaultResolver.LookupNetIP
+	interfaceAddrs = net.InterfaceAddrs
+)
 
 func publicIPv4(ip netip.Addr) bool {
-	return ip.Is4() && ip.IsGlobalUnicast() && !ip.IsPrivate() && !shared.Contains(ip) && ip.As4()[0] != 0 && ip.As4()[0] < 224
+	if !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return false
+	}
+	b := ip.As4()
+	if b[0] == 0 || b[0] >= 224 {
+		return false
+	}
+	return !shared.Contains(ip) && !benchmark.Contains(ip) && !ietfProtocol.Contains(ip)
+}
+
+func publicIP(ip netip.Addr) bool {
+	if !ip.IsValid() || ip.Zone() != "" {
+		return false
+	}
+	ip = ip.Unmap()
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return false
+	}
+	if ip.Is4() {
+		return publicIPv4(ip)
+	}
+	if !ip.IsGlobalUnicast() || ipv6DocPrefix.Contains(ip) || ipv6NAT64Local.Contains(ip) || ipv6Discard.Contains(ip) {
+		return false
+	}
+	if ipv6NAT64Prefix.Contains(ip) {
+		b := ip.As16()
+		embedded := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+		return publicIPv4(embedded)
+	}
+	return true
 }
 
 // Resolve rejects the entire answer if any address fails the destination checks.
 func Resolve(ctx context.Context, name string) ([]netip.Addr, error) {
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", name)
+	trimmed := strings.ToLower(strings.TrimSpace(name))
+	if names, err := Domains(trimmed); err != nil || len(names) != 1 || names[0] != trimmed {
+		return nil, errors.New("目标域名无效")
+	}
+	ips, err := lookupNetIP(ctx, "ip", trimmed)
 	if err != nil {
 		return nil, err
 	}
 	if len(ips) == 0 {
-		return nil, errors.New("没有 IPv4 地址")
+		return nil, errors.New("没有可用 IP 地址")
 	}
-	local, err := net.InterfaceAddrs()
+	local, err := interfaceAddrs()
 	if err != nil {
 		return nil, err
 	}
-	for _, ip := range ips {
-		if !publicIPv4(ip) {
-			return nil, errors.New("目标解析含非公网 IPv4 地址")
+	var v4 []netip.Addr
+	for _, rawIP := range ips {
+		if !publicIP(rawIP) {
+			return nil, errors.New("目标解析含非公网 IP 地址")
 		}
+		ip := rawIP.Unmap()
 		for _, a := range local {
 			if n, ok := a.(*net.IPNet); ok && n.IP.Equal(net.IP(ip.AsSlice())) {
 				return nil, errors.New("目标指向本机")
 			}
 		}
+		if rawIP.Is4() {
+			v4 = append(v4, ip)
+		}
 	}
-	return ips, nil
+	if len(v4) == 0 {
+		return nil, errors.New("没有公网 IPv4 地址")
+	}
+	return v4, nil
 }
 
 // Check retains the single-attempt policy for manual selections.

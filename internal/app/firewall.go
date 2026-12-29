@@ -197,33 +197,89 @@ func parseSSHConnectionPort(envVal string) int {
 	return p
 }
 
-// offlineAllowsTCPPort inspects the offline firewalld configuration of the
-// default zone to verify whether a management TCP port (such as the active SSH
-// session port) will remain reachable before starting a stopped firewalld.
-func offlineAllowsTCPPort(offline firewallCmd, port int) (bool, string, error) {
-	if offline == nil || port < 1 || port > 65535 {
-		return false, "", errors.New("无法调用 firewall-offline-cmd")
+// parseSSHClientPort extracts the server-side SSH TCP port from SSH_CLIENT
+// ("<client_ip> <client_port> <server_port>").
+func parseSSHClientPort(envVal string) int {
+	fields := strings.Fields(envVal)
+	if len(fields) != 3 {
+		return 0
 	}
-	zoneOut, rc, err := offline("--get-default-zone")
+	p, err := strconv.Atoi(fields[2])
+	if err != nil || p < 1 || p > 65535 {
+		return 0
+	}
+	return p
+}
+
+func parseSSHDConfigPort(content string) int {
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		if strings.EqualFold(fields[0], "Match") {
+			break
+		}
+		if strings.EqualFold(fields[0], "Port") {
+			if p, err := strconv.Atoi(fields[1]); err == nil && p >= 1 && p <= 65535 {
+				return p
+			}
+		}
+	}
+	return 0
+}
+
+func readSystemSSHDPort() int {
+	data, err := readSmall("/etc/ssh/sshd_config")
 	if err != nil {
-		return false, "", err
+		return 0
 	}
-	if rc != 0 {
-		return false, "", fmt.Errorf("firewall-offline-cmd --get-default-zone 退出码 %d，%s", rc, zoneOut)
+	return parseSSHDConfigPort(data)
+}
+
+// detectActiveSSHPort determines the active SSH port for anti-lockout checks
+// before starting a stopped firewalld. On RHEL where sudo Defaults env_reset
+// strips SSH_CONNECTION/SSH_CLIENT/SSH_TTY, SUDO_USER or an sshd ancestor PID
+// in /proc still triggers the guard (defaulting to sshd_config Port or 22).
+func detectActiveSSHPort(getenv func(string) string, sshdAncestor func() bool, sshdPort func() int) int {
+	if getenv == nil {
+		getenv = os.Getenv
 	}
-	zone := strings.TrimSpace(zoneOut)
-	if !zoneName.MatchString(zone) {
-		return false, "", fmt.Errorf("无法识别默认区域 %q", zone)
+	if p := parseSSHConnectionPort(getenv("SSH_CONNECTION")); p > 0 {
+		return p
 	}
+	if p := parseSSHClientPort(getenv("SSH_CLIENT")); p > 0 {
+		return p
+	}
+	inSSH := strings.TrimSpace(getenv("SSH_TTY")) != "" || strings.TrimSpace(getenv("SUDO_USER")) != ""
+	if !inSSH && sshdAncestor != nil {
+		inSSH = sshdAncestor()
+	}
+	if !inSSH {
+		return 0
+	}
+	if sshdPort != nil {
+		if p := sshdPort(); p >= 1 && p <= 65535 {
+			return p
+		}
+	}
+	return 22
+}
+
+func offlineZoneAllowsTCPPort(offline firewallCmd, zone string, port int) (bool, error) {
 	if targetOut, trc, terr := offline("--zone="+zone, "--get-target"); terr == nil && trc == 0 && strings.EqualFold(strings.TrimSpace(targetOut), "ACCEPT") {
-		return true, zone, nil
+		return true, nil
 	}
 	portsOut, rc, err := offline("--zone="+zone, "--list-ports")
 	if err != nil {
-		return false, zone, err
+		return false, err
 	}
 	if rc != 0 {
-		return false, zone, fmt.Errorf("firewall-offline-cmd --list-ports 退出码 %d，%s", rc, portsOut)
+		return false, fmt.Errorf("firewall-offline-cmd --list-ports 退出码 %d，%s", rc, portsOut)
 	}
 	for _, tok := range strings.Fields(portsOut) {
 		pStr, proto, ok := strings.Cut(tok, "/")
@@ -234,25 +290,69 @@ func offlineAllowsTCPPort(offline firewallCmd, port int) (bool, string, error) {
 			lo, e1 := strconv.Atoi(loStr)
 			hi, e2 := strconv.Atoi(hiStr)
 			if e1 == nil && e2 == nil && port >= lo && port <= hi {
-				return true, zone, nil
+				return true, nil
 			}
 		} else if p, e := strconv.Atoi(pStr); e == nil && p == port {
-			return true, zone, nil
+			return true, nil
 		}
 	}
 	if port == 22 {
 		svcOut, rc, err := offline("--zone="+zone, "--list-services")
 		if err != nil {
-			return false, zone, err
+			return false, err
 		}
 		if rc != 0 {
-			return false, zone, fmt.Errorf("firewall-offline-cmd --list-services 退出码 %d，%s", rc, svcOut)
+			return false, fmt.Errorf("firewall-offline-cmd --list-services 退出码 %d，%s", rc, svcOut)
 		}
 		if slices.Contains(strings.Fields(svcOut), "ssh") {
-			return true, zone, nil
+			return true, nil
 		}
 	}
-	return false, zone, nil
+	return false, nil
+}
+
+// offlineAllowsTCPPort inspects the offline firewalld configuration of BOTH
+// the default zone and any requested target zones to verify whether a
+// management TCP port (such as the active SSH session port) will remain
+// reachable before starting a stopped firewalld.
+func offlineAllowsTCPPort(offline firewallCmd, port int, targetZones ...string) (bool, string, error) {
+	if offline == nil || port < 1 || port > 65535 {
+		return false, "", errors.New("无法调用 firewall-offline-cmd")
+	}
+	zoneOut, rc, err := offline("--get-default-zone")
+	if err != nil {
+		return false, "", err
+	}
+	if rc != 0 {
+		return false, "", fmt.Errorf("firewall-offline-cmd --get-default-zone 退出码 %d，%s", rc, zoneOut)
+	}
+	defZone := strings.TrimSpace(zoneOut)
+	if !zoneName.MatchString(defZone) {
+		return false, "", fmt.Errorf("无法识别默认区域 %q", defZone)
+	}
+	zones := []string{defZone}
+	for _, z := range targetZones {
+		z = strings.TrimSpace(z)
+		if z == "" {
+			continue
+		}
+		if !zoneName.MatchString(z) {
+			return false, z, fmt.Errorf("无法识别目标区域 %q", z)
+		}
+		if !slices.Contains(zones, z) {
+			zones = append(zones, z)
+		}
+	}
+	for _, zone := range zones {
+		allowed, checkErr := offlineZoneAllowsTCPPort(offline, zone, port)
+		if checkErr != nil {
+			return false, zone, checkErr
+		}
+		if !allowed {
+			return false, zone, nil
+		}
+	}
+	return true, defZone, nil
 }
 
 func (s firewallState) check(zone string) error {

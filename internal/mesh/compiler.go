@@ -694,6 +694,8 @@ func CompileWithRevoked(spec ClusterSpec, clusterID string, records []ClusterNod
 			ClusterID:     clusterID,
 			NodeID:        rec.NodeID,
 			NodeName:      rec.NodeName,
+			Region:        rec.Region,
+			Tags:          slices.Clone(rec.Tags),
 			Role:          rec.Role,
 			DesiredGen:    gen,
 			ControlPlanes: cps,

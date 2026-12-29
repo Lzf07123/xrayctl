@@ -119,9 +119,10 @@ func parsePinSHA256(raw string) (string, error) {
 }
 
 // Proxy upstreams allow loopback and private IPv4 (e.g. local WARP), while
-// blocking unspecified, link-local (cloud metadata), multicast and single-label hosts.
+// blocking unspecified, link-local (cloud metadata), RFC 2544/6890 reserved,
+// multicast, internal suffixes, and single-label hosts.
 func proxyAddress(s string) (string, error) {
-	if ip, e := netip.ParseAddr(s); e == nil && ip.Is4() && ip.As4()[0] != 0 && ip.As4()[0] < 224 && (ip.IsGlobalUnicast() || ip.IsLoopback()) {
+	if ip, e := netip.ParseAddr(s); e == nil && ip.Is4() && allowedManualProxyIP(ip) {
 		return ip.String(), nil
 	}
 	names, e := probe.Domains(s)
@@ -242,7 +243,11 @@ func (up upstream) proxyOutbound() object {
 	}
 	out := object{"protocol": up.protocol(), "settings": settings}
 	if up.TLS {
-		tlsConfig := object{"serverName": up.SNI, "minVersion": "1.2"}
+		sni := up.SNI
+		if sni == "" {
+			sni = up.Host
+		}
+		tlsConfig := object{"serverName": sni, "minVersion": "1.2"}
 		if up.Pin != "" {
 			tlsConfig["pinnedPeerCertSha256"] = up.Pin
 		}
@@ -299,11 +304,15 @@ func probeProxy(ctx context.Context, up upstream) error {
 		return probeSocks5(ctx, conn, up)
 	}
 	if up.TLS {
-		tlsConfig := &tls.Config{ServerName: up.SNI, MinVersion: tls.VersionTLS12}
+		sni := up.SNI
+		if sni == "" {
+			sni = up.Host
+		}
+		tlsConfig := &tls.Config{ServerName: sni, MinVersion: tls.VersionTLS12}
 		if up.Pin != "" {
 			tlsConfig.InsecureSkipVerify = true
 			tlsConfig.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-				return verifyPinnedCert(rawCerts, up.SNI, up.Pin)
+				return verifyPinnedCert(rawCerts, sni, up.Pin)
 			}
 		}
 		tlsConn := tls.Client(conn, tlsConfig)
