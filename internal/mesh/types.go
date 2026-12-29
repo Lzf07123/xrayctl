@@ -583,22 +583,46 @@ func DefaultHy2DefaultsConfig() Hy2DefaultsConfig {
 	}
 }
 
+type PublishGuardAction string
+
+const (
+	PublishGuardActionHold PublishGuardAction = "hold"
+	PublishGuardActionWarn PublishGuardAction = "warn"
+)
+
+type PublishGuardCountMode string
+
+const (
+	PublishGuardCountPublishable      PublishGuardCountMode = "publishable"
+	PublishGuardCountExcludeUnhealthy PublishGuardCountMode = "exclude_unhealthy"
+	PublishGuardCountHealthy          PublishGuardCountMode = "healthy"
+)
+
+type PublishGuardConfig struct {
+	MinRoutes *int                  `yaml:"minRoutes,omitempty" json:"minRoutes,omitempty"`
+	MinRatio  *float64              `yaml:"minRatio,omitempty" json:"minRatio,omitempty"`
+	Action    PublishGuardAction    `yaml:"action,omitempty" json:"action,omitempty"`
+	CountMode PublishGuardCountMode `yaml:"countMode,omitempty" json:"countMode,omitempty"`
+}
+
 type SubStoreConfig struct {
-	CredentialsFile string `yaml:"credentialsFile,omitempty" json:"credentialsFile,omitempty"`
-	DefaultBackend  string `yaml:"defaultBackend,omitempty" json:"defaultBackend,omitempty"`
-	DefaultFormat   string `yaml:"defaultFormat,omitempty" json:"defaultFormat,omitempty"`
-	EmptyGuard      *bool  `yaml:"emptyGuard,omitempty" json:"emptyGuard,omitempty"`
+	CredentialsFile string              `yaml:"credentialsFile,omitempty" json:"credentialsFile,omitempty"`
+	DefaultBackend  string              `yaml:"defaultBackend,omitempty" json:"defaultBackend,omitempty"`
+	DefaultFormat   string              `yaml:"defaultFormat,omitempty" json:"defaultFormat,omitempty"`
+	EmptyGuard      *bool               `yaml:"emptyGuard,omitempty" json:"emptyGuard,omitempty"`
+	PublishGuard    *PublishGuardConfig `yaml:"publishGuard,omitempty" json:"publishGuard,omitempty"`
 }
 
 type SubscriptionSpec struct {
-	Name       string      `yaml:"name" json:"name"`
-	Backend    string      `yaml:"backend,omitempty" json:"backend,omitempty"`
-	TargetKind string      `yaml:"targetKind,omitempty" json:"targetKind,omitempty"`
-	Format     string      `yaml:"format,omitempty" json:"format,omitempty"`
-	Enabled    *bool       `yaml:"enabled,omitempty" json:"enabled,omitempty"`
-	EmptyGuard *bool       `yaml:"emptyGuard,omitempty" json:"emptyGuard,omitempty"`
-	MaxRoutes  int         `yaml:"maxRoutes,omitempty" json:"maxRoutes,omitempty"`
-	Routes     []RouteRule `yaml:"routes" json:"routes"`
+	Name         string              `yaml:"name" json:"name"`
+	Backend      string              `yaml:"backend,omitempty" json:"backend,omitempty"`
+	TargetKind   string              `yaml:"targetKind,omitempty" json:"targetKind,omitempty"`
+	Format       string              `yaml:"format,omitempty" json:"format,omitempty"`
+	Enabled      *bool               `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	EmptyGuard   *bool               `yaml:"emptyGuard,omitempty" json:"emptyGuard,omitempty"`
+	PublishGuard *PublishGuardConfig `yaml:"publishGuard,omitempty" json:"publishGuard,omitempty"`
+	MaxRoutes    int                 `yaml:"maxRoutes,omitempty" json:"maxRoutes,omitempty"`
+	Routes       []RouteRule         `yaml:"routes" json:"routes"`
 }
 
 func (s SubscriptionSpec) IsEnabled() bool {

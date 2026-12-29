@@ -164,6 +164,62 @@ func (v clusterView) writeMetrics(out io.Writer) error {
 			fmt.Fprintf(&b, "xrayctl_mesh_subscription_route_health{subscription=%q,health=%q} %d\n", s.Name, h, exp.HealthCounts[h])
 		}
 	}
+	gauge("subscription_publish_held")
+	for _, s := range v.Subscriptions {
+		if !s.Enabled {
+			continue
+		}
+		fmt.Fprintf(&b, "xrayctl_mesh_subscription_publish_held{subscription=%q} %d\n", s.Name, metricBool(s.PublishState == mesh.SubStateHeld))
+	}
+	gauge("subscription_guard_state")
+	for _, s := range v.Subscriptions {
+		if !s.Enabled {
+			continue
+		}
+		decision := s.GuardDecision
+		if decision == "" {
+			decision = mesh.GuardDecisionPass
+		}
+		fmt.Fprintf(&b, "xrayctl_mesh_subscription_guard_state{subscription=%q,decision=%q} 1\n", s.Name, decision)
+	}
+	gauge("subscription_available_routes")
+	for _, s := range v.Subscriptions {
+		if !s.Enabled {
+			continue
+		}
+		if g, ok := v.subGuards[s.Name]; ok {
+			mode := g.CountMode
+			if mode == "" {
+				mode = mesh.PublishGuardCountPublishable
+			}
+			fmt.Fprintf(&b, "xrayctl_mesh_subscription_available_routes{subscription=%q,mode=%q} %d\n", s.Name, mode, g.EvaluatedCount)
+		}
+	}
+	gauge("subscription_reference_routes")
+	for _, s := range v.Subscriptions {
+		if !s.Enabled {
+			continue
+		}
+		if g, ok := v.subGuards[s.Name]; ok {
+			fmt.Fprintf(&b, "xrayctl_mesh_subscription_reference_routes{subscription=%q} %d\n", s.Name, g.ReferenceCount)
+		}
+	}
+	gauge("subscription_availability_ratio")
+	for _, s := range v.Subscriptions {
+		if !s.Enabled {
+			continue
+		}
+		if g, ok := v.subGuards[s.Name]; ok && g.AvailabilityRatio != nil {
+			fmt.Fprintf(&b, "xrayctl_mesh_subscription_availability_ratio{subscription=%q} %.6f\n", s.Name, *g.AvailabilityRatio)
+		}
+	}
+	gauge("subscription_snapshot_synced")
+	for _, s := range v.Subscriptions {
+		if !s.Enabled || s.SnapshotSynced == nil {
+			continue
+		}
+		fmt.Fprintf(&b, "xrayctl_mesh_subscription_snapshot_synced{subscription=%q} %d\n", s.Name, metricBool(*s.SnapshotSynced))
+	}
 	gauge("alerts")
 	fmt.Fprintf(&b, "xrayctl_mesh_alerts %d\n", len(v.alerts))
 	gauge("alert")

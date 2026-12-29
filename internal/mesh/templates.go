@@ -60,6 +60,11 @@ substore:
   defaultBackend: default       # [可选，默认 default] 对应 credentialsFile.backends 中的键名
   defaultFormat: universal      # [可选，默认 universal] 可选值: universal | uri | stash | shadowrocket | substore | substore-jsonl
   emptyGuard: true              # [可选，默认 true] 某订阅聚合结果为 0 条时拒绝清空远端 Sub-Store 并告警
+  # publishGuard:               # [可选] v1.11 非空订阅发布保护默认策略（省略时不暂缓，仅对大幅缩减告警）
+  #   minRoutes: 2              # [可选，>=0] 最低可用线路绝对条数（0 表示不限）
+  #   minRatio: 0.5             # [可选，0-1] 最低可用线路比例（相对有效基线，0 表示不限）
+  #   action: hold              # [可选] hold（暂缓远端推送）| warn（仅告警并继续推送）；撤权场景始终强制放行
+  #   countMode: publishable    # [可选，默认 publishable] publishable | exclude_unhealthy | healthy
 
 # ------------------------------------------------------------------------------
 # 3. 声明式订阅列表 [必填，至少 1 项] —— 以 Sub-Store 订阅为单位，不同订阅包含不同链路
@@ -74,6 +79,11 @@ subscriptions:
     format: universal           # [可选，默认继承 substore.defaultFormat]
     enabled: true               # [可选，默认 true] false 时暂停该订阅的协议推导与推送
     emptyGuard: true            # [可选，覆盖 substore.emptyGuard]
+    # publishGuard:             # [可选，覆盖 substore.publishGuard；minRoutes: 0 且 minRatio: 0 可单独关闭]
+    #   minRoutes: 2
+    #   minRatio: 0.5
+    #   action: hold
+    #   countMode: publishable
     maxRoutes: 64               # [可选，默认不限] 该订阅最多输出的线路条数
     routes:                     # [必填，至少 1 条链路规则]
       - kind: direct            # [必填] direct (直出) | relay (集群出口) | static (控制机分配的静态上游)

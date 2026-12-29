@@ -58,6 +58,7 @@ const meshHelp = `xrayctl mesh · 集群自动发现、协议编排与声明式�
   mesh policy local [--freeze-protocols | --unfreeze-protocols] [--enable-route-probe | --disable-route-probe] [--json]
   mesh sub set --file substore.secret.yaml [--json]
   mesh sub test [--subscription 订阅名] [--json]
+  mesh sub diff [--subscription 订阅名] [--check] [--json]
   mesh sub status [--json]
   mesh sub sync [--subscription 订阅名] [--apply] [--force] [--json]
   mesh sub clear [--apply] [--json]
@@ -126,6 +127,7 @@ type meshCLIOptions struct {
 	issues             bool
 	unhealthy          bool
 	impact             bool
+	check              bool
 	exit               string
 	protocol           string
 	source             string
@@ -292,6 +294,10 @@ func buildMeshFlagSet(subAction string, opts *meshCLIOptions) (*flag.FlagSet, bo
 	case "sub test":
 		subscriptionFlag("仅测试指定订阅名，默认测试全部启用订阅")
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出只读契约检测结果")
+	case "sub diff":
+		subscriptionFlag("仅核对指定订阅名，默认核对全部启用订阅")
+		fs.BoolVar(&opts.check, "check", false, "发现任意订阅未与远端及本地记录一致时返回非零退出码")
+		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出零凭据远端与本地差异报告")
 	case "sub status":
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出各订阅推送与指纹状态")
 	case "sub sync":
@@ -516,7 +522,7 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 		return rt.cmdPolicyLocal(opts)
 	case "sub set":
 		return rt.cmdSubSet(opts)
-	case "sub test", "sub sync":
+	case "sub test", "sub sync", "sub diff":
 		return rt.runSelectedSubscriptions(subAction, opts)
 	case "sub status":
 		return rt.cmdSubStatus(opts)
@@ -1922,6 +1928,19 @@ func buildClusterRolloutSummary(meshDir string, compiled mesh.CompiledCluster, r
 		RemoteSubStoreRequired: mesh.IsRemoteSubStoreConfigured(meshDir, compiled.SubStore),
 		SubMetaErr:             metaErr,
 	}
+	if metaErr == nil {
+		if spec, sErr := currentDeclaration(meshDir); sErr == nil && spec.Kind != "" {
+			if trust, tErr := controlTrust(meshDir); tErr == nil {
+				if st, revoked, stErr := readSpecState(meshDir, trust); stErr == nil {
+					now := time.Now().UTC()
+					routeRep, baselines := loadClusterRouteObservationReport(meshDir, trust.NodeID, spec, compiled, recs, revoked, metaMap, nil, now)
+					guards, snapSynced, _ := evaluateClusterSubGuards(meshDir, spec, st, recs, revoked, compiled, metaMap, baselines, buildRouteHealthMap(routeRep), false, now)
+					opts.Guards = guards
+					opts.SnapshotSynced = snapSynced
+				}
+			}
+		}
+	}
 	summary := mesh.BuildRolloutSummaryWithOptions(compiled, recs, metaMap, opts)
 	err := attachSecurityCleanup(meshDir, &summary, metaMap, metaErr)
 	return summary, errors.Join(metaErr, err)
@@ -1978,7 +1997,9 @@ func (rt meshRuntime) waitForRevision(targetGen uint64, timeout time.Duration, r
 				if len(sub.Missing) > 0 {
 					reasons = append(reasons, fmt.Sprintf("订阅 %s 缺少 %d 条线路", sub.Name, len(sub.Missing)))
 				}
-				if sub.LastError != "" {
+				if sub.PublishState == mesh.SubStateHeld && sub.GuardMessage != "" {
+					reasons = append(reasons, fmt.Sprintf("订阅 %s 已暂缓推送: %s", sub.Name, sub.GuardMessage))
+				} else if sub.LastError != "" {
 					reasons = append(reasons, fmt.Sprintf("订阅 %s 推送失败: %s", sub.Name, sub.LastError))
 				} else if sub.Enabled && !sub.Synced {
 					reasons = append(reasons, fmt.Sprintf("订阅 %s 远端发布尚未完成 (state=%s)", sub.Name, sub.PublishState))
@@ -2174,6 +2195,8 @@ func writeRolloutText(out io.Writer, s mesh.RolloutSummary) error {
 			status = "正在推送 (Publishing)"
 		case mesh.SubStatePending:
 			status = "等待收敛/推送 (Pending)"
+		case mesh.SubStateHeld:
+			status = "已暂缓推送 (Held)"
 		case mesh.SubStateFailed:
 			status = "推送失败 (Failed)"
 		default:
@@ -2186,6 +2209,9 @@ func writeRolloutText(out io.Writer, s mesh.RolloutSummary) error {
 		fmt.Fprintf(&b, "  订阅 %-16s (%-9s) · 生效 %d/%d · %s\n", sub.Name, sub.Format, sub.Published, sub.Desired, status)
 		if len(sub.Missing) > 0 {
 			fmt.Fprintf(&b, "    missing: %s\n", strings.Join(sub.Missing, ", "))
+		}
+		if sub.GuardMessage != "" && (sub.PublishState == mesh.SubStateHeld || sub.GuardDecision == mesh.GuardDecisionBypassRevocation || sub.GuardDecision == mesh.GuardDecisionWarn) {
+			fmt.Fprintf(&b, "    guard: %s\n", sub.GuardMessage)
 		}
 		if sub.LastError != "" {
 			fmt.Fprintf(&b, "    error: %s\n", sub.LastError)
@@ -2980,7 +3006,7 @@ func (rt meshRuntime) runSelectedSubscriptions(action string, opts meshCLIOption
 	if err != nil {
 		if opts.jsonOutput {
 			result := object{"ok": false, "error": err.Error()}
-			if action == "sub test" {
+			if action == "sub test" || action == "sub diff" {
 				result["results"] = []object{}
 			} else {
 				result["applied"] = false
@@ -2990,10 +3016,14 @@ func (rt meshRuntime) runSelectedSubscriptions(action string, opts meshCLIOption
 		}
 		return err
 	}
-	if action == "sub sync" {
+	switch action {
+	case "sub sync":
 		return rt.cmdSubSync(opts, spec)
+	case "sub diff":
+		return rt.cmdSubDiff(opts, spec)
+	default:
+		return rt.cmdSubTest(opts, spec)
 	}
-	return rt.cmdSubTest(opts, spec)
 }
 
 func (rt meshRuntime) cmdSubTest(opts meshCLIOptions, spec mesh.ClusterSpec) error {
@@ -3014,6 +3044,7 @@ func (rt meshRuntime) cmdSubTest(opts meshCLIOptions, spec mesh.ClusterSpec) err
 		Source             string `json:"source,omitempty"`
 		ContentLines       int    `json:"content_lines"`
 		ContentBytes       int    `json:"content_bytes"`
+		RemoteRevision     string `json:"remote_revision,omitempty"`
 		ProcessCount       int    `json:"process_count,omitempty"`
 		HasUniversalScript bool   `json:"has_universal_script,omitempty"`
 		Hint               string `json:"hint,omitempty"`
@@ -3044,6 +3075,7 @@ func (rt meshRuntime) cmdSubTest(opts meshCLIOptions, spec mesh.ClusterSpec) err
 			row.Source = insp.Source
 			row.ContentLines = insp.ContentLines
 			row.ContentBytes = insp.ContentBytes
+			row.RemoteRevision = mesh.ComputeSubContentRevision(sub.Format, []byte(insp.Content))
 			row.ProcessCount = insp.ProcessCount
 			row.HasUniversalScript = insp.HasUniversalScript
 			if sub.Format == "universal" && !insp.HasUniversalScript {
@@ -3088,6 +3120,17 @@ func (rt meshRuntime) cmdSubStatus(opts meshCLIOptions) error {
 		m.EmptyGuarded = m.EmptyGuarded && sub.Published == 0 && m.SubRevision == sub.SubRevision
 		m.SubRevision, m.LastError = sub.SubRevision, sub.LastError
 		m.RouteCount, m.DesiredCount, m.MissingRoutes = sub.Published, sub.Desired, sub.Missing
+		if g, ok := view.subGuards[sub.Name]; ok {
+			cp := g
+			if sub.GuardDecision != "" {
+				cp.Decision = sub.GuardDecision
+				cp.Reason = sub.GuardReason
+				if sub.GuardMessage != "" {
+					cp.Message = sub.GuardMessage
+				}
+			}
+			m.LastGuard = &cp
+		}
 		metaMap[sub.Name] = m
 	}
 	names := make([]string, 0, len(metaMap))
@@ -3135,6 +3178,13 @@ func (rt meshRuntime) cmdSubStatus(opts meshCLIOptions) error {
 		}
 		fmt.Fprintf(rt.stdout, "%-16s (%-9s) · 线路 %d/%d · 状态 %-10s · 已确认 %t · rev=%s · pushed=%s · at=%s\n",
 			r.Subscription, r.Format, r.RouteCount, r.DesiredCount, stateLabel, synced, shortHash(r.SubRevision), shortHash(r.LastPushedRev), pushedAt)
+		if snapOK, hasSnap := view.subSnapshotSynced[r.Subscription]; hasSnap && !snapOK {
+			fmt.Fprintf(rt.stdout, "  快照 · 本地磁盘快照与当前聚合不一致，请运行 xrayctl mesh sub diff --subscription %s\n", r.Subscription)
+		}
+		if r.LastGuard != nil && (r.State == mesh.SubStateHeld || r.LastGuard.Decision == mesh.GuardDecisionBypassRevocation || r.LastGuard.Decision == mesh.GuardDecisionWarn) {
+			fmt.Fprintf(rt.stdout, "  保护 · decision=%s · 可用 %d/%d · %s\n",
+				r.LastGuard.Decision, r.LastGuard.EvaluatedCount, r.LastGuard.ReferenceCount, r.LastGuard.Message)
+		}
 		if r.LastError != "" {
 			fmt.Fprintf(rt.stdout, "  错误 · %s\n", r.LastError)
 		}
@@ -3170,6 +3220,9 @@ func (rt meshRuntime) cmdSubSync(opts meshCLIOptions, spec mesh.ClusterSpec) err
 			return fmt.Errorf("读取订阅同步元数据失败：%w", err)
 		}
 		creds, _ := rt.loadSubStoreCreds()
+		now := time.Now().UTC()
+		routeRep, baselines := loadClusterRouteObservationReport(meshDir, trust.NodeID, spec, compiled, recs, revoked, metaMap, nil, now)
+		guards, _, _ := evaluateClusterSubGuards(meshDir, spec, st, recs, revoked, compiled, metaMap, baselines, buildRouteHealthMap(routeRep), opts.force, now)
 		var previews []object
 		for _, name := range compiled.SubOrder {
 			if opts.sub != "" && name != opts.sub {
@@ -3190,11 +3243,26 @@ func (rt meshRuntime) cmdSubSync(opts meshCLIOptions, spec mesh.ClusterSpec) err
 			}
 			targetChanged := targetID != "" && meta.LastPushedTargetID != targetID
 			needPush := opts.force || meta.LastPushedRev != agg.SubRevision || targetChanged || meta.State != mesh.SubStateVerified
+			eval := guards[name]
+			wouldHold := needPush && eval.Decision == mesh.GuardDecisionHold
 			previews = append(previews, object{
-				"subscription": name, "format": agg.Format, "routes": len(agg.Routes),
-				"desired": agg.DesiredCount, "missing": agg.MissingRoutes,
-				"sub_revision": agg.SubRevision, "target_id": targetID,
-				"target_changed": targetChanged, "publish_state": meta.State, "need_push": needPush,
+				"subscription":      name,
+				"format":            agg.Format,
+				"routes":            len(agg.Routes),
+				"available":         eval.AvailableCount,
+				"reference_count":   eval.ReferenceCount,
+				"desired":           agg.DesiredCount,
+				"missing":           agg.MissingRoutes,
+				"sub_revision":      agg.SubRevision,
+				"target_id":         targetID,
+				"target_changed":    targetChanged,
+				"publish_state":     meta.State,
+				"need_push":         needPush,
+				"guard_decision":    eval.Decision,
+				"guard_reason":      eval.Reason,
+				"guard_message":     eval.Message,
+				"revocation_bypass": eval.RevocationDetected,
+				"would_hold":        wouldHold,
 			})
 		}
 		if opts.jsonOutput {
@@ -3202,27 +3270,40 @@ func (rt meshRuntime) cmdSubSync(opts meshCLIOptions, spec mesh.ClusterSpec) err
 			return err
 		}
 		for _, p := range previews {
-			fmt.Fprintf(rt.stdout, "预览 · 订阅 %s (%s) · 生效 %d/%d · 需要推送 %t · rev=%s\n",
-				p["subscription"], p["format"], p["routes"], p["desired"], p["need_push"], shortHash(p["sub_revision"].(string)))
+			fmt.Fprintf(rt.stdout, "预览 · 订阅 %s (%s) · 生效 %d/%d · 需要推送 %t · 保护 %s · rev=%s\n",
+				p["subscription"], p["format"], p["routes"], p["desired"], p["need_push"], p["guard_decision"], shortHash(p["sub_revision"].(string)))
+			if msg, _ := p["guard_message"].(string); msg != "" && p["guard_decision"] != mesh.GuardDecisionPass {
+				fmt.Fprintf(rt.stdout, "  保护 · %s\n", msg)
+			}
 		}
-		_, err = fmt.Fprintln(rt.stdout, "仅预览，添加 --apply 执行无损推送")
+		_, err = fmt.Fprintln(rt.stdout, "仅预览，添加 --apply 执行无损推送（暂缓订阅确认后可加 --force 人工放行）")
 		return err
 	}
 
-	pushed, pushErrs := publishControlPlaneSubscriptions(meshDir, "", nil, rt.subClient, opts.force, opts.sub)
+	pushed, held, pushErrs := publishControlPlaneSubscriptionsDetailed(meshDir, "", nil, rt.subClient, opts.force, opts.sub)
 	if opts.jsonOutput {
-		_, err := rt.stdout.Write(asJSON(object{"applied": true, "pushed": pushed, "errors": pushErrs}))
+		out := object{"applied": true, "pushed": pushed, "errors": pushErrs}
+		if len(held) > 0 {
+			out["held"] = held
+		}
+		_, err := rt.stdout.Write(asJSON(out))
 		if err != nil {
 			return err
 		}
 	} else {
-		fmt.Fprintf(rt.stdout, "订阅同步完成 · 已推送 %d 份 [%s]\n", len(pushed), strings.Join(pushed, ", "))
+		fmt.Fprintf(rt.stdout, "订阅同步完成 · 已推送 %d 份 [%s] · 已暂缓 %d 份\n", len(pushed), strings.Join(pushed, ", "), len(held))
+		for k, v := range held {
+			fmt.Fprintf(rt.stdout, "  [暂缓] %s · %s\n", k, v)
+		}
 		for k, v := range pushErrs {
 			fmt.Fprintf(rt.stdout, "  [失败] %s · %s\n", k, v)
 		}
 	}
 	if len(pushErrs) > 0 {
 		return errors.New("部分外部 Sub-Store 订阅推送失败")
+	}
+	if len(held) > 0 {
+		return errors.New("部分订阅已触发发布保护暂缓推送，请运行 mesh explain --subscription 或 mesh sub diff 核查，确认可接受后加 --force 放行")
 	}
 	return nil
 }

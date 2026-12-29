@@ -257,6 +257,12 @@ func writeSubscriptionExplainText(out io.Writer, exp mesh.SubscriptionExplain, n
 		pushedAt = exp.LastPushAt.UTC().Format(time.RFC3339)
 	}
 	fmt.Fprintf(&b, "修订指纹 · 当前聚合 %s · 上次推送 %s · 确认时间 %s", shortHash(exp.SubRevision), shortHash(exp.LastPushedRev), pushedAt)
+	if exp.LastPushedRouteCount > 0 {
+		fmt.Fprintf(&b, " · 上次推送条数 %d", exp.LastPushedRouteCount)
+	}
+	if exp.SnapshotMatchesCurrent != nil {
+		fmt.Fprintf(&b, " · 本地快照一致 %t", *exp.SnapshotMatchesCurrent)
+	}
 	if exp.ContentDiffersFromPushed {
 		b.WriteString(" · [当前聚合与上次推送内容不同]")
 	}
@@ -273,6 +279,33 @@ func writeSubscriptionExplainText(out io.Writer, exp mesh.SubscriptionExplain, n
 	}
 	fmt.Fprintf(&b, "统计口径 · 基准 %d · 当前匹配 %d · 有效上报 %d · 新鲜验证成功 %d · 当前聚合输出 %d (去重 %d · 截断 %d · 待上报 %d)\n",
 		exp.BaselineCount, exp.MatchedCount, exp.ReportedCount, exp.FreshHealthyCount, exp.OutputCount, exp.DeduplicatedCount, exp.LimitedCount, exp.MissingDesiredCount)
+	if exp.Guard != nil {
+		g := exp.Guard
+		policyText := "未配置（仅告警非空大幅缩减）"
+		if g.Configured {
+			var parts []string
+			if g.MinRoutes > 0 {
+				parts = append(parts, fmt.Sprintf("minRoutes=%d", g.MinRoutes))
+			}
+			if g.MinRatio > 0 {
+				parts = append(parts, fmt.Sprintf("minRatio=%.0f%%", g.MinRatio*100.0))
+			}
+			parts = append(parts, fmt.Sprintf("action=%s", g.Action), fmt.Sprintf("countMode=%s", g.CountMode))
+			policyText = strings.Join(parts, ", ")
+		}
+		ratioText := "-"
+		if g.AvailabilityRatio != nil {
+			ratioText = fmt.Sprintf("%.1f%%", *g.AvailabilityRatio*100.0)
+		}
+		fmt.Fprintf(&b, "发布保护 · 策略 [%s] · 判定 %s · 评估 %d/%d (%s, %s) · 可用(扣故障) %d · 新鲜健康 %d\n",
+			policyText, g.Decision, g.EvaluatedCount, g.ReferenceCount, nonEmptyOrDash(g.ReferenceSource), ratioText, g.AvailableCount, g.HealthyCount)
+		if g.RevocationDetected && len(g.RevocationReasons) > 0 {
+			fmt.Fprintf(&b, "撤权优先 · 检测到已撤权/撤回线路 (%s)，不暂缓推送\n", strings.Join(g.RevocationReasons, ", "))
+		}
+		if g.Message != "" {
+			fmt.Fprintf(&b, "保护说明 · %s\n", g.Message)
+		}
+	}
 	if incomplete {
 		b.WriteString("提示 · 存在未完成或被截断的线路观测摘要，部分健康状态可能为 Unknown\n")
 	}

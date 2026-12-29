@@ -1193,8 +1193,10 @@ type SubscriptionExplain struct {
 	PublishState             SubPublishState           `json:"publish_state"`
 	SubRevision              string                    `json:"sub_revision,omitempty"`
 	LastPushedRev            string                    `json:"last_pushed_rev,omitempty"`
+	LastPushedRouteCount     int                       `json:"last_pushed_route_count,omitempty"`
 	LastPushAt               time.Time                 `json:"last_push_at,omitzero"`
 	ContentDiffersFromPushed bool                      `json:"content_differs_from_pushed,omitempty"`
+	SnapshotMatchesCurrent   *bool                     `json:"snapshot_matches_current,omitempty"`
 	HasBaseline              bool                      `json:"has_baseline"`
 	BaselineRevision         uint64                    `json:"baseline_revision,omitempty"`
 	BaselineCreatedAt        time.Time                 `json:"baseline_created_at,omitzero"`
@@ -1211,6 +1213,7 @@ type SubscriptionExplain struct {
 	MissingFromBaseline      []BaselineDiffEntry       `json:"missing_from_baseline,omitempty"`
 	AddedSinceBaseline       []BaselineDiffEntry       `json:"added_since_baseline,omitempty"`
 	HealthCounts             map[RouteHealthState]int  `json:"health_counts"`
+	Guard                    *SubGuardEvaluation       `json:"guard,omitempty"`
 	Routes                   []SubscriptionRouteDetail `json:"routes,omitempty"`
 }
 

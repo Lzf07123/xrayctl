@@ -239,6 +239,11 @@ func ValidateAndDefaultClusterSpec(spec *ClusterSpec) error {
 	if spec.SubStore.EmptyGuard == nil {
 		spec.SubStore.EmptyGuard = boolPtr(true)
 	}
+	if spec.SubStore.PublishGuard != nil {
+		if err := validatePublishGuardConfig(spec.SubStore.PublishGuard, "substore.publishGuard", 0); err != nil {
+			return err
+		}
+	}
 
 	// Subscriptions.
 	if len(spec.Subscriptions) == 0 {
@@ -282,6 +287,14 @@ func ValidateAndDefaultClusterSpec(spec *ClusterSpec) error {
 		}
 		if sub.MaxRoutes < 0 {
 			return fmt.Errorf("订阅 %s 的 maxRoutes 不能为负数", sub.Name)
+		}
+		if sub.PublishGuard != nil {
+			if err := validatePublishGuardConfig(sub.PublishGuard, fmt.Sprintf("订阅 %s 的 publishGuard", sub.Name), sub.MaxRoutes); err != nil {
+				return err
+			}
+		}
+		if eff := ResolvePublishGuard(spec.SubStore, *sub); eff.Configured && sub.MaxRoutes > 0 && eff.MinRoutes > sub.MaxRoutes {
+			return fmt.Errorf("订阅 %s 的 publishGuard.minRoutes (%d) 不能大于 maxRoutes (%d)", sub.Name, eff.MinRoutes, sub.MaxRoutes)
 		}
 		if len(sub.Routes) == 0 {
 			return fmt.Errorf("订阅 %s 的 routes 不能为空", sub.Name)

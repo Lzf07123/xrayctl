@@ -331,6 +331,11 @@ func meshSubcommands() []cmdSpec {
 				{Name: "subscription", Desc: "仅测试指定订阅名", Kind: compDynamic, Dynamic: "mesh-sub"},
 				{Name: "json", Desc: "以 JSON 输出测试结果", Kind: compBool},
 			}},
+			{Name: "diff", Desc: "只读核对远端 Sub-Store 内容与本地聚合、快照及推送记录的差异", Flags: []flagSpec{
+				{Name: "subscription", Desc: "仅核对指定订阅名", Kind: compDynamic, Dynamic: "mesh-sub"},
+				{Name: "check", Desc: "存在未一致订阅时返回非零退出码", Kind: compBool},
+				{Name: "json", Desc: "以 JSON 输出零凭据差异报告", Kind: compBool},
+			}},
 			{Name: "status", Desc: "查看各订阅指纹与推送状态", Flags: []flagSpec{
 				{Name: "json", Desc: "以 JSON 输出订阅状态", Kind: compBool},
 			}},

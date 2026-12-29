@@ -342,6 +342,7 @@ type meshSyncResult struct {
 	Warnings         []string          `json:"warnings,omitempty"`
 	Changed          bool              `json:"changed"`
 	SubStorePushed   []string          `json:"substore_pushed,omitempty"`
+	SubStoreHeld     map[string]string `json:"substore_held,omitempty"`
 	SubStoreErrors   map[string]string `json:"substore_errors,omitempty"`
 	ActiveRevision   string            `json:"active_revision,omitempty"`
 }
@@ -681,8 +682,11 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		res.DirectAllowed = current.directMode() != directOff
 		res.ActiveRevision = current.id()
 		if id.IsControlPlane {
-			pushed, subErrs := publishControlPlaneSubscriptions(meshDir, id.NodeID, &newStatus, subClient, false, "")
+			pushed, held, subErrs := publishControlPlaneSubscriptionsDetailed(meshDir, id.NodeID, &newStatus, subClient, false, "")
 			res.SubStorePushed = pushed
+			if len(held) > 0 {
+				res.SubStoreHeld = held
+			}
 			if len(subErrs) > 0 {
 				res.SubStoreErrors = subErrs
 			}
@@ -1099,8 +1103,11 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 
 	// On control plane, also update self status in cluster_state.json and run subscription aggregation + Sub-Store push.
 	if id.IsControlPlane {
-		pushed, subErrs := publishControlPlaneSubscriptions(meshDir, id.NodeID, &newStatus, subClient, false, "")
+		pushed, held, subErrs := publishControlPlaneSubscriptionsDetailed(meshDir, id.NodeID, &newStatus, subClient, false, "")
 		res.SubStorePushed = pushed
+		if len(held) > 0 {
+			res.SubStoreHeld = held
+		}
 		if len(subErrs) > 0 {
 			res.SubStoreErrors = subErrs
 		}
@@ -1189,7 +1196,8 @@ func (d deployment) pruneAutoRevisions(statePath string, autoRevs []string, maxK
 
 // publishControlPlaneSubscriptions updates control-plane self status (if provided),
 // compiles ClusterSpec, aggregates all enabled subscriptions via Publish-After-Verify,
-// writes local snapshots under mesh/subscriptions/, and pushes changed ones to external Sub-Store.
+// writes local snapshots under mesh/subscriptions/, evaluates v1.11 publish guards,
+// and pushes allowed changes to external Sub-Store.
 func publishControlPlaneSubscriptions(
 	meshDir string,
 	selfNodeID string,
@@ -1198,6 +1206,19 @@ func publishControlPlaneSubscriptions(
 	forcePush bool,
 	onlySub string,
 ) (pushed []string, pushErrors map[string]string) {
+	pushed, _, pushErrors = publishControlPlaneSubscriptionsDetailed(meshDir, selfNodeID, selfStatus, subClient, forcePush, onlySub)
+	return pushed, pushErrors
+}
+
+func publishControlPlaneSubscriptionsDetailed(
+	meshDir string,
+	selfNodeID string,
+	selfStatus *mesh.NodeStatus,
+	subClient *mesh.SubStoreClient,
+	forcePush bool,
+	onlySub string,
+) (pushed []string, held map[string]string, pushErrors map[string]string) {
+	held = map[string]string{}
 	pushErrors = map[string]string{}
 	cpSrv, err := mesh.NewControlPlaneServer(meshDir, nil)
 	if err != nil {
@@ -1206,14 +1227,14 @@ func publishControlPlaneSubscriptions(
 			key = "_spec"
 		}
 		pushErrors[key] = mesh.SanitizeMessage(err.Error())
-		return nil, pushErrors
+		return nil, nil, pushErrors
 	}
 	var st mesh.ClusterState
 	if selfNodeID != "" && selfStatus != nil {
 		updatedSt, _, uErr := cpSrv.UpdateControlPlaneSelfStatus(selfNodeID, *selfStatus)
 		if uErr != nil {
 			pushErrors["_self_status"] = mesh.SanitizeMessage(fmt.Sprintf("更新控制面自身状态失败：%v", uErr))
-			return nil, pushErrors
+			return nil, nil, pushErrors
 		}
 		st = updatedSt
 		if permErr := fixMeshOwnership(meshDir); permErr != nil {
@@ -1225,7 +1246,7 @@ func publishControlPlaneSubscriptions(
 	revoked, err := mesh.RevokedIDs(meshDir)
 	if err != nil {
 		pushErrors["_compile"] = mesh.SanitizeMessage(err.Error())
-		return nil, pushErrors
+		return nil, nil, pushErrors
 	}
 	if err := mesh.ReconcileStaticRetirement(meshDir, st, revoked); err != nil {
 		pushErrors["_static_cleanup"] = "无法清理已撤销的静态上游分发记录"
@@ -1237,25 +1258,42 @@ func publishControlPlaneSubscriptions(
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) && onlySub == "" {
 			if len(pushErrors) == 0 {
-				return nil, nil // No cluster.yaml applied yet.
+				return nil, nil, nil // No cluster.yaml applied yet.
 			}
-			return nil, pushErrors
+			return nil, nil, pushErrors
 		}
 		pushErrors["_spec"] = mesh.SanitizeMessage(fmt.Sprintf("读取或解析集群配置 %s 失败：%v", specPath, err))
-		return nil, pushErrors
+		return nil, nil, pushErrors
 	}
 	if onlySub != "" {
 		if err := checkSubSelection(spec, onlySub); err != nil {
 			pushErrors["_spec"] = err.Error()
-			return nil, pushErrors
+			return nil, nil, pushErrors
 		}
 	}
 	records := mesh.ManagedRecords(st, revoked)
 	compiled, err := mesh.CompileState(spec, st, revoked, st.SpecGen)
 	if err != nil {
 		pushErrors["_compile"] = mesh.SanitizeMessage(err.Error())
-		return nil, pushErrors
+		return nil, nil, pushErrors
 	}
+
+	now := time.Now().UTC()
+	specDigest := mesh.SpecDigest(spec)
+	controlNodeID := selfNodeID
+	if controlNodeID == "" {
+		if trust, tErr := mesh.LoadRootTrust(meshDir); tErr == nil {
+			controlNodeID = trust.NodeID
+		}
+	}
+	prevMeta, _ := mesh.LoadSubPushMetaMap(meshDir)
+	routeRep, baselines := loadClusterRouteObservationReport(meshDir, controlNodeID, spec, compiled, records, revoked, prevMeta, nil, now)
+	routeHealth := buildRouteHealthMap(routeRep)
+	var revokedNodes []mesh.RevokedNode
+	if rs, rErr := mesh.LoadRevokedStore(filepath.Join(meshDir, "revoked.json")); rErr == nil {
+		revokedNodes = rs.Revoked
+	}
+	staticCleanup, _ := mesh.StaticCleanupStatus(meshDir)
 
 	// Load optional external Sub-Store credentials strictly enforcing regular non-symlink,
 	// size cap, root ownership, and 0600 permissions.
@@ -1336,6 +1374,7 @@ func publishControlPlaneSubscriptions(
 				meta.Format = csub.Spec.Format
 				meta.State = mesh.SubStateDisabled
 				meta.LastError = ""
+				meta.LastGuard = nil
 				metaMap[name] = meta
 				continue
 			}
@@ -1352,13 +1391,38 @@ func publishControlPlaneSubscriptions(
 				continue
 			}
 			meta := metaMap[name]
+			prevState := meta.State
 			meta.HasClusterStatic = slices.ContainsFunc(csub.Spec.Routes, func(r mesh.RouteRule) bool { return r.Kind == "static" })
 			meta.Subscription = agg.Name
 			meta.Format = agg.Format
 			meta.SubRevision = agg.SubRevision
+			meta.SpecDigest = specDigest
 			meta.RouteCount = len(agg.Routes)
 			meta.DesiredCount = agg.DesiredCount
 			meta.MissingRoutes = slices.Clone(agg.MissingRoutes)
+
+			var basePtr *mesh.SubscriptionBaseline
+			if b, ok := baselines[name]; ok && b.Revision > 0 {
+				cp := b
+				basePtr = &cp
+			}
+			eval := mesh.EvaluateSubscriptionGuard(mesh.SubGuardInput{
+				Spec:          &spec,
+				SpecDigest:    specDigest,
+				State:         st,
+				RevokedIDs:    revoked,
+				RevokedNodes:  revokedNodes,
+				StaticCleanup: staticCleanup,
+				Compiled:      compiled,
+				Sub:           csub,
+				Agg:           agg,
+				Meta:          meta,
+				Baseline:      basePtr,
+				RouteHealth:   routeHealth,
+				Force:         forcePush,
+				Now:           now,
+			})
+			meta.LastGuard = &eval
 
 			if _, snapErr := mesh.SaveSubscriptionSnapshot(meshDir, agg); snapErr != nil {
 				safeErr := mesh.SanitizeMessage(fmt.Sprintf("保存本地订阅快照失败：%v", snapErr))
@@ -1383,25 +1447,79 @@ func publishControlPlaneSubscriptions(
 					meta.LastError = errMsg
 					pushErrors[name] = errMsg
 				} else {
-					meta.TargetID = mesh.ComputeSubTargetID(agg.Backend, agg.TargetKind, agg.Name, backend)
-					ctx, cancel := context.WithTimeout(context.Background(), backend.Timeout.Duration+5*time.Second)
-					didPush, pErr := subClient.Push(ctx, backend, agg, &meta, forcePush)
-					cancel()
-					if pErr != nil {
-						safeErr := mesh.SanitizeSubStoreError(pErr, backend).Error()
-						meta.State = mesh.SubStateFailed
-						meta.LastError = safeErr
-						pushErrors[name] = safeErr
-						_ = evLog.Append(mesh.Event{
-							Level: "error", Type: "SubStorePushFailed", Subscription: name,
-							Message: safeErr,
-						}, backend.BackendURL)
-					} else if didPush {
-						pushed = append(pushed, name)
-						_ = evLog.Append(mesh.Event{
-							Level: "info", Type: "SubStorePushed", Subscription: name,
-							Message: fmt.Sprintf("订阅 %s 已无损推送并确认生效至外部 Sub-Store（%d 条有效线路，rev=%s）", name, len(agg.Routes), agg.SubRevision[:12]),
-						})
+					targetID := mesh.ComputeSubTargetID(agg.Backend, agg.TargetKind, agg.Name, backend)
+					meta.TargetID = targetID
+					prevTargetMatches := meta.LastPushedTargetID != "" && meta.LastPushedTargetID == targetID
+					alreadyCurrent := !forcePush && meta.LastPushedRev != "" && meta.LastPushedRev == agg.SubRevision && prevTargetMatches &&
+						(prevState == "" || prevState == mesh.SubStateVerified || prevState == mesh.SubStateHeld)
+
+					if alreadyCurrent && !(len(agg.Routes) == 0 && agg.EmptyGuard) {
+						meta.State = mesh.SubStateVerified
+						meta.LastError = ""
+						meta.EmptyGuarded = false
+						if prevState == mesh.SubStateHeld {
+							_ = evLog.Append(mesh.Event{
+								Level: "info", Type: "SubStorePublishRecovered", Subscription: name,
+								Message: fmt.Sprintf("订阅 %s 可用线路已恢复至上次已确认内容（%d 条线路，rev=%s），自动解除暂缓状态", name, len(agg.Routes), shortHash(agg.SubRevision)),
+							})
+						}
+					} else if eval.Decision == mesh.GuardDecisionHold {
+						meta.State = mesh.SubStateHeld
+						meta.LastError = ""
+						meta.EmptyGuarded = false
+						held[name] = eval.Message
+						if prevState != mesh.SubStateHeld || meta.SubRevision != prevMeta[name].SubRevision {
+							_ = evLog.Append(mesh.Event{
+								Level: "warn", Type: "SubStorePublishHeld", Subscription: name, Reason: eval.Reason,
+								Message: eval.Message,
+							})
+						}
+					} else {
+						ctx, cancel := context.WithTimeout(context.Background(), backend.Timeout.Duration+5*time.Second)
+						outcome, pErr := subClient.PushDetailed(ctx, backend, agg, &meta, forcePush)
+						cancel()
+						if pErr != nil {
+							safeErr := mesh.SanitizeSubStoreError(pErr, backend).Error()
+							meta.State = mesh.SubStateFailed
+							meta.LastError = safeErr
+							pushErrors[name] = safeErr
+							_ = evLog.Append(mesh.Event{
+								Level: "error", Type: "SubStorePushFailed", Subscription: name,
+								Message: safeErr,
+							}, backend.BackendURL)
+						} else if outcome.Pushed {
+							meta.LastPushedSpecDigest = specDigest
+							meta.LastPushedRouteCount = len(agg.Routes)
+							meta.LastPushedRoutes = mesh.BuildPushedRouteRefs(agg.Routes, records)
+							pushed = append(pushed, name)
+							if outcome.RemoteDriftedBefore {
+								_ = evLog.Append(mesh.Event{
+									Level: "warn", Type: "SubStoreRemoteDriftDetected", Subscription: name,
+									Message: fmt.Sprintf("订阅 %s 推送前检测到远端内容已偏离本地上次确认记录（远端原 rev=%s），已按最新聚合覆盖恢复一致", name, shortHash(outcome.RemoteRevisionBefore)),
+								})
+							}
+							switch eval.Decision {
+							case mesh.GuardDecisionBypassRevocation:
+								_ = evLog.Append(mesh.Event{
+									Level: "warn", Type: "SubStoreGuardBypassedForRevocation", Subscription: name, Reason: eval.Reason,
+									Message: eval.Message,
+								})
+							case mesh.GuardDecisionBypassForce:
+								_ = evLog.Append(mesh.Event{
+									Level: "warn", Type: "SubStoreGuardForced", Subscription: name, Reason: eval.Reason,
+									Message: eval.Message,
+								})
+							case mesh.GuardDecisionWarn:
+								_ = evLog.Append(mesh.Event{
+									Level: "warn", Type: "SubStorePublishWarned", Subscription: name, Reason: eval.Reason,
+									Message: eval.Message,
+								})
+							}
+							_ = evLog.Append(mesh.Event{
+								Level: "info", Type: "SubStorePushed", Subscription: name,
+								Message: fmt.Sprintf("订阅 %s 已无损推送并确认生效至外部 Sub-Store（%d 条有效线路，rev=%s）", name, len(agg.Routes), agg.SubRevision[:12]),
+							})
+						}
 					}
 				}
 			} else {
@@ -1438,8 +1556,11 @@ func publishControlPlaneSubscriptions(
 			pushErrors["_permissions"] = mesh.SanitizeMessage(fmt.Sprintf("修复集群目录权限失败：%v", permErr))
 		}
 	}
-	if len(pushErrors) == 0 {
-		return pushed, nil
+	if len(held) == 0 {
+		held = nil
 	}
-	return pushed, pushErrors
+	if len(pushErrors) == 0 {
+		return pushed, held, nil
+	}
+	return pushed, held, pushErrors
 }

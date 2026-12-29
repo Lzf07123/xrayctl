@@ -615,6 +615,14 @@ func runClusterDoctor(statePath string, jsonOutput bool, out io.Writer) error {
 			subOK = false
 			subIssues = append(subIssues, fmt.Sprintf("%s 缺少 %d 条线路", sub.Name, len(sub.Missing)))
 		}
+		if sub.PublishState == mesh.SubStateHeld {
+			subOK = false
+			subIssues = append(subIssues, fmt.Sprintf("%s 已触发发布保护暂缓推送", sub.Name))
+		}
+		if sub.SnapshotSynced != nil && !*sub.SnapshotSynced {
+			subOK = false
+			subIssues = append(subIssues, fmt.Sprintf("%s 本地快照偏离", sub.Name))
+		}
 		if sub.LastError != "" {
 			subOK = false
 			subIssues = append(subIssues, fmt.Sprintf("%s 推送失败", sub.Name))
@@ -627,7 +635,7 @@ func runClusterDoctor(statePath string, jsonOutput bool, out io.Writer) error {
 	if len(subIssues) > 0 {
 		subMsg += " · " + strings.Join(subIssues, "; ")
 	}
-	addCheck("substore_consistency", subOK, subMsg, "运行 xrayctl mesh sub test 与 mesh sub sync --apply")
+	addCheck("substore_consistency", subOK, subMsg, "运行 xrayctl mesh sub diff 与 mesh sub sync --apply")
 	rep.Rollout.Converged = rep.OK && rollout.Converged
 
 	if jsonOutput {

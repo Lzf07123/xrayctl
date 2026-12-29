@@ -29,8 +29,14 @@ func CanonicalSpec(spec ClusterSpec) ClusterSpec {
 	if strings.TrimSpace(spec.SubStore.CredentialsFile) == "" {
 		spec.SubStore.CredentialsFile = DefaultCredsFile
 	}
+	if spec.SubStore.PublishGuard != nil {
+		spec.SubStore.PublishGuard = canonicalPublishGuard(spec.SubStore.PublishGuard)
+	}
 	spec.Subscriptions = slices.Clone(spec.Subscriptions)
 	for i, sub := range spec.Subscriptions {
+		if sub.PublishGuard != nil {
+			spec.Subscriptions[i].PublishGuard = canonicalPublishGuard(sub.PublishGuard)
+		}
 		rules := slices.Clone(sub.Routes)
 		for j, rule := range rules {
 			rules[j].Entry.Protocol = ""

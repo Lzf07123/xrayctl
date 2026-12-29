@@ -22,15 +22,17 @@ type clusterAlert struct {
 
 type clusterView struct {
 	mesh.RolloutSummary
-	RouteReport mesh.ClusterRouteReport
-	allRecords  []mesh.ClusterNodeRecord
-	compiled    mesh.CompiledCluster
-	revoked     []string
-	subMeta     map[string]mesh.SubPushMeta
-	subMetaErr  error
-	conditions  map[string][]mesh.Condition
-	alerts      []clusterAlert
-	at          time.Time
+	RouteReport       mesh.ClusterRouteReport
+	allRecords        []mesh.ClusterNodeRecord
+	compiled          mesh.CompiledCluster
+	revoked           []string
+	subMeta           map[string]mesh.SubPushMeta
+	subMetaErr        error
+	subGuards         map[string]mesh.SubGuardEvaluation
+	subSnapshotSynced map[string]bool
+	conditions        map[string][]mesh.Condition
+	alerts            []clusterAlert
+	at                time.Time
 }
 
 // Release the state lock before checking target fingerprints and aggregating.
@@ -92,56 +94,49 @@ func (rt meshRuntime) observeCluster() (clusterView, error) {
 	}
 	meta, metaErr := mesh.LoadCurrentSubPushMeta(dir, compiled)
 	view.subMeta, view.subMetaErr = meta, metaErr
+	routeRep, baselines := loadClusterRouteObservationReport(dir, trust.NodeID, spec, compiled, records, revoked, meta, nil, view.at)
+	guards, snapSynced, _ := evaluateClusterSubGuards(dir, spec, st, records, revoked, compiled, meta, baselines, buildRouteHealthMap(routeRep), false, view.at)
 	view.RolloutSummary = mesh.BuildRolloutSummaryWithOptions(compiled, records, meta, mesh.RolloutSummaryOptions{
-		RemoteSubStoreRequired: mesh.IsRemoteSubStoreConfigured(dir, compiled.SubStore), SubMetaErr: metaErr,
+		RemoteSubStoreRequired: mesh.IsRemoteSubStoreConfigured(dir, compiled.SubStore),
+		SubMetaErr:             metaErr,
+		Guards:                 guards,
+		SnapshotSynced:         snapSynced,
 	})
 	view.allRecords = records
 	view.compiled = compiled
 	view.revoked = revoked
+	view.subGuards = guards
+	view.subSnapshotSynced = snapSynced
 	err = attachSecurityCleanup(dir, &view.RolloutSummary, meta, metaErr)
 	if err != nil {
 		return clusterView{}, err
 	}
-	baselines, baselineNodes := loadApplicableBaselines(dir, trust.ClusterID, spec)
-	obsCache, obsCacheErr := mesh.LoadRouteObservationCache(dir)
-	obsIncomplete := obsCacheErr != nil || obsCache.Incomplete
-	// Merge control plane's own fresh local summary in memory (read-only) so
-	// local deploy/verify/doctor/probe results on an entry control plane appear immediately.
-	if localRep, lErr := mesh.LoadLocalRouteObservationSummary(dir); lErr == nil && localRep != nil {
-		if obsCache.Nodes == nil {
-			obsCache.Nodes = map[string]mesh.RouteObservationReport{}
+	for _, sub := range view.RolloutSummary.Subscriptions {
+		if !sub.Enabled {
+			continue
 		}
-		for _, rec := range records {
-			if rec.NodeID == trust.NodeID {
-				if clean, ok := mesh.SanitizeRouteObservationReport(rec, localRep, view.at); ok {
-					prev, existed := obsCache.Nodes[trust.NodeID]
-					if !existed || !clean.GeneratedAt.Before(prev.GeneratedAt) {
-						obsCache.Nodes[trust.NodeID] = clean
-					}
+		if g, ok := guards[sub.Name]; ok {
+			if sub.GuardDecision != "" {
+				g.Decision = sub.GuardDecision
+				g.Reason = sub.GuardReason
+				if sub.GuardMessage != "" {
+					g.Message = sub.GuardMessage
 				}
-				break
+			}
+			guards[sub.Name] = g
+			if exp, hasExp := routeRep.Subscriptions[sub.Name]; hasExp {
+				exp.PublishState = sub.PublishState
+				exp.SubRevision = sub.SubRevision
+				exp.LastPushedRev = sub.LastPushedRev
+				exp.LastPushedRouteCount = meta[sub.Name].LastPushedRouteCount
+				exp.SnapshotMatchesCurrent = sub.SnapshotSynced
+				cp := g
+				exp.Guard = &cp
+				routeRep.Subscriptions[sub.Name] = exp
 			}
 		}
-	} else if lErr != nil {
-		obsIncomplete = true
 	}
-	var specPtr *mesh.ClusterSpec
-	if spec.Kind != "" {
-		specPtr = &spec
-	}
-	view.RouteReport = mesh.BuildClusterRouteReport(mesh.ClusterRouteReportInput{
-		Spec:            specPtr,
-		Compiled:        compiled,
-		AllRecords:      records,
-		RevokedIDs:      revoked,
-		SubMeta:         meta,
-		RolloutSubs:     view.RolloutSummary.Subscriptions,
-		Baselines:       baselines,
-		BaselineNodes:   baselineNodes,
-		Cache:           obsCache,
-		CacheIncomplete: obsIncomplete,
-		Now:             view.at,
-	})
+	view.RouteReport = routeRep
 	view.collectAlerts(meta, metaErr)
 	return view, nil
 }
@@ -329,6 +324,33 @@ func (v *clusterView) collectAlerts(meta map[string]mesh.SubPushMeta, metaErr er
 			} else {
 				v.alerts = append(v.alerts, clusterAlert{"critical", "subscription_failed", sub.Name, "订阅发布失败，请检查 mesh sub status"})
 			}
+		} else if sub.PublishState == mesh.SubStateHeld {
+			msg := sub.GuardMessage
+			if msg == "" {
+				msg = fmt.Sprintf("订阅 %s 已触发发布保护暂缓推送，请运行 mesh explain --subscription %s 或 mesh sub diff", sub.Name, sub.Name)
+			}
+			v.alerts = append(v.alerts, clusterAlert{"critical", "subscription_publish_held", sub.Name, msg})
+		} else if g, ok := v.subGuards[sub.Name]; ok {
+			switch g.Decision {
+			case mesh.GuardDecisionBypassRevocation:
+				v.alerts = append(v.alerts, clusterAlert{"warning", "subscription_guard_bypassed", sub.Name, g.Message})
+			case mesh.GuardDecisionHold:
+				if g.ThresholdBreached || g.SignificantShrinkage {
+					v.alerts = append(v.alerts, clusterAlert{"warning", "subscription_shrinkage", sub.Name, g.Message})
+				}
+			case mesh.GuardDecisionWarn:
+				if g.ThresholdBreached || g.SignificantShrinkage {
+					v.alerts = append(v.alerts, clusterAlert{"warning", "subscription_shrinkage", sub.Name, g.Message})
+				}
+			}
+		}
+		if sub.SnapshotSynced != nil && !*sub.SnapshotSynced {
+			v.alerts = append(v.alerts, clusterAlert{
+				Severity: "warning",
+				Code:     "subscription_snapshot_drifted",
+				Target:   sub.Name,
+				Message:  fmt.Sprintf("本地订阅快照缺失或与当前聚合不一致，请运行 mesh sub diff --subscription %s", sub.Name),
+			})
 		}
 		if exp, ok := v.RouteReport.Subscriptions[sub.Name]; ok && exp.Enabled {
 			if exp.HasBaseline && exp.BaselineCount > 0 && len(exp.MissingFromBaseline) > 0 && exp.BaselineCoveragePct != nil {

@@ -167,9 +167,33 @@ func AggregateSubscription(csub CompiledSubscription, records []ClusterNodeRecor
 		return AggregatedSubscription{}, err
 	}
 	agg.Content = content
-	sum := sha256.Sum256(append([]byte(agg.Format+"\n"), content...))
-	agg.SubRevision = fmt.Sprintf("%x", sum)
+	agg.SubRevision = ComputeSubContentRevision(agg.Format, content)
 	return agg, nil
+}
+
+// NormalizeSubContentForHash normalizes CRLF line endings and ensures a single
+// trailing newline for non-empty content so remote Sub-Store responses match
+// locally rendered subscription revisions consistently.
+func NormalizeSubContentForHash(content []byte) []byte {
+	s := strings.ReplaceAll(string(content), "\r\n", "\n")
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil
+	}
+	return []byte(s + "\n")
+}
+
+// ComputeSubContentRevision computes the canonical SHA-256 subscription content
+// fingerprint for a format and rendered content slice.
+func ComputeSubContentRevision(format string, content []byte) string {
+	format = strings.ToLower(strings.TrimSpace(format))
+	norm := NormalizeSubContentForHash(content)
+	buf := make([]byte, 0, len(format)+1+len(norm))
+	buf = append(buf, format...)
+	buf = append(buf, '\n')
+	buf = append(buf, norm...)
+	sum := sha256.Sum256(buf)
+	return fmt.Sprintf("%x", sum)
 }
 
 // SortPublishedRoutes sorts routes by role -> NodeName -> upstream name -> direct -> protocol.
@@ -473,13 +497,16 @@ func LoadCurrentSubPushMeta(dir string, compiled CompiledCluster) (map[string]Su
 	var creds SubStoreCredentials
 	loaded := false
 	for name, m := range meta {
-		if m.State != SubStateVerified {
+		if m.State != SubStateVerified && m.State != SubStateHeld {
 			continue
 		}
 		sub, ok := compiled.Subscriptions[name]
 		if !ok || !sub.Spec.IsEnabled() {
 			m.State = SubStateDisabled
 			meta[name] = m
+			continue
+		}
+		if m.State != SubStateVerified {
 			continue
 		}
 		if !loaded {
@@ -554,6 +581,7 @@ type SubStoreInspectResult struct {
 	ContentLines       int                        `json:"content_lines"`
 	ProcessCount       int                        `json:"process_count"`
 	HasUniversalScript bool                       `json:"has_universal_script"`
+	Content            string                     `json:"-"`
 	RawData            map[string]json.RawMessage `json:"-"`
 }
 
@@ -969,6 +997,7 @@ func (c *SubStoreClient) Inspect(ctx context.Context, backend SubStoreBackend, t
 	if rawContent, ok := rawMap["content"]; ok {
 		var contentStr string
 		if json.Unmarshal(rawContent, &contentStr) == nil {
+			res.Content = contentStr
 			res.ContentBytes = len(contentStr)
 			for _, line := range strings.Split(contentStr, "\n") {
 				if strings.TrimSpace(line) != "" {
@@ -1015,12 +1044,33 @@ func ComputeSubTargetID(backendName, targetKind, subName string, backend SubStor
 	return fmt.Sprintf("%x", sum[:16])
 }
 
+// SubPushOutcome reports push result plus pre-PATCH remote drift evidence.
+type SubPushOutcome struct {
+	Pushed               bool
+	RemoteDriftedBefore  bool
+	RemoteRevisionBefore string
+	RemoteContentBytes   int
+}
+
 // Push executes the lossless GET -> replace only content -> PATCH workflow.
 // Returns pushed=false with nil error only when BOTH sub_revision and target_id
 // match the last verified push and !force.
 func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg AggregatedSubscription, meta *SubPushMeta, force bool) (bool, error) {
+	out, err := c.PushDetailed(ctx, backend, agg, meta, force)
+	return out.Pushed, err
+}
+
+// PushDetailed executes the lossless GET -> replace only content -> PATCH workflow
+// and additionally reports whether remote content had drifted from meta.LastPushedRev
+// prior to applying the update.
+func (c *SubStoreClient) PushDetailed(ctx context.Context, backend SubStoreBackend, agg AggregatedSubscription, meta *SubPushMeta, force bool) (SubPushOutcome, error) {
+	var outcome SubPushOutcome
 	targetID := ComputeSubTargetID(agg.Backend, agg.TargetKind, agg.Name, backend)
+	prevPushedRev := ""
+	prevTargetMatches := false
 	if meta != nil {
+		prevPushedRev = meta.LastPushedRev
+		prevTargetMatches = meta.LastPushedTargetID != "" && meta.LastPushedTargetID == targetID
 		meta.Subscription = agg.Name
 		meta.Format = agg.Format
 		meta.SubRevision = agg.SubRevision
@@ -1038,14 +1088,13 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 			meta.State = SubStateFailed
 			meta.LastError = err.Error()
 		}
-		return false, err
+		return outcome, err
 	}
-	targetMatches := meta != nil && meta.LastPushedTargetID != "" && meta.LastPushedTargetID == targetID
-	if !force && meta != nil && meta.LastPushedRev != "" && meta.LastPushedRev == agg.SubRevision && targetMatches &&
-		(meta.State == "" || meta.State == SubStateVerified) {
+	if !force && meta != nil && prevPushedRev != "" && prevPushedRev == agg.SubRevision && prevTargetMatches &&
+		(meta.State == "" || meta.State == SubStateVerified || meta.State == SubStateHeld) {
 		meta.State = SubStateVerified
 		meta.LastError = ""
-		return false, nil
+		return outcome, nil
 	}
 	if meta != nil {
 		meta.State = SubStatePublishing
@@ -1058,7 +1107,12 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 			meta.State = SubStateFailed
 			meta.LastError = err.Error()
 		}
-		return false, err
+		return outcome, err
+	}
+	outcome.RemoteContentBytes = inspected.ContentBytes
+	outcome.RemoteRevisionBefore = ComputeSubContentRevision(agg.Format, []byte(inspected.Content))
+	if prevPushedRev != "" && prevTargetMatches && outcome.RemoteRevisionBefore != prevPushedRev && outcome.RemoteRevisionBefore != agg.SubRevision {
+		outcome.RemoteDriftedBefore = true
 	}
 
 	// Lossless merge: preserve every existing key (process, displayName, tag, icon, etc.),
@@ -1069,7 +1123,7 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 			meta.State = SubStateFailed
 			meta.LastError = SanitizeSubStoreError(err, backend).Error()
 		}
-		return false, err
+		return outcome, err
 	}
 	inspected.RawData["content"] = json.RawMessage(contentJSON)
 	patchBody, err := json.Marshal(inspected.RawData)
@@ -1078,7 +1132,7 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 			meta.State = SubStateFailed
 			meta.LastError = SanitizeSubStoreError(err, backend).Error()
 		}
-		return false, err
+		return outcome, err
 	}
 
 	endpoint := subStorePatchEndpoint(backend, agg.TargetKind, agg.Name)
@@ -1087,7 +1141,7 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 			meta.State = SubStateFailed
 			meta.LastError = err.Error()
 		}
-		return false, err
+		return outcome, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, endpoint, bytes.NewReader(patchBody))
 	if err != nil {
@@ -1096,7 +1150,7 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 			meta.State = SubStateFailed
 			meta.LastError = err.Error()
 		}
-		return false, err
+		return outcome, err
 	}
 	applySubStoreHeaders(req, backend.Headers, true)
 	client := c.httpClient(backend.Timeout.Duration)
@@ -1110,7 +1164,7 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 			meta.State = SubStateFailed
 			meta.LastError = err.Error()
 		}
-		return false, err
+		return outcome, err
 	}
 	defer resp.Body.Close()
 
@@ -1120,7 +1174,7 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 			meta.State = SubStateFailed
 			meta.LastError = err.Error()
 		}
-		return false, err
+		return outcome, err
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxMeshStateFileSize+1))
 	if err != nil {
@@ -1129,7 +1183,7 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 			meta.State = SubStateFailed
 			meta.LastError = err.Error()
 		}
-		return false, err
+		return outcome, err
 	}
 	if int64(len(body)) > MaxMeshStateFileSize {
 		err = fmt.Errorf("外部 Sub-Store PATCH 响应超过大小上限 (%d 字节)", MaxMeshStateFileSize)
@@ -1137,7 +1191,7 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 			meta.State = SubStateFailed
 			meta.LastError = err.Error()
 		}
-		return false, err
+		return outcome, err
 	}
 	env, err := decodeSubStoreResponse(resp, body, "PATCH")
 	if err != nil {
@@ -1146,7 +1200,7 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 			meta.State = SubStateFailed
 			meta.LastError = err.Error()
 		}
-		return false, err
+		return outcome, err
 	}
 	// Verify Sub-Store actually persisted our exact content in its returned object
 	// (prevents false "synced" reports if a proxy dropped the body or served cached GET JSON).
@@ -1157,7 +1211,7 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 			meta.State = SubStateFailed
 			meta.LastError = err.Error()
 		}
-		return false, err
+		return outcome, err
 	}
 	var savedContent string
 	rawSaved, hasContent := returnedObj["content"]
@@ -1167,14 +1221,16 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 			meta.State = SubStateFailed
 			meta.LastError = err.Error()
 		}
-		return false, err
+		return outcome, err
 	}
 	if meta != nil {
 		meta.State = SubStateVerified
 		meta.LastPushedRev = agg.SubRevision
 		meta.LastPushedTargetID = targetID
+		meta.LastPushedRouteCount = len(agg.Routes)
 		meta.LastPushAt = time.Now().UTC()
 		meta.LastError = ""
 	}
-	return true, nil
+	outcome.Pushed = true
+	return outcome, nil
 }

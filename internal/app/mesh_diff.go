@@ -78,6 +78,10 @@ func (rt meshRuntime) cmdValidate(opts meshCLIOptions) error {
 			}
 			if sub.Spec.IsEnabled() && len(routes) == 0 {
 				c.Warnings = append(c.Warnings, fmt.Sprintf("订阅 %s 未匹配线路，请检查地区、角色和选择器", name))
+			} else if sub.Spec.IsEnabled() {
+				if eff := mesh.ResolvePublishGuard(spec.SubStore, sub.Spec); eff.Configured && eff.MinRoutes > 0 && len(routes) < eff.MinRoutes {
+					c.Warnings = append(c.Warnings, fmt.Sprintf("订阅 %s 模拟期望线路 %d 条低于 publishGuard.minRoutes=%d（action=%s）", name, len(routes), eff.MinRoutes, eff.Action))
+				}
 			}
 			rows = append(rows, object{"name": name, "enabled": sub.Spec.IsEnabled(), "desired": len(routes), "routes": routes})
 		}
@@ -338,6 +342,15 @@ func previewDiff(dir string, p specPlan, rollback uint64) (specDiff, error) {
 		}
 		if m := meta[row.Name]; !remote && (m.RemoteEnabled || m.LastPushedTargetID != "") {
 			d.warn("target_unknown", row.Name, "已有远端发布记录，当前目标无法确认")
+		}
+		if effAfter := mesh.ResolvePublishGuard(p.after.SubStore, after.Spec); effAfter.Configured {
+			if counts[1] > 0 && effAfter.MinRoutes > 0 && counts[1] < effAfter.MinRoutes {
+				d.warn("publish_guard_unmet", row.Name, fmt.Sprintf("当前可发布 %d 条低于 publishGuard.minRoutes=%d（action=%s）", counts[1], effAfter.MinRoutes, effAfter.Action))
+			}
+		} else if had {
+			if effBefore := mesh.ResolvePublishGuard(p.before.SubStore, before.Spec); effBefore.Configured {
+				d.warn("publish_guard_disabled", row.Name, "候选声明移除了非空订阅发布保护 (publishGuard)")
+			}
 		}
 		if counts[1] > 0 {
 			continue

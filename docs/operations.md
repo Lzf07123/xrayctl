@@ -400,7 +400,7 @@ sudo /usr/local/bin/xrayctl uninstall --purge --apply
 
 新模板仅启用 `direct-nodes`，默认匹配 HK、SG、US。使用 Sub-Store 时请先建好同名本地订阅。仅本地使用可跳过 `mesh sub set` 和 `mesh sub test`。示例 5 默认注释，避免首次应用时要求第三方凭据。已有 YAML 不会自动更新。
 
-`mesh sub test` 和 `mesh sub sync` 默认只处理启用的订阅。指定 `--subscription` 时，名称为空、不存在或已停用均返回非零，预览和正式同步采用相同规则。全部停用时批量操作也会提示没有可处理的订阅。
+`mesh sub test`、`mesh sub diff` 和 `mesh sub sync` 默认只处理启用的订阅。指定 `--subscription` 时，名称为空、不存在或已停用均返回非零，预览和正式同步采用相同规则。全部停用时批量操作也会提示没有可处理的订阅。
 
 更换 Sub-Store 后端地址或订阅目标后，原目标的确认记录不再计入同步成功。运行 `mesh sub sync --apply` 推送到新目标。控制面状态更新或订阅发布失败时，`upstream sync --apply` 返回非零退出码，`--json` 输出保留 `substore_errors`。使用自定义 `credentialsFile` 时请自行维护该文件，`mesh sub set` 和 `mesh sub clear` 不会覆盖或删除它。
 
@@ -420,11 +420,21 @@ sudo /usr/local/bin/xrayctl uninstall --purge --apply
 
 线路健康样本来自已提交的部署验证、本机 `verify` / `doctor` 以及按需开启的低频轮巡（每 2 分钟附加 0–20 秒随机延迟，单次预算 1 条线路、超时 10 秒，同线路常规间隔至少 10 分钟，首次失败标 `Suspect` 并优先复查，连续两次有效失败标 `Unhealthy`；验证器启动、目标 DNS 解析或部署锁冲突记为环境观测异常，不计入线路失败次数）。成员机在已有心跳中附带脱敏精简摘要，观测变化不触发配置重编译、服务重启或订阅推送，也不自动摘除线路或改写订阅。
 
+**订阅可靠性与远端差异核对（v1.11）**：
+
+| 命令 / 配置 | 用途 |
+| --- | --- |
+| `cluster.yaml` `substore.publishGuard` / `subscriptions[].publishGuard` | 按集群默认或按单条订阅设置非空发布保护：`minRoutes`（最低条数）、`minRatio`（相对有效基线的最低比例 `0–1`）、`action`（`hold` 暂缓远端推送或 `warn` 仅告警继续推送，配置阈值时默认 `hold`）、`countMode`（`publishable` 可发布数、`exclude_unhealthy` 扣除确认故障数、`healthy` 新鲜验证成功数，默认 `publishable`） |
+| `xrayctl mesh sub diff [--subscription <名称>] [--check] [--json]` | 只读 `GET` 核对远端 Sub-Store 内容与本地当前聚合、本地磁盘快照及 `meta.json` 推送记录的差异（识别 `in_sync`、`pending_push`、`publish_held`、`remote_drifted`、`remote_matches_unrecorded`、`snapshot_drifted`、`remote_error`），仅输出脱敏条目名与摘要，绝不输出 URI 或凭据；追加 `--check` 在存在不一致时返回非零 |
+| `xrayctl mesh sub sync [--subscription <名称>] --apply --force` | 管理员确认非空缩减可接受或需覆盖远端漂移时，人工绕过 `publishGuard` 强制推送（`emptyGuard` 的 0 条保护仍保持独立生效） |
+
+发布保护遵循**撤权优先**原则：当节点临时离线、未收敛或确认故障导致可用线路跌破阈值时，`action: hold` 会保留远端上次已确认内容并将本地状态标记为 `Held`（本地快照仍正常更新）；一旦远端已推送内容中仍包含已吊销/踢出节点、角色降级节点、已撤权或轮换的集群静态上游，或被 `cluster.yaml` 移除授权的线路，系统会强制绕过暂缓立即推送并写入 `SubStoreGuardBypassedForRevocation` 审计事件与 `subscription_guard_bypassed` 告警。推送前 `Inspect` 若发现远端内容已偏离本地上次推送记录，也会自动记录 `SubStoreRemoteDriftDetected` 事件。
+
 `mesh versions --json` 按 CLI、构建编号、Git 提交和已部署的核心版本分组。版本来自最近的节点状态上报，离线节点单独标记，未上报的字段显示 `unknown`。本机 `version --json` 的 `core_version` 是内置核心版本。发布构建写入 `build_number` 和 `git_commit`，本地开发构建编号为 `dev`。
 
-`mesh alerts --json` 列出离线（附带受影响入口、线路和订阅汇总）、协调失败、降级、节点证书过期或 7 天内到期、确认故障线路（`route_unhealthy`）、多线路共享目标证书异常（`shared_target_certificate`）、订阅相对修订基准覆盖下降、订阅全部匹配线路确认故障、观测摘要不完整、订阅发布失败、空内容保护和发布元数据异常。有活动告警时退出码非零，正常等待收敛与未开启轮巡时的 `Unknown`/`Stale` 不触发误报。停用订阅不计入同步比例。
+`mesh alerts --json` 列出离线（附带受影响入口、线路和订阅汇总）、协调失败、降级、节点证书过期或 7 天内到期、确认故障线路（`route_unhealthy`）、多线路共享目标证书异常（`shared_target_certificate`）、订阅相对修订基准覆盖下降、订阅发布保护暂缓（`subscription_publish_held`）、撤权绕过保护（`subscription_guard_bypassed`）、非空订阅大幅缩减（`subscription_shrinkage`）、本地订阅快照偏离（`subscription_snapshot_drifted`）、订阅全部匹配线路确认故障、观测摘要不完整、订阅发布失败、空内容保护和发布元数据异常。有活动告警时退出码非零，正常等待收敛与未开启轮巡时的 `Unknown`/`Stale` 不触发误报。停用订阅不计入同步比例。
 
-`mesh metrics` 默认向标准输出写一次 Prometheus 文本。显式执行 `mesh metrics --listen 127.0.0.1:9108` 后，前台进程提供 `GET /metrics`，仅允许回环 IP 与 1024–65535 端口，按 Ctrl+C 停止。采集失败返回 HTTP 503。指标按节点、订阅和有限状态枚举聚合（含 `xrayctl_mesh_routes`、`xrayctl_mesh_route_stale`、`xrayctl_mesh_node_route_probe_enabled`、`xrayctl_mesh_node_route_oldest_check_age_seconds`、`xrayctl_mesh_subscription_baseline_routes`、`xrayctl_mesh_subscription_missing_baseline_routes`、`xrayctl_mesh_subscription_route_health` 与 `xrayctl_mesh_route_observations_incomplete`），不含地址、完整线路名、凭据和错误原文。可用 `xrayctl_mesh_alert == 1` 区分告警目标，用 `xrayctl_mesh_converged == 0` 观察持续未收敛。通知由已有监控系统发送。
+`mesh metrics` 默认向标准输出写一次 Prometheus 文本。显式执行 `mesh metrics --listen 127.0.0.1:9108` 后，前台进程提供 `GET /metrics`，仅允许回环 IP 与 1024–65535 端口，按 Ctrl+C 停止。采集失败返回 HTTP 503。指标按节点、订阅和有限状态枚举聚合（含 `xrayctl_mesh_routes`、`xrayctl_mesh_route_stale`、`xrayctl_mesh_node_route_probe_enabled`、`xrayctl_mesh_node_route_oldest_check_age_seconds`、`xrayctl_mesh_subscription_baseline_routes`、`xrayctl_mesh_subscription_missing_baseline_routes`、`xrayctl_mesh_subscription_route_health`、`xrayctl_mesh_subscription_publish_held`、`xrayctl_mesh_subscription_guard_state`、`xrayctl_mesh_subscription_available_routes`、`xrayctl_mesh_subscription_reference_routes`、`xrayctl_mesh_subscription_availability_ratio`、`xrayctl_mesh_subscription_snapshot_synced` 与 `xrayctl_mesh_route_observations_incomplete`），不含地址、完整线路名、凭据和错误原文。可用 `xrayctl_mesh_alert == 1` 区分告警目标，用 `xrayctl_mesh_converged == 0` 观察持续未收敛。通知由已有监控系统发送。
 
 ### 集群配置修订
 
@@ -455,7 +465,7 @@ sudo /usr/local/bin/xrayctl uninstall --purge --apply
 
 - **直出保护与出口权限回收**：当节点被配置为禁止本机直出且所有上游预检不可用或已被吊销时，协调器默认拒绝回退直出（进入 `blocked` 模式或保持原无直出配置并上报 `Degraded`）；节点通过 `mesh node set-role` 降级丧失出口角色后，协调器与历史版本 `rollback` 都会强制回收旧 `exit_uuid`/`exit_hy2_auth` 凭据。
 - **入群口令防泄露**：自动化场景推荐 `mesh token create --output /root/join.token --json`，指定 `--output` 时标准输出与 JSON 默认脱敏省略明文口令（`secret_redacted: true`），仅在显式追加 `--show-secret` 时回显明文并输出告警。
-- **Sub-Store 发布状态与全网收敛**：每份订阅独立追踪 `LocalOnly` / `Pending` / `Publishing` / `Verified` / `Failed` / `Disabled` 状态并绑定远端目标指纹 `target_id`；只有已启用的远端订阅均处于 `Verified` 且版本与目标一致时，整体 `rollout status` 与 `mesh apply --wait` 才判定收敛。
+- **Sub-Store 发布状态与全网收敛**：每份订阅独立追踪 `LocalOnly` / `Pending` / `Publishing` / `Verified` / `Held` / `Failed` / `Disabled` 状态并绑定远端目标指纹 `target_id`；只有已启用的远端订阅均处于 `Verified` 且版本与目标一致时，整体 `rollout status` 与 `mesh apply --wait` 才判定收敛。可通过 `publishGuard` 配置最低可用数量/比例以在非空缩减时暂缓推送（撤权优先绕过），并通过 `mesh sub diff` 只读核对远端与本地差异。
 - 集群分配的上游使用公网 IPv4。域名至少要解析到一个公网 IPv4，全部解析结果都须通过公网地址校验。入口固定实际拨号地址。
 - `upstream clear` 默认仅清理本机手工上游，`--include-managed` 还会清理来源为 `mesh` 的上游。
 - `list --cluster [--subscription 订阅名] [--node 编号] [--role 角色]` 与 `export --cluster [--subscription 订阅名] [--format 格式]` 在控制机按订阅查看或导出已验证生效的集群线路。

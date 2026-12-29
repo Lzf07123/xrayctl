@@ -434,28 +434,34 @@ const (
 	SubStatePending    SubPublishState = "Pending"
 	SubStatePublishing SubPublishState = "Publishing"
 	SubStateVerified   SubPublishState = "Verified"
+	SubStateHeld       SubPublishState = "Held"
 	SubStateFailed     SubPublishState = "Failed"
 	SubStateDisabled   SubPublishState = "Disabled"
 )
 
 type SubPushMeta struct {
-	Retirements        []RemoteRetirement `json:"retirements,omitempty"`
-	StaticTargetID     string             `json:"static_target_id,omitempty"`
-	HasClusterStatic   bool               `json:"has_cluster_static,omitempty"`
-	Subscription       string             `json:"subscription"`
-	Format             string             `json:"format"`
-	SubRevision        string             `json:"sub_revision"`
-	State              SubPublishState    `json:"state,omitempty"`
-	RemoteEnabled      bool               `json:"remote_enabled,omitempty"`
-	TargetID           string             `json:"target_id,omitempty"`
-	LastPushedRev      string             `json:"last_pushed_rev,omitempty"`
-	LastPushedTargetID string             `json:"last_pushed_target_id,omitempty"`
-	LastPushAt         time.Time          `json:"last_push_at,omitempty"`
-	LastError          string             `json:"last_error,omitempty"`
-	RouteCount         int                `json:"route_count"`
-	DesiredCount       int                `json:"desired_count"`
-	MissingRoutes      []string           `json:"missing_routes,omitempty"`
-	EmptyGuarded       bool               `json:"empty_guarded,omitempty"`
+	Retirements          []RemoteRetirement  `json:"retirements,omitempty"`
+	StaticTargetID       string              `json:"static_target_id,omitempty"`
+	HasClusterStatic     bool                `json:"has_cluster_static,omitempty"`
+	Subscription         string              `json:"subscription"`
+	Format               string              `json:"format"`
+	SubRevision          string              `json:"sub_revision"`
+	SpecDigest           string              `json:"spec_digest,omitempty"`
+	State                SubPublishState     `json:"state,omitempty"`
+	RemoteEnabled        bool                `json:"remote_enabled,omitempty"`
+	TargetID             string              `json:"target_id,omitempty"`
+	LastPushedRev        string              `json:"last_pushed_rev,omitempty"`
+	LastPushedTargetID   string              `json:"last_pushed_target_id,omitempty"`
+	LastPushedSpecDigest string              `json:"last_pushed_spec_digest,omitempty"`
+	LastPushedRouteCount int                 `json:"last_pushed_route_count,omitempty"`
+	LastPushedRoutes     []SubPushedRouteRef `json:"last_pushed_routes,omitempty"`
+	LastPushAt           time.Time           `json:"last_push_at,omitempty"`
+	LastError            string              `json:"last_error,omitempty"`
+	RouteCount           int                 `json:"route_count"`
+	DesiredCount         int                 `json:"desired_count"`
+	MissingRoutes        []string            `json:"missing_routes,omitempty"`
+	EmptyGuarded         bool                `json:"empty_guarded,omitempty"`
+	LastGuard            *SubGuardEvaluation `json:"last_guard,omitempty"`
 }
 
 type RolloutNodeRow struct {
@@ -482,20 +488,26 @@ type RolloutNodeRow struct {
 }
 
 type RolloutSubRow struct {
-	Name               string          `json:"name"`
-	Enabled            bool            `json:"enabled"`
-	Format             string          `json:"format"`
-	Desired            int             `json:"desired"`
-	Published          int             `json:"published"`
-	Missing            []string        `json:"missing,omitempty"`
-	SubRevision        string          `json:"sub_revision,omitempty"`
-	LastPushedRev      string          `json:"last_pushed_rev,omitempty"`
-	TargetID           string          `json:"target_id,omitempty"`
-	LastPushedTargetID string          `json:"last_pushed_target_id,omitempty"`
-	RemoteEnabled      bool            `json:"remote_enabled,omitempty"`
-	PublishState       SubPublishState `json:"publish_state"`
-	Synced             bool            `json:"synced"`
-	LastError          string          `json:"last_error,omitempty"`
+	Name               string           `json:"name"`
+	Enabled            bool             `json:"enabled"`
+	Format             string           `json:"format"`
+	Desired            int              `json:"desired"`
+	Published          int              `json:"published"`
+	Available          int              `json:"available,omitempty"`
+	ReferenceCount     int              `json:"reference_count,omitempty"`
+	Missing            []string         `json:"missing,omitempty"`
+	SubRevision        string           `json:"sub_revision,omitempty"`
+	LastPushedRev      string           `json:"last_pushed_rev,omitempty"`
+	TargetID           string           `json:"target_id,omitempty"`
+	LastPushedTargetID string           `json:"last_pushed_target_id,omitempty"`
+	RemoteEnabled      bool             `json:"remote_enabled,omitempty"`
+	PublishState       SubPublishState  `json:"publish_state"`
+	Synced             bool             `json:"synced"`
+	GuardDecision      SubGuardDecision `json:"guard_decision,omitempty"`
+	GuardReason        string           `json:"guard_reason,omitempty"`
+	GuardMessage       string           `json:"guard_message,omitempty"`
+	SnapshotSynced     *bool            `json:"snapshot_synced,omitempty"`
+	LastError          string           `json:"last_error,omitempty"`
 }
 
 type RolloutSummary struct {
@@ -522,6 +534,8 @@ type RolloutSummary struct {
 type RolloutSummaryOptions struct {
 	RemoteSubStoreRequired bool
 	SubMetaErr             error
+	Guards                 map[string]SubGuardEvaluation
+	SnapshotSynced         map[string]bool
 }
 
 // BuildRolloutSummary computes cluster-wide convergence and per-subscription coverage gaps.
@@ -644,7 +658,26 @@ func BuildRolloutSummaryWithOptions(compiled CompiledCluster, records []ClusterN
 		agg, aggErr := AggregateSubscription(csub, records)
 		row.SubRevision = agg.SubRevision
 		row.Published = len(agg.Routes)
+		row.Available = len(agg.Routes)
 		row.Missing = agg.MissingRoutes
+		guard, hasGuard := opts.Guards[name]
+		if hasGuard {
+			row.Available = guard.AvailableCount
+			row.ReferenceCount = guard.ReferenceCount
+			row.GuardDecision = guard.Decision
+			row.GuardReason = guard.Reason
+			row.GuardMessage = SanitizeMessage(guard.Message)
+		} else if meta.LastGuard != nil && meta.SubRevision == agg.SubRevision {
+			row.Available = meta.LastGuard.AvailableCount
+			row.ReferenceCount = meta.LastGuard.ReferenceCount
+			row.GuardDecision = meta.LastGuard.Decision
+			row.GuardReason = meta.LastGuard.Reason
+			row.GuardMessage = SanitizeMessage(meta.LastGuard.Message)
+		}
+		if snapOK, hasSnap := opts.SnapshotSynced[name]; hasSnap {
+			v := snapOK
+			row.SnapshotSynced = &v
+		}
 
 		// Determine explicit PublishState and Synced consistently (SEC-07).
 		// Remote requirement is derived independently from effective cluster
@@ -654,10 +687,18 @@ func BuildRolloutSummaryWithOptions(compiled CompiledCluster, records []ClusterN
 			strings.TrimSpace(compiled.SubStore.CredentialsFile) != DefaultCredsFile
 		remoteRequired := opts.RemoteSubStoreRequired || explicitCreds ||
 			meta.RemoteEnabled || meta.TargetID != "" || meta.LastPushedRev != "" ||
-			meta.State == SubStateVerified || meta.State == SubStatePublishing || meta.State == SubStateFailed
+			meta.State == SubStateVerified || meta.State == SubStatePublishing || meta.State == SubStateFailed || meta.State == SubStateHeld
 		row.RemoteEnabled = remoteRequired
 		targetMatches := meta.TargetID != "" && meta.LastPushedTargetID == meta.TargetID
 		revMatches := agg.SubRevision != "" && meta.SubRevision == agg.SubRevision && meta.LastPushedRev == agg.SubRevision
+		alreadyVerifiedCurrent := remoteRequired && hasMeta && revMatches && targetMatches && meta.State == SubStateVerified && !(agg.EmptyGuard && len(agg.Routes) == 0)
+		if alreadyVerifiedCurrent && meta.LastGuard != nil && meta.SubRevision == agg.SubRevision &&
+			(meta.LastGuard.Decision == GuardDecisionBypassForce || meta.LastGuard.Decision == GuardDecisionBypassRevocation) {
+			row.GuardDecision = meta.LastGuard.Decision
+			row.GuardReason = meta.LastGuard.Reason
+			row.GuardMessage = SanitizeMessage(meta.LastGuard.Message)
+		}
+		liveHeld := remoteRequired && !alreadyVerifiedCurrent && ((hasGuard && guard.Decision == GuardDecisionHold) || (meta.State == SubStateHeld && meta.SubRevision == agg.SubRevision && !hasGuard))
 
 		switch {
 		case opts.SubMetaErr != nil:
@@ -667,7 +708,11 @@ func BuildRolloutSummaryWithOptions(compiled CompiledCluster, records []ClusterN
 		case aggErr != nil:
 			row.PublishState = SubStateFailed
 			row.LastError = "无法聚合当前订阅线路"
-		case meta.LastError != "" || meta.State == SubStateFailed:
+		case liveHeld:
+			row.PublishState = SubStateHeld
+			row.Synced = false
+			row.LastError = ""
+		case meta.State == SubStateFailed || (meta.State != SubStateHeld && meta.LastError != ""):
 			row.PublishState = SubStateFailed
 			row.Synced = false
 		case len(row.Missing) > 0:
@@ -680,7 +725,7 @@ func BuildRolloutSummaryWithOptions(compiled CompiledCluster, records []ClusterN
 			} else if meta.State == SubStatePublishing {
 				row.PublishState = SubStatePublishing
 				row.Synced = false
-			} else if revMatches && targetMatches && meta.State == SubStateVerified && !(agg.EmptyGuard && len(agg.Routes) == 0) {
+			} else if alreadyVerifiedCurrent {
 				row.PublishState = SubStateVerified
 				row.Synced = true
 			} else {

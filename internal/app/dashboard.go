@@ -98,12 +98,15 @@ func (d *dashboardState) render(v clusterView, events []mesh.Event, width, heigh
 	live := height > 0
 	d.selected = max(0, min(len(v.Nodes)-1, d.selected))
 	d.routeSelected = max(0, min(len(v.RouteReport.Routes)-1, d.routeSelected))
-	enabled, synced := 0, 0
+	enabled, synced, heldSubs := 0, 0, 0
 	for _, s := range v.Subscriptions {
 		if s.Enabled {
 			enabled++
 			if s.Synced {
 				synced++
+			}
+			if s.PublishState == mesh.SubStateHeld {
+				heldSubs++
 			}
 		}
 	}
@@ -131,6 +134,9 @@ func (d *dashboardState) render(v clusterView, events []mesh.Event, width, heigh
 	line("xrayctl %s  /  CLUSTER    GEN %d    %s UTC", cliVersion, v.DesiredGen, v.at.Format("15:04:05"))
 	if live && width < 66 {
 		line("Nodes %d/%d   Subs %d/%d   Routes %d/%d   Alerts %d", v.ConvergedCnt, v.TotalNodes, synced, enabled, routesHealthy, len(v.RouteReport.Routes), len(v.alerts))
+	} else if heldSubs > 0 {
+		line("Nodes %d/%d converged    Subscriptions %d/%d synced (held %d)    Routes %d/%d healthy (issues %d)    Alerts %d",
+			v.ConvergedCnt, v.TotalNodes, synced, enabled, heldSubs, routesHealthy, len(v.RouteReport.Routes), routesIssues, len(v.alerts))
 	} else {
 		line("Nodes %d/%d converged    Subscriptions %d/%d synced    Routes %d/%d healthy (issues %d)    Alerts %d",
 			v.ConvergedCnt, v.TotalNodes, synced, enabled, routesHealthy, len(v.RouteReport.Routes), routesIssues, len(v.alerts))
@@ -245,7 +251,7 @@ func (d *dashboardState) render(v clusterView, events []mesh.Event, width, heigh
 			if !live {
 				line("")
 			}
-			line("SUBSCRIPTION              STATE         ROUTES P/D   HEALTHY   BASELINE")
+			line("SUBSCRIPTION              STATE         ROUTES P/D   HEALTHY   GUARD     BASELINE")
 			for _, s := range v.Subscriptions {
 				if s.Enabled {
 					exp := v.RouteReport.Subscriptions[s.Name]
@@ -257,7 +263,27 @@ func (d *dashboardState) render(v clusterView, events []mesh.Event, width, heigh
 							baseText = "0/0"
 						}
 					}
-					line("%-25s %-13s %-12s %-9d %s", s.Name, s.PublishState, fmt.Sprintf("%d/%d", s.Published, s.Desired), exp.FreshHealthyCount, baseText)
+					guardText := "ok"
+					switch s.GuardDecision {
+					case mesh.GuardDecisionHold:
+						if s.PublishState == mesh.SubStateHeld {
+							guardText = "HELD"
+						} else {
+							guardText = "WARN"
+						}
+					case mesh.GuardDecisionWarn:
+						guardText = "WARN"
+					case mesh.GuardDecisionBypassRevocation:
+						guardText = "BYPASS"
+					case mesh.GuardDecisionBypassForce:
+						guardText = "FORCE"
+					case mesh.GuardDecisionEmptyGuard:
+						guardText = "EMPTY"
+					}
+					if s.PublishState == mesh.SubStateHeld {
+						guardText = "HELD"
+					}
+					line("%-25s %-13s %-12s %-9d %-9s %s", s.Name, s.PublishState, fmt.Sprintf("%d/%d", s.Published, s.Desired), exp.FreshHealthyCount, guardText, baseText)
 				}
 			}
 			if enabled == 0 {
