@@ -346,6 +346,18 @@ func (v *clusterView) collectAlerts(meta map[string]mesh.SubPushMeta, metaErr er
 	}
 }
 
+func securityAuditCheck(dir string) diagnosticCheck {
+	check := diagnosticCheck{ID: "security_audit_integrity", Status: "pass", Message: "安全审计日志格式与权限检查通过"}
+	if events, err := mesh.ReadSecurityAuditEvents(dir, 1); err != nil {
+		check.Status = "fail"
+		check.Message = "安全审计日志异常，请保留原件并核查格式、大小和权限"
+	} else if len(events) == 0 {
+		check.Status = "skipped"
+		check.Message = "暂无安全审计记录，未核验历史"
+	}
+	return check
+}
+
 func (rt meshRuntime) runObserver(action string, opts meshCLIOptions) error {
 	if action == "metrics" && opts.listen != "" {
 		return rt.serveMetrics(opts.listen)
@@ -359,6 +371,9 @@ func (rt meshRuntime) runObserver(action string, opts meshCLIOptions) error {
 		return v.writeVersions(rt.stdout, opts.jsonOutput)
 	case "metrics":
 		return v.writeMetrics(rt.stdout)
+	}
+	if check := securityAuditCheck(rt.meshDir()); check.Status == "fail" {
+		v.alerts = append(v.alerts, clusterAlert{"critical", check.ID, "cluster", check.Message})
 	}
 	if opts.jsonOutput {
 		_, err = rt.stdout.Write(asJSON(object{"count": len(v.alerts), "alerts": v.alerts}))

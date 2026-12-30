@@ -6,11 +6,75 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"xrayctl/internal/mesh"
 )
+
+type staticGuardRun struct {
+	Result        string    `json:"result"`
+	LastSuccessAt time.Time `json:"last_success_at,omitzero"`
+}
+
+// A oneshot's UNIT_STARTED message comes from PID 1 after successful completion.
+// Only request the timestamp, never journal messages or process arguments.
+func lastStaticGuardSuccess() time.Time {
+	const unitStarted = "39f53479d3a045ac8e11786248231fbf"
+	raw, err := command(3*time.Second, "/usr/bin/journalctl", "-b", "-q", "-n", "1", "--no-pager",
+		"-o", "json", "--output-fields=__REALTIME_TIMESTAMP", "_PID=1", "UNIT="+staticGuardService, "MESSAGE_ID="+unitStarted)
+	var entry struct {
+		Micros int64 `json:"__REALTIME_TIMESTAMP,string"`
+	}
+	if err != nil || json.Unmarshal([]byte(raw), &entry) != nil || entry.Micros <= 0 {
+		return time.Time{}
+	}
+	return time.UnixMicro(entry.Micros).UTC()
+}
+
+// A loaded service may have failed. A default Result=success before the
+// first execution, on the other hand, is not a completed check.
+func (m meshSystemd) staticGuardExecution() (staticGuardRun, diagnosticCheck) {
+	run := staticGuardRun{Result: "unknown"}
+	check := diagnosticCheck{ID: "static_guard_execution", Status: "skipped"}
+	raw, err := m.ctl("show", "--property=ActiveState,Result,ExecMainStatus,ExecMainExitTimestamp", staticGuardService)
+	if err == nil {
+		props := make(map[string]string)
+		for _, line := range strings.Split(raw, "\n") {
+			if key, val, ok := strings.Cut(line, "="); ok {
+				props[key] = val
+			}
+		}
+		state, result := props["ActiveState"], props["Result"]
+		exit, statusErr := strconv.Atoi(props["ExecMainStatus"])
+		when, _ := time.ParseInLocation("Mon 2006-01-02 15:04:05 MST", props["ExecMainExitTimestamp"], time.Local)
+		switch {
+		case state == "failed" || (result != "" && result != "success") || (statusErr == nil && exit != 0):
+			run.Result, check.Status = "failed", "fail"
+			switch result {
+			case "exit-code", "signal", "core-dump", "timeout", "watchdog", "resources", "protocol", "start-limit-hit", "oom-kill":
+				run.Result = result
+			}
+		case state == "activating" || state == "deactivating":
+			run.Result = "running"
+		case state == "inactive" && result == "success" && statusErr == nil && !when.IsZero():
+			run.Result, check.Status, run.LastSuccessAt = "success", "pass", when.UTC()
+		}
+	}
+	if run.LastSuccessAt.IsZero() && m.lastGuardSuccess != nil {
+		run.LastSuccessAt = m.lastGuardSuccess()
+	}
+	last := "未知"
+	if !run.LastSuccessAt.IsZero() {
+		last = run.LastSuccessAt.UTC().Format(time.RFC3339)
+	}
+	check.Message = fmt.Sprintf("本机静态授权检查任务 · 执行结果 %s · 本次启动后最近成功时间 %s", run.Result, last)
+	if check.Status == "fail" {
+		check.Message += "，请检查 " + staticGuardService + " 和静态授权清理状态"
+	}
+	return run, check
+}
 
 // The timer needs a persistent enablement. Its oneshot service may be idle.
 func (m meshSystemd) checkStaticGuard() error {

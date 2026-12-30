@@ -1002,6 +1002,126 @@ subscriptions:
 	}
 }
 
+func newMemberChangeCluster(t *testing.T) (*v112ClusterHarness, *v112Worker) {
+	t.Helper()
+	h := newV112ClusterHarness(t, "relay")
+	tw := h.joinWorker(t, "203.0.113.21", "TW", mesh.RoleExit)
+	h.joinWorker(t, "203.0.113.22", "JP", mesh.RoleExit)
+	h.applySpec(t, `
+apiVersion: xrayctl/v1
+kind: ClusterSpec
+subscriptions:
+  - name: relay
+    format: uri
+    routes:
+      - kind: relay
+        entry: {nodes: [HK01], protocol: vless}
+        exit: {regions: [TW, JP], protocol: vless}
+`)
+	h.convergeAll(t)
+	return h, tw
+}
+
+func TestV112AuditFailureStillPropagatesRevocation(t *testing.T) {
+	for name, args := range map[string][]string{
+		"kick":   {"node", "kick", "TW01", "--apply", "--json"},
+		"revoke": {"revoke", "--node", "TW01", "--apply", "--json"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, tw := newMemberChangeCluster(t)
+			dir := h.cpRT.meshDir()
+			path := filepath.Join(dir, mesh.SecurityAuditFile)
+			const damaged = "bad-record-must-not-leak\n"
+			if err := os.WriteFile(path, []byte(damaged), 0600); err != nil {
+				t.Fatal(err)
+			}
+			before := h.subSrv.patches("relay")
+			if !strings.Contains(h.subSrv.content("relay"), "TW01") {
+				t.Fatal("missing initial relay route")
+			}
+			out, err := runMeshCapture(t, h.cpRT, "", args...)
+			var result meshOpOutcome
+			if !errors.Is(err, mesh.ErrAuditAfterCommit) || json.Unmarshal([]byte(out), &result) != nil ||
+				!result.LocalCommitted || !result.PartialFailure || strings.Contains(out, "bad-record") {
+				t.Fatalf("expected a committed audit failure: %v", err)
+			}
+			revoked, err := mesh.RevokedIDs(dir)
+			if err != nil || !slices.Contains(revoked, tw.id) {
+				t.Fatal("revocation not committed")
+			}
+			spec, err := mesh.LoadAgentSpecStrict(dir)
+			if err != nil || !slices.Contains(spec.RevokedPeerIDs, tw.id) {
+				t.Fatal("revocation not propagated to control-plane agent")
+			}
+			if h.subSrv.patches("relay") <= before || strings.Contains(h.subSrv.content("relay"), "TW01") {
+				t.Fatal("revoked route not immediately withdrawn from Sub-Store")
+			}
+			alerts, err := runMeshCapture(t, h.cpRT, "", "alerts", "--json")
+			var report struct {
+				Alerts []clusterAlert `json:"alerts"`
+			}
+			if err == nil || !strings.Contains(err.Error(), "集群存在活动告警") || json.Unmarshal([]byte(alerts), &report) != nil ||
+				strings.Contains(alerts, "bad-record") || !slices.ContainsFunc(report.Alerts, func(a clusterAlert) bool {
+				return a.Code == "security_audit_integrity" && a.Severity == "critical"
+			}) {
+				t.Fatalf("missing or unsafe audit alert: %v", err)
+			}
+			var doctor bytes.Buffer
+			var diagnosis clusterDoctorReport
+			if runClusterDoctor(h.cpRT.statePath, true, &doctor) == nil || json.Unmarshal(doctor.Bytes(), &diagnosis) != nil ||
+				diagnosis.OK || strings.Contains(doctor.String(), "bad-record") || !slices.ContainsFunc(diagnosis.Checks, func(c diagnosticCheck) bool {
+				return c.ID == "security_audit_integrity" && c.Status == "fail"
+			}) {
+				t.Fatal("missing or unsafe audit diagnostic")
+			}
+			if got, err := os.ReadFile(path); err != nil || string(got) != damaged {
+				t.Fatal("damaged audit history was overwritten")
+			}
+		})
+	}
+}
+
+func TestV112RevocationRolloutErrors(t *testing.T) {
+	for name, args := range map[string][]string{
+		"kick":   {"node", "kick", "TW01", "--apply", "--json"},
+		"revoke": {"revoke", "--node", "TW01", "--apply", "--json"},
+		"prune":  {"node", "prune", "--apply", "--json"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newV112ClusterHarness(t)
+			tw := h.joinWorker(t, "203.0.113.21", "TW", mesh.RoleExit)
+			if name == "prune" {
+				if _, err := runMeshCapture(t, h.cpRT, "", "revoke", "--node", "TW01", "--apply"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dir := filepath.Join(h.cpRT.meshDir(), "subscriptions")
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte("{"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			out, err := runMeshCapture(t, h.cpRT, "", args...)
+			var result meshOpOutcome
+			if err == nil || json.Unmarshal([]byte(out), &result) != nil || !result.LocalCommitted ||
+				!result.PartialFailure || result.SubscriptionSynced || !strings.Contains(out, "已本地提交，后续检查失败") {
+				t.Fatalf("expected a committed change with rollout failure: %v", err)
+			}
+			events, err := mesh.ReadSecurityAuditEvents(h.cpRT.meshDir(), 0)
+			count := 0
+			for _, ev := range events {
+				if ev.NodeID == tw.id && (ev.Type == "NodeRevoked" || ev.Type == "NodeKicked") {
+					count++
+				}
+			}
+			if err != nil || count != 1 {
+				t.Fatalf("expected exactly one revocation event, got %d: %v", count, err)
+			}
+		})
+	}
+}
+
 func TestV112CommittedMemberChangeFailures(t *testing.T) {
 	t.Run("role_rollout", func(t *testing.T) {
 		h := newV112ClusterHarness(t)
@@ -1057,23 +1177,15 @@ func TestV112CommittedMemberChangeFailures(t *testing.T) {
 	for _, args := range [][]string{
 		{"node", "drain", "TW01", "--apply", "--json"},
 		{"node", "set-role", "--node", "TW01", "--role", "entry", "--json"},
+		{"node", "kick", "TW01", "--apply", "--json"},
+		{"revoke", "--node", "TW01", "--apply", "--json"},
 	} {
-		t.Run("subscription_"+args[1], func(t *testing.T) {
-			h := newV112ClusterHarness(t, "relay")
-			tw := h.joinWorker(t, "203.0.113.21", "TW", mesh.RoleExit)
-			h.joinWorker(t, "203.0.113.22", "JP", mesh.RoleExit)
-			h.applySpec(t, `
-apiVersion: xrayctl/v1
-kind: ClusterSpec
-subscriptions:
-  - name: relay
-    format: uri
-    routes:
-      - kind: relay
-        entry: {nodes: [HK01], protocol: vless}
-        exit: {regions: [TW, JP], protocol: vless}
-`)
-			h.convergeAll(t)
+		action := args[1]
+		if args[0] == "revoke" {
+			action = "revoke"
+		}
+		t.Run("subscription_"+action, func(t *testing.T) {
+			h, tw := newMemberChangeCluster(t)
 			h.subSrv.mu.Lock()
 			delete(h.subSrv.subs, "relay")
 			h.subSrv.mu.Unlock()
@@ -1085,7 +1197,7 @@ subscriptions:
 			}
 			if err == nil || json.Unmarshal([]byte(out), &result) != nil || !result.LocalCommitted ||
 				!result.PartialFailure || result.SubscriptionSynced || result.Error == "" || result.SubErrors["relay"] == "" {
-				t.Fatalf("expected committed %s with a subscription error, got %v, %+v", args[1], err, result)
+				t.Fatalf("expected committed %s with a subscription error, got %v, %+v", action, err, result)
 			}
 			if args[1] == "set-role" {
 				trust, err := mesh.LoadRootTrust(h.cpRT.meshDir())

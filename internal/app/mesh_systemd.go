@@ -249,10 +249,11 @@ type meshUnitState struct {
 }
 
 type meshSystemd struct {
-	unitDir string
-	binPath string
-	ctl     func(...string) (string, error)
-	label   func(string) error
+	unitDir          string
+	binPath          string
+	ctl              func(...string) (string, error)
+	label            func(string) error
+	lastGuardSuccess func() time.Time
 }
 
 func restoreMeshLabel(path string) error {
@@ -307,7 +308,8 @@ func defaultMeshSystemd() meshSystemd {
 		ctl: func(args ...string) (string, error) {
 			return command(30*time.Second, "/usr/bin/systemctl", args...)
 		},
-		label: restoreMeshLabel,
+		label:            restoreMeshLabel,
+		lastGuardSuccess: lastStaticGuardSuccess,
 	}
 }
 

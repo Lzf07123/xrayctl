@@ -12,6 +12,33 @@ import (
 	"xrayctl/internal/mesh"
 )
 
+// Report committed state even if audit, service recovery, rollout or publication failed.
+func (rt meshRuntime) memberChangeResult(action string, committed, svcOK, permsOK bool, res meshSyncResult, errs ...error) (mesh.RolloutSummary, object, error) {
+	rollout, rolloutErr := rt.loadRolloutSummary()
+	checkErr := res.syncError(rolloutErr)
+	if committed && checkErr != nil {
+		checkErr = fmt.Errorf("%s已本地提交，后续检查失败：%w", action, checkErr)
+	}
+	finalErr := errors.Join(append(errs, checkErr)...)
+	_, permErr := res.SubStoreErrors["_permissions"]
+	out := object{
+		"local_committed":      committed,
+		"service_healthy":      svcOK,
+		"permissions_verified": permsOK && !permErr,
+		"cluster_converged":    rolloutErr == nil && rollout.Converged,
+		"subscription_synced":  rolloutErr == nil && rolloutSubscriptionsSynced(rollout) && len(res.SubStoreErrors) == 0,
+		"partial_failure":      finalErr != nil,
+		"rollout":              rollout,
+	}
+	if len(res.SubStoreErrors) > 0 {
+		out["substore_errors"] = res.SubStoreErrors
+	}
+	if finalErr != nil {
+		out["error"] = mesh.SanitizeMessage(finalErr.Error())
+	}
+	return rollout, out, finalErr
+}
+
 func (rt meshRuntime) cmdNodeSetRole(opts meshCLIOptions) error {
 	id, _, err := rt.requireControlPlane()
 	if err != nil {
@@ -77,36 +104,10 @@ func (rt meshRuntime) cmdNodeSetRole(opts meshCLIOptions) error {
 	if targetName == "" {
 		targetName = opts.node
 	}
-	if _, hasPermErr := syncRes.SubStoreErrors["_permissions"]; hasPermErr {
-		permsOK = false
-	}
-	rollout, rolloutErr := rt.loadRolloutSummary()
-	subSynced := rolloutErr == nil && rolloutSubscriptionsSynced(rollout) && len(syncRes.SubStoreErrors) == 0
-	checkErr := syncRes.syncError(rolloutErr)
-	if localCommitted && checkErr != nil {
-		checkErr = fmt.Errorf("角色变更已本地提交，后续检查失败：%w", checkErr)
-	}
-	finalErr := errors.Join(auditErr, fnErr, postErr, checkErr)
+	rollout, out, finalErr := rt.memberChangeResult("角色变更", localCommitted, svcOK, permsOK, syncRes, auditErr, fnErr, postErr)
 	if opts.jsonOutput {
-		out := object{
-			"updated":              localCommitted,
-			"node":                 targetName,
-			"host":                 targetHost,
-			"role":                 opts.role,
-			"local_committed":      localCommitted,
-			"service_healthy":      svcOK,
-			"permissions_verified": permsOK,
-			"cluster_converged":    rolloutErr == nil && rollout.Converged,
-			"subscription_synced":  subSynced,
-			"partial_failure":      finalErr != nil,
-			"rollout":              rollout,
-		}
-		if len(syncRes.SubStoreErrors) > 0 {
-			out["substore_errors"] = syncRes.SubStoreErrors
-		}
-		if finalErr != nil {
-			out["error"] = mesh.SanitizeMessage(finalErr.Error())
-		}
+		out["updated"] = localCommitted
+		out["node"], out["host"], out["role"] = targetName, targetHost, opts.role
 		_, wErr := rt.stdout.Write(asJSON(out))
 		return errors.Join(finalErr, wErr)
 	}
@@ -173,6 +174,7 @@ func (rt meshRuntime) cmdNodeKick(opts meshCLIOptions) error {
 	var rec mesh.ClusterNodeRecord
 	var localCommitted bool
 	var syncRes meshSyncResult
+	var auditErr error
 	svcOK, permsOK, fnErr, postErr := rt.runWithControlPlaneDaemonPaused(ctrlPort, func() error {
 		freshSrv, err := mesh.NewControlPlaneServer(meshDir, nil)
 		if err != nil {
@@ -182,14 +184,10 @@ func (rt meshRuntime) cmdNodeKick(opts meshCLIOptions) error {
 		rec = kicked
 		if kicked.NodeID != "" {
 			localCommitted = true
-			err = errors.Join(err, mesh.WithdrawStatic(meshDir, kicked.NodeID))
-			if aErr := mesh.AppendSecurityAuditEvent(meshDir, mesh.Event{
-				Level: "warn", Type: "NodeKicked",
-				NodeID: kicked.NodeID, NodeName: kicked.NodeName, Reason: "admin_kicked",
-				Message: fmt.Sprintf("管理员踢出节点 %s (ip=%s, id=%s)，证书已吊销并从集群移除", kicked.NodeName, formatHostOrDash(kicked.Status.Host), kicked.NodeID),
-			}); aErr != nil {
-				err = errors.Join(err, fmt.Errorf("写入安全审计日志失败：%w", aErr))
+			if errors.Is(err, mesh.ErrAuditAfterCommit) {
+				auditErr, err = err, nil
 			}
+			err = errors.Join(err, mesh.WithdrawStatic(meshDir, kicked.NodeID))
 		}
 		if err != nil {
 			return err
@@ -210,46 +208,18 @@ func (rt meshRuntime) cmdNodeKick(opts meshCLIOptions) error {
 		}
 		return nil
 	})
-	if _, hasPermErr := syncRes.SubStoreErrors["_permissions"]; hasPermErr {
-		permsOK = false
-	}
-	rollout, rolloutErr := rt.loadRolloutSummary()
-	subSynced := rolloutErr == nil && rolloutSubscriptionsSynced(rollout) && len(syncRes.SubStoreErrors) == 0
-	criticalErr := errors.Join(fnErr, postErr)
-	partialFail := criticalErr != nil || !svcOK || !permsOK || rolloutErr != nil || len(syncRes.SubStoreErrors) > 0
+	rollout, out, finalErr := rt.memberChangeResult("节点踢出", localCommitted, svcOK, permsOK, syncRes, auditErr, fnErr, postErr)
 	if opts.jsonOutput {
-		out := object{
-			"applied":              localCommitted,
-			"kicked_node_id":       rec.NodeID,
-			"kicked_node_name":     rec.NodeName,
-			"kicked_host":          rec.Status.Host,
-			"local_committed":      localCommitted,
-			"service_healthy":      svcOK,
-			"permissions_verified": permsOK,
-			"cluster_converged":    rolloutErr == nil && rollout.Converged,
-			"subscription_synced":  subSynced,
-			"partial_failure":      partialFail,
-			"rollout":              rollout,
-		}
-		if len(syncRes.SubStoreErrors) > 0 {
-			out["substore_errors"] = syncRes.SubStoreErrors
-		}
-		if criticalErr != nil {
-			out["error"] = mesh.SanitizeMessage(criticalErr.Error())
-		}
-		if _, wErr := rt.stdout.Write(asJSON(out)); wErr != nil {
-			return wErr
-		}
-		return criticalErr
+		out["applied"] = localCommitted
+		out["kicked_node_id"], out["kicked_node_name"], out["kicked_host"] = rec.NodeID, rec.NodeName, rec.Status.Host
+		_, wErr := rt.stdout.Write(asJSON(out))
+		return errors.Join(finalErr, wErr)
 	}
-	if criticalErr != nil {
-		return criticalErr
+	if finalErr != nil {
+		return finalErr
 	}
 	_, _ = fmt.Fprintf(rt.stdout, "已踢出节点 %s (公网 IP %s · ID %s)，证书已吊销并已触发全网摘除与订阅更新。\n",
 		rec.NodeName, formatHostOrDash(rec.Status.Host), rec.NodeID)
-	if len(syncRes.SubStoreErrors) > 0 {
-		_, _ = fmt.Fprintf(rt.stdout, "告警 · 节点吊销已本地提交，但外部 Sub-Store 订阅更新存在部分失败（请检查 mesh sub status）\n")
-	}
 	return writeRolloutText(rt.stdout, rollout)
 }
 
@@ -321,15 +291,13 @@ func (rt meshRuntime) cmdNodePrune(opts meshCLIOptions) error {
 			return err
 		}
 		list, err := freshSrv.PruneRemovedNodes()
+		pruned = list
+		localCommitted = err == nil || len(list) > 0
+		for _, rec := range list {
+			err = errors.Join(err, mesh.WithdrawStatic(meshDir, rec.NodeID))
+		}
 		if err != nil {
 			return err
-		}
-		pruned = list
-		localCommitted = true
-		for _, rec := range list {
-			if err := mesh.WithdrawStatic(meshDir, rec.NodeID); err != nil {
-				return err
-			}
 		}
 		st := freshSrv.StateSnapshot()
 		if selfRec, ok := st.Nodes[id.NodeID]; ok && selfRec.DesiredSpec.NodeID != "" {
@@ -347,38 +315,15 @@ func (rt meshRuntime) cmdNodePrune(opts meshCLIOptions) error {
 		}
 		return nil
 	})
-	if _, hasPermErr := syncRes.SubStoreErrors["_permissions"]; hasPermErr {
-		permsOK = false
-	}
-	rollout, rolloutErr := rt.loadRolloutSummary()
-	subSynced := rolloutErr == nil && rolloutSubscriptionsSynced(rollout) && len(syncRes.SubStoreErrors) == 0
-	criticalErr := errors.Join(fnErr, postErr)
-	partialFail := criticalErr != nil || !svcOK || !permsOK || rolloutErr != nil || len(syncRes.SubStoreErrors) > 0
+	rollout, out, finalErr := rt.memberChangeResult("离线节点清理", localCommitted, svcOK, permsOK, syncRes, fnErr, postErr)
 	if opts.jsonOutput {
-		out := object{
-			"applied":              localCommitted,
-			"pruned":               toView(pruned),
-			"local_committed":      localCommitted,
-			"service_healthy":      svcOK,
-			"permissions_verified": permsOK,
-			"cluster_converged":    rolloutErr == nil && rollout.Converged,
-			"subscription_synced":  subSynced,
-			"partial_failure":      partialFail,
-			"rollout":              rollout,
-		}
-		if len(syncRes.SubStoreErrors) > 0 {
-			out["substore_errors"] = syncRes.SubStoreErrors
-		}
-		if criticalErr != nil {
-			out["error"] = mesh.SanitizeMessage(criticalErr.Error())
-		}
-		if _, wErr := rt.stdout.Write(asJSON(out)); wErr != nil {
-			return wErr
-		}
-		return criticalErr
+		out["applied"] = localCommitted
+		out["pruned"] = toView(pruned)
+		_, wErr := rt.stdout.Write(asJSON(out))
+		return errors.Join(finalErr, wErr)
 	}
-	if criticalErr != nil {
-		return criticalErr
+	if finalErr != nil {
+		return finalErr
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "已清理 %d 个已移除/离线节点记录：\n", len(pruned))
@@ -498,6 +443,7 @@ func (rt meshRuntime) cmdRevoke(opts meshCLIOptions) error {
 	var rec mesh.ClusterNodeRecord
 	var localCommitted bool
 	var syncRes meshSyncResult
+	var auditErr error
 	svcOK, permsOK, fnErr, postErr := rt.runWithControlPlaneDaemonPaused(ctrlPort, func() error {
 		freshSrv, err := mesh.NewControlPlaneServer(meshDir, nil)
 		if err != nil {
@@ -507,14 +453,10 @@ func (rt meshRuntime) cmdRevoke(opts meshCLIOptions) error {
 		rec = revoked
 		if revoked.NodeID != "" {
 			localCommitted = true
-			err = errors.Join(err, mesh.WithdrawStatic(meshDir, revoked.NodeID))
-			if aErr := mesh.AppendSecurityAuditEvent(meshDir, mesh.Event{
-				Level: "warn", Type: "NodeRevoked",
-				NodeID: revoked.NodeID, NodeName: revoked.NodeName, Reason: "admin_revoked",
-				Message: fmt.Sprintf("管理员吊销节点 %s (ip=%s, id=%s) 证书并触发全网摘除", revoked.NodeName, formatHostOrDash(revoked.Status.Host), revoked.NodeID),
-			}); aErr != nil {
-				err = errors.Join(err, fmt.Errorf("写入安全审计日志失败：%w", aErr))
+			if errors.Is(err, mesh.ErrAuditAfterCommit) {
+				auditErr, err = err, nil
 			}
+			err = errors.Join(err, mesh.WithdrawStatic(meshDir, revoked.NodeID))
 		}
 		if err != nil {
 			return err
@@ -537,44 +479,16 @@ func (rt meshRuntime) cmdRevoke(opts meshCLIOptions) error {
 		}
 		return nil
 	})
-	if _, hasPermErr := syncRes.SubStoreErrors["_permissions"]; hasPermErr {
-		permsOK = false
-	}
-	rollout, rolloutErr := rt.loadRolloutSummary()
-	subSynced := rolloutErr == nil && rolloutSubscriptionsSynced(rollout) && len(syncRes.SubStoreErrors) == 0
-	criticalErr := errors.Join(fnErr, postErr)
-	partialFail := criticalErr != nil || !svcOK || !permsOK || rolloutErr != nil || len(syncRes.SubStoreErrors) > 0
+	rollout, out, finalErr := rt.memberChangeResult("证书吊销", localCommitted, svcOK, permsOK, syncRes, auditErr, fnErr, postErr)
 	if opts.jsonOutput {
-		out := object{
-			"applied":              localCommitted,
-			"revoked_node_id":      rec.NodeID,
-			"revoked_node_name":    rec.NodeName,
-			"revoked_host":         rec.Status.Host,
-			"local_committed":      localCommitted,
-			"service_healthy":      svcOK,
-			"permissions_verified": permsOK,
-			"cluster_converged":    rolloutErr == nil && rollout.Converged,
-			"subscription_synced":  subSynced,
-			"partial_failure":      partialFail,
-			"rollout":              rollout,
-		}
-		if len(syncRes.SubStoreErrors) > 0 {
-			out["substore_errors"] = syncRes.SubStoreErrors
-		}
-		if criticalErr != nil {
-			out["error"] = mesh.SanitizeMessage(criticalErr.Error())
-		}
-		if _, wErr := rt.stdout.Write(asJSON(out)); wErr != nil {
-			return wErr
-		}
-		return criticalErr
+		out["applied"] = localCommitted
+		out["revoked_node_id"], out["revoked_node_name"], out["revoked_host"] = rec.NodeID, rec.NodeName, rec.Status.Host
+		_, wErr := rt.stdout.Write(asJSON(out))
+		return errors.Join(finalErr, wErr)
 	}
-	if criticalErr != nil {
-		return criticalErr
+	if finalErr != nil {
+		return finalErr
 	}
 	_, _ = fmt.Fprintf(rt.stdout, "已吊销节点 %s (公网 IP %s · ID %s) 并触发全网摘除。\n", rec.NodeName, formatHostOrDash(rec.Status.Host), rec.NodeID)
-	if len(syncRes.SubStoreErrors) > 0 {
-		_, _ = fmt.Fprintf(rt.stdout, "告警 · 证书吊销已本地提交，但外部 Sub-Store 订阅同步存在部分失败（请检查 mesh sub status）\n")
-	}
 	return writeRolloutText(rt.stdout, rollout)
 }

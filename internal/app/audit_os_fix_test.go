@@ -316,6 +316,43 @@ func TestAudit11SystemdDropInAndFragmentPathDetection(t *testing.T) {
 	}
 }
 
+func TestStaticGuardExecution(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 34, 56, 0, time.UTC)
+	previous := now.Add(-time.Minute)
+	const success = "ActiveState=inactive\nResult=success\nExecMainStatus=0\n"
+	for _, tc := range []struct {
+		name, props, result, status string
+		journal, last               time.Time
+	}{
+		{"success", success + "ExecMainExitTimestamp=Wed 2026-12-30 12:34:56 UTC", "success", "pass", previous, now},
+		{"failed", "ActiveState=failed\nResult=exit-code\nExecMainStatus=1", "exit-code", "fail", previous, previous},
+		{"nonzero", "ActiveState=inactive\nResult=success\nExecMainStatus=1", "failed", "fail", time.Time{}, time.Time{}},
+		{"new", success, "unknown", "skipped", time.Time{}, time.Time{}},
+		{"running", "ActiveState=activating\nResult=success", "running", "skipped", previous, previous},
+		{"unavailable", "", "unknown", "skipped", previous, previous},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := meshSystemd{
+				ctl: func(args ...string) (string, error) {
+					if args[0] != "show" || args[len(args)-1] != staticGuardService {
+						t.Fatal("expected a read-only service query")
+					}
+					if tc.props == "" {
+						return "", errors.New("private-error")
+					}
+					return tc.props, nil
+				},
+				lastGuardSuccess: func() time.Time { return tc.journal },
+			}
+			run, check := m.staticGuardExecution()
+			if run.Result != tc.result || check.Status != tc.status || !run.LastSuccessAt.Equal(tc.last) ||
+				check.ID != "static_guard_execution" || strings.Contains(check.Message, "private-error") {
+				t.Fatalf("unexpected guard status: %+v %+v", run, check)
+			}
+		})
+	}
+}
+
 func TestStaticGuardChecksBeforeAndAfterEnable(t *testing.T) {
 	dir := t.TempDir()
 	override, enabled, attempts := true, false, 0

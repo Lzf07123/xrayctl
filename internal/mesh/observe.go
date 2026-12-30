@@ -211,15 +211,62 @@ func readEventsFromReader(r io.Reader) ([]Event, error) {
 	return events, scanner.Err()
 }
 
+// Reject duplicate decoded keys and case aliases even when Unmarshal accepts them.
+// Retain extension fields, including objects, without re-encoding history.
+func validAuditFields(dec *json.Decoder, container json.Delim, root bool) bool {
+	seen := make(map[string]bool)
+	for dec.More() {
+		var name string
+		if container == '{' {
+			token, err := dec.Token()
+			key, ok := token.(string)
+			if err != nil || !ok || seen[key] {
+				return false
+			}
+			name = key
+			seen[key] = true
+		}
+		value, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		if root {
+			for _, field := range []string{"timestamp", "level", "type", "node_id", "node_name", "subscription", "reason", "message"} {
+				if strings.EqualFold(field, name) {
+					if _, ok := value.(string); !ok || name != field {
+						return false
+					}
+					break
+				}
+			}
+		}
+		if nested, ok := value.(json.Delim); ok && !validAuditFields(dec, nested, false) {
+			return false
+		}
+	}
+	_, err := dec.Token()
+	return err == nil && (!root || seen["message"])
+}
+
+func validAuditRecord(line []byte, ev *Event) bool {
+	if len(line) > 256*1024 || !utf8.Valid(line) || json.Unmarshal(line, ev) != nil ||
+		ev.Timestamp.IsZero() || strings.TrimSpace(ev.Type) == "" ||
+		(ev.Level != "info" && ev.Level != "warn" && ev.Level != "error") {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(line))
+	dec.UseNumber()
+	first, err := dec.Token()
+	return err == nil && first == json.Delim('{') && validAuditFields(dec, '{', true)
+}
+
 // Unlike the best-effort event log, audit history must be valid in full.
 // Report only the line number, never the contents of a damaged record.
 func decodeSecurityAudit(data []byte) ([]Event, error) {
 	var events []Event
 	for line := range bytes.Lines(data) {
 		var ev Event
-		if len(line) > 256*1024 || !utf8.Valid(line) || json.Unmarshal(line, &ev) != nil ||
-			ev.Timestamp.IsZero() || strings.TrimSpace(ev.Type) == "" ||
-			(ev.Level != "info" && ev.Level != "warn" && ev.Level != "error") {
+		if !validAuditRecord(line, &ev) {
 			return nil, fmt.Errorf("安全审计日志第 %d 行无效或超限，请保留原文件并核查", len(events)+1)
 		}
 		events = append(events, ev)

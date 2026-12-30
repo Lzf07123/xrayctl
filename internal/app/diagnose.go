@@ -20,16 +20,17 @@ type diagnosticCheck struct {
 }
 
 type diagnosis struct {
-	OK       bool              `json:"ok"`
-	Revision string            `json:"revision,omitempty"`
-	Version  string            `json:"version,omitempty"`
-	Port     int               `json:"port,omitempty"`
-	UDPPort  int               `json:"hy2_port,omitempty"`
-	Zone     string            `json:"zone,omitempty"`
-	Checks   []diagnosticCheck `json:"checks"`
-	SNI      *sniResult        `json:"sni,omitempty"`
-	Routes   []routeResult     `json:"routes"`
-	External string            `json:"external"`
+	OK                   bool              `json:"ok"`
+	Revision             string            `json:"revision,omitempty"`
+	Version              string            `json:"version,omitempty"`
+	Port                 int               `json:"port,omitempty"`
+	UDPPort              int               `json:"hy2_port,omitempty"`
+	Zone                 string            `json:"zone,omitempty"`
+	Checks               []diagnosticCheck `json:"checks"`
+	StaticGuardExecution *staticGuardRun   `json:"static_guard_execution,omitempty"`
+	SNI                  *sniResult        `json:"sni,omitempty"`
+	Routes               []routeResult     `json:"routes"`
+	External             string            `json:"external"`
 }
 
 func (r *diagnosis) check(id string, passed bool, label, hint string) {
@@ -129,6 +130,8 @@ func (d deployment) inspectCurrent(path string, full bool) (diagnosis, error) {
 		revErr := verifyRevision(dir, s.Revision, false)
 		r.check("revision", revErr == nil, "当前修订完整性", "检查 history 和修订目录")
 		err = errors.Join(err, fwErr, revErr)
+		// The guard can stop Xray. Report its execution even without a listener.
+		err = errors.Join(err, d.appendLocalMeshChecks(path, &r))
 		if revErr != nil {
 			r.skip("sni", "修订校验失败，未连接目标站点")
 			r.skip("routes", "修订校验失败，未验证线路")
@@ -179,9 +182,6 @@ func (d deployment) inspectCurrent(path string, full bool) (diagnosis, error) {
 			source = mesh.SampleSourceDoctor
 		}
 		recordLocalRouteResults(path, n, source, r.Routes, time.Now().UTC())
-	}
-	if full {
-		err = errors.Join(err, d.appendLocalMeshChecks(path, &r))
 	}
 	return r, err
 }

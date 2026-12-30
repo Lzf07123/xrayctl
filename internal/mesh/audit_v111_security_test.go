@@ -3,6 +3,7 @@ package mesh
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -936,13 +937,33 @@ func TestAuditV111AUD05HeartbeatSanitizationAndHostPortConflict(t *testing.T) {
 	}
 }
 
+func TestSecurityAuditDoesNotMaskMemberChangeError(t *testing.T) {
+	s := ControlPlaneServer{MeshDir: t.TempDir()}
+	if err := os.WriteFile(filepath.Join(s.MeshDir, SecurityAuditFile), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	changeErr := errors.New("state update failed")
+	err := s.recordMemberChange(Event{Type: "NodeRevoked"}, changeErr)
+	if !errors.Is(err, changeErr) || errors.Is(err, ErrAuditAfterCommit) || !strings.Contains(err.Error(), "写入安全审计日志失败") {
+		t.Fatalf("combined failure treated as an isolated audit error: %v", err)
+	}
+}
+
 func TestSecurityAuditPreservesHistory(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, SecurityAuditFile)
 	const first = `{"timestamp":"2026-12-29T12:00:00Z","type":"RoleChanged","level":"info","message":"first","extra":1}` + "\n"
 	next := Event{Type: "NodeRevoked", Message: "next"}
+	valid := strings.TrimSuffix(first, "\n")
 	for _, damaged := range []string{
 		`{"type":"damaged-record"`, "null", "{}", "", "\xff", strings.Repeat("x", 256*1024),
+		strings.Replace(valid, `"extra":1`, `"type":"damaged-record"`, 1),
+		strings.Replace(valid, `"extra":1`, `"\u0074ype":"damaged-record"`, 1),
+		strings.Replace(valid, `"extra":1`, `"TYPE":"damaged-record"`, 1),
+		strings.Replace(valid, `"message":`, `"Message":`, 1),
+		strings.Replace(valid, `"extra":1`, `"node_id":null`, 1),
+		strings.Replace(valid, `"extra":1`, `"extra":[{"a":1,"a":2}]`, 1),
+		strings.Replace(valid, `"message":"first",`, "", 1),
 	} {
 		original := first + damaged + "\n" + first
 		if err := os.WriteFile(path, []byte(original), 0600); err != nil {

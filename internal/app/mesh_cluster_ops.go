@@ -487,16 +487,17 @@ func (d deployment) appendLocalMeshChecks(statePath string, r *diagnosis) error 
 		return nil // Not joined to any mesh; standalone mode 100% unchanged!
 	}
 	var meshErr error
-	_, trustErr := mesh.LoadRootTrust(meshDir)
+	trust, trustErr := mesh.LoadRootTrust(meshDir)
 	r.check("mesh_root_trust", trustErr == nil, "集群根信任锚 (root_trust.json)", "检查 root_trust.json 权限 (0600 root:root) 与完整性")
 	if trustErr != nil {
 		return trustErr
 	}
-	trust, id, spec, err := loadVerifiedMeshTrustAndSpec(meshDir, time.Now().UTC())
-	if err != nil {
-		r.check("mesh_identity", false, "集群节点身份或签名目标无效", "检查 agent/identity.json 与 agent/spec.json")
-		r.check("spec_converged", false, "无法确认集群配置生效", "检查节点身份和控制面签名")
-		return err
+	if trust.IsControlPlane {
+		check := securityAuditCheck(meshDir)
+		r.Checks = append(r.Checks, check)
+		if check.Status == "fail" {
+			meshErr = errors.Join(meshErr, errors.New(check.Message))
+		}
 	}
 	ms := defaultMeshSystemd()
 	if d.service.unit == "" || filepath.Dir(d.service.unit) != "/etc/systemd/system" {
@@ -515,12 +516,24 @@ func (d deployment) appendLocalMeshChecks(statePath string, r *diagnosis) error 
 		syncPathSt := ms.inspectUnit(meshSyncPath)
 		syncTimerSt := ms.inspectUnit(meshSyncTimer)
 		guardErr := ms.checkStaticGuard()
+		run, guardCheck := ms.staticGuardExecution()
+		r.StaticGuardExecution = &run
+		r.Checks = append(r.Checks, guardCheck)
+		if guardCheck.Status == "fail" {
+			meshErr = errors.Join(meshErr, errors.New(guardCheck.Message))
+		}
 		syncOK := syncPathSt.Active && syncTimerSt.Active && guardErr == nil
 		r.check("mesh_sync", syncOK, "集群协调与静态授权到期检查", "检查 xrayctl-sync.path、xrayctl-sync.timer 和 xrayctl-static-guard.timer，升级后执行 upstream sync --apply")
 		if !syncPathSt.Active || !syncTimerSt.Active {
 			meshErr = errors.Join(meshErr, errors.New("集群协调触发器未激活"))
 		}
 		meshErr = errors.Join(meshErr, guardErr)
+	}
+	trust, id, spec, err := loadVerifiedMeshTrustAndSpec(meshDir, time.Now().UTC())
+	if err != nil {
+		r.check("mesh_identity", false, "集群节点身份或签名目标无效", "检查 agent/identity.json 与 agent/spec.json")
+		r.check("spec_converged", false, "无法确认集群配置生效", "检查节点身份和控制面签名")
+		return errors.Join(meshErr, err)
 	}
 	status, statusErr := mesh.LoadAgentStatus(meshDir)
 	statusValid := statusErr == nil && status.NodeID == id.NodeID && status.NodeName == id.NodeName && status.Role == spec.Role
@@ -552,10 +565,11 @@ func (d deployment) appendLocalMeshChecks(statePath string, r *diagnosis) error 
 }
 
 type clusterDoctorReport struct {
-	OK        bool                `json:"ok"`
-	ClusterID string              `json:"cluster_id"`
-	Checks    []diagnosticCheck   `json:"checks"`
-	Rollout   mesh.RolloutSummary `json:"rollout"`
+	StaticGuardExecution *staticGuardRun     `json:"static_guard_execution,omitempty"`
+	OK                   bool                `json:"ok"`
+	ClusterID            string              `json:"cluster_id"`
+	Checks               []diagnosticCheck   `json:"checks"`
+	Rollout              mesh.RolloutSummary `json:"rollout"`
 }
 
 func runClusterDoctor(statePath string, jsonOutput bool, out io.Writer) error {
@@ -673,13 +687,27 @@ func runClusterDoctor(statePath string, jsonOutput bool, out io.Writer) error {
 		rep.Checks = append(rep.Checks, compat)
 	}
 	rep.Rollout.Converged = rep.OK && rollout.Converged
+	// Local diagnostics affect doctor status independently of rollout convergence.
+	audit := securityAuditCheck(meshDir)
+	rep.Checks = append(rep.Checks, audit)
+	if audit.Status == "fail" {
+		rep.OK = false
+	}
+	if statePath == defaultState {
+		run, guardCheck := defaultMeshSystemd().staticGuardExecution()
+		rep.StaticGuardExecution = &run
+		rep.Checks = append(rep.Checks, guardCheck)
+		if guardCheck.Status == "fail" {
+			rep.OK = false
+		}
+	}
 
 	if jsonOutput {
 		if _, err := out.Write(asJSON(rep)); err != nil {
 			return err
 		}
 	} else {
-		labels := map[string]string{"pass": "通过", "fail": "失败"}
+		labels := map[string]string{"pass": "通过", "fail": "失败", "skipped": "未确认", "warn": "告警"}
 		fmt.Fprintf(out, "集群巡检 · ClusterID %s · gen=%d\n", rep.ClusterID, rollout.DesiredGen)
 		for _, c := range rep.Checks {
 			fmt.Fprintf(out, "[%s] %s\n", labels[c.Status], c.Message)
@@ -687,7 +715,7 @@ func runClusterDoctor(statePath string, jsonOutput bool, out io.Writer) error {
 		_ = writeRolloutText(out, rollout)
 	}
 	if !rep.OK {
-		return errors.New("集群巡检未通过，存在未收敛节点或订阅缺口")
+		return errors.New("集群巡检未通过，请查看失败的检查项")
 	}
 	return nil
 }

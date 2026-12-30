@@ -12,16 +12,20 @@ import (
 // ErrAuditAfterCommit signals that the state is durable and reconciliation must continue.
 var ErrAuditAfterCommit = errors.New("变更已本地提交，但写入安全审计日志失败")
 
-func (s *ControlPlaneServer) recordMemberChange(ev Event) error {
+func (s *ControlPlaneServer) recordMemberChange(ev Event, changeErr error) error {
 	if s.Events != nil {
 		_ = s.Events.Append(ev)
 	}
 	if s.remoteSigner == nil && s.MeshDir != "" {
 		if err := AppendSecurityAuditEvent(s.MeshDir, ev); err != nil {
+			// Only an isolated audit failure permits reconciliation of the new targets.
+			if changeErr != nil {
+				return errors.Join(changeErr, fmt.Errorf("写入安全审计日志失败：%w", err))
+			}
 			return fmt.Errorf("%w：%w", ErrAuditAfterCommit, err)
 		}
 	}
-	return nil
+	return changeErr
 }
 
 // SetNodeRole updates a node's runtime data-plane role, revokes stale exit
@@ -129,7 +133,7 @@ func (s *ControlPlaneServer) SetNodeRole(nodeName, newRole string) error {
 		NodeID: rec.NodeID, NodeName: rec.NodeName,
 		Message: fmt.Sprintf("节点 %s (ip=%s) 角色从 %s 变更为 %s", rec.NodeName, rec.Status.Host, oldRole, newRole),
 	}
-	auditErr := s.recordMemberChange(roleEv)
+	auditErr := s.recordMemberChange(roleEv, nil)
 	if cb != nil {
 		cb(stateCopy, compiledCopy)
 	}
@@ -283,7 +287,7 @@ func (s *ControlPlaneServer) SetNodeMaintenanceDrain(nodeName string, drain bool
 		NodeID: updated.NodeID, NodeName: updated.NodeName, Reason: evReason,
 		Message: msg,
 	}
-	auditErr := s.recordMemberChange(drainEv)
+	auditErr := s.recordMemberChange(drainEv, nil)
 	if cb != nil {
 		cb(stateCopy, compiledCopy)
 	}
@@ -424,28 +428,24 @@ func (s *ControlPlaneServer) RevokeNode(nodeName, reason string) (ClusterNodeRec
 	compiledCopy := s.compiled
 	cb := s.OnStateChanged
 	s.mu.Unlock()
-	if err != nil {
-		return target, fmt.Errorf("吊销记录已提交但保存集群状态失败，%w", err)
-	}
-	_ = PruneRouteObservationCache(s.MeshDir, activeNodeIDSet(stateCopy))
 	revokeEv := Event{
 		Timestamp: now, Level: "warn", Type: "NodeRevoked",
 		NodeID: target.NodeID, NodeName: target.NodeName, Reason: reason,
 		Message: fmt.Sprintf("已吊销节点 %s (ip=%s, id=%s) 证书并从集群摘除", target.NodeName, target.Status.Host, target.NodeID),
 	}
-	if s.Events != nil {
-		_ = s.Events.Append(revokeEv)
+	if err != nil {
+		revokeEv.Message = "证书吊销已提交，但保存集群状态失败"
+		return target, s.recordMemberChange(revokeEv, fmt.Errorf("吊销记录已提交但保存集群状态失败，%w", err))
 	}
-	if s.remoteSigner == nil && s.MeshDir != "" {
-		_ = AppendSecurityAuditEvent(s.MeshDir, revokeEv)
+	_ = PruneRouteObservationCache(s.MeshDir, activeNodeIDSet(stateCopy))
+	if compileErr != nil {
+		compileErr = fmt.Errorf("节点 %s 吊销已提交，但重新编译集群配置失败：%w", target.NodeName, compileErr)
 	}
+	err = s.recordMemberChange(revokeEv, compileErr)
 	if cb != nil {
 		cb(stateCopy, compiledCopy)
 	}
-	if compileErr != nil {
-		return target, fmt.Errorf("节点 %s 吊销已提交，但重新编译集群配置失败：%w", target.NodeName, compileErr)
-	}
-	return target, nil
+	return target, err
 }
 
 // KickNode revokes a member node's certificate (preventing silent reconnection),
@@ -521,28 +521,24 @@ func (s *ControlPlaneServer) KickNode(nodeName, reason string) (ClusterNodeRecor
 	compiledCopy := s.compiled
 	cb := s.OnStateChanged
 	s.mu.Unlock()
-	if err != nil {
-		return target, fmt.Errorf("踢出与吊销已提交但保存集群状态失败，%w", err)
-	}
-	_ = PruneRouteObservationCache(s.MeshDir, activeNodeIDSet(stateCopy))
 	kickEv := Event{
 		Timestamp: now, Level: "warn", Type: "NodeKicked",
 		NodeID: target.NodeID, NodeName: target.NodeName, Reason: reason,
 		Message: fmt.Sprintf("已踢出节点 %s (ip=%s, id=%s)，证书已吊销并从集群移除", target.NodeName, target.Status.Host, target.NodeID),
 	}
-	if s.Events != nil {
-		_ = s.Events.Append(kickEv)
+	if err != nil {
+		kickEv.Message = "证书吊销已提交，但保存踢出状态失败"
+		return target, s.recordMemberChange(kickEv, fmt.Errorf("踢出与吊销已提交但保存集群状态失败，%w", err))
 	}
-	if s.remoteSigner == nil && s.MeshDir != "" {
-		_ = AppendSecurityAuditEvent(s.MeshDir, kickEv)
+	_ = PruneRouteObservationCache(s.MeshDir, activeNodeIDSet(stateCopy))
+	if compileErr != nil {
+		compileErr = fmt.Errorf("节点 %s 踢出与吊销已提交，但重新编译集群配置失败：%w", target.NodeName, compileErr)
 	}
+	err = s.recordMemberChange(kickEv, compileErr)
 	if cb != nil {
 		cb(stateCopy, compiledCopy)
 	}
-	if compileErr != nil {
-		return target, fmt.Errorf("节点 %s 踢出与吊销已提交，但重新编译集群配置失败：%w", target.NodeName, compileErr)
-	}
-	return target, nil
+	return target, err
 }
 
 // PruneRemovedNodes deletes all non-control-plane Removed/Offline node records
