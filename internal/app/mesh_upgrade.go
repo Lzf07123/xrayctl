@@ -213,6 +213,7 @@ func (rt meshRuntime) runNodeDrain(nodeName, reason string, drain, apply, wait b
 	var noOp bool
 	var targetGen uint64
 	var syncRes meshSyncResult
+	var auditErr error
 
 	svcOK, permsOK, fnErr, postErr := rt.runWithControlPlaneDaemonPaused(ctrlPort, func() error {
 		freshSrv, err := mesh.NewControlPlaneServer(dir, nil)
@@ -224,9 +225,10 @@ func (rt meshRuntime) runNodeDrain(nodeName, reason string, drain, apply, wait b
 			noOp = true
 		}
 		rec, err := freshSrv.SetNodeMaintenanceDrain(target.NodeName, drain, cleanReason)
-		if err != nil {
+		if err != nil && !errors.Is(err, mesh.ErrAuditAfterCommit) {
 			return err
 		}
+		auditErr = err
 		updatedRec = rec
 		localCommitted = true
 
@@ -257,17 +259,18 @@ func (rt meshRuntime) runNodeDrain(nodeName, reason string, drain, apply, wait b
 	criticalErr := errors.Join(fnErr, postErr)
 	var rollout mesh.RolloutSummary
 	var rolloutErr error
-	var waitErr error
 	if wait && criticalErr == nil && localCommitted {
-		rollout, waitErr = rt.waitForRollout(targetGen, waitTimeout)
-		rolloutErr = waitErr
+		rollout, rolloutErr = rt.waitForRollout(targetGen, waitTimeout)
 	} else {
 		rollout, rolloutErr = rt.loadRolloutSummary()
 	}
 
-	finalErr := errors.Join(criticalErr, waitErr)
+	checkErr := syncRes.syncError(rolloutErr)
+	if localCommitted && checkErr != nil {
+		checkErr = fmt.Errorf("排空状态已本地提交，后续检查失败：%w", checkErr)
+	}
+	finalErr := errors.Join(criticalErr, auditErr, checkErr)
 	subSynced := rolloutErr == nil && rolloutSubscriptionsSynced(rollout) && len(syncRes.SubStoreErrors) == 0
-	partialFail := finalErr != nil || !svcOK || !permsOK || rolloutErr != nil || len(syncRes.SubStoreErrors) > 0
 
 	if jsonOutput {
 		payload := object{
@@ -286,7 +289,7 @@ func (rt meshRuntime) runNodeDrain(nodeName, reason string, drain, apply, wait b
 			"permissions_verified":      permsOK,
 			"cluster_converged":         rolloutErr == nil && rollout.Converged,
 			"subscription_synced":       subSynced,
-			"partial_failure":           partialFail,
+			"partial_failure":           finalErr != nil,
 			"dependent_entries":         sim.DependentEntries,
 			"blocked_entries":           sim.BlockedEntries,
 			"impacted_subscriptions":    sim.ImpactedSubscriptions,
@@ -324,9 +327,6 @@ func (rt meshRuntime) runNodeDrain(nodeName, reason string, drain, apply, wait b
 	}
 	if sim.DrainWarning != "" {
 		_, _ = fmt.Fprintf(out, "提示 · %s\n", sim.DrainWarning)
-	}
-	if len(syncRes.SubStoreErrors) > 0 {
-		_, _ = fmt.Fprintf(out, "告警 · 排空状态已本地提交，但外部 Sub-Store 订阅同步存在部分失败（请检查 mesh sub status）\n")
 	}
 	return writeRolloutText(out, rollout)
 }

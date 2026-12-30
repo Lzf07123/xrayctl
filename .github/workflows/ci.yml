@@ -49,7 +49,7 @@ jobs:
               name = p.rsplit("/", 1)[-1]
               return (name in forbidden_names or name.endswith((".key", ".pem", ".uri"))
                       or name.startswith((".mesh-tmp-", "mesh-retirement-", ".env."))
-                      or any(d.startswith("mesh-leave-backup-") or d in {"agent", "subscriptions", "revisions", "xrayctl-upstreams"}
+                      or any(d.startswith(("mesh-leave-backup-", "mesh-cp-backup-")) or d in {"agent", "subscriptions", "revisions", "xrayctl-upstreams"}
                              for d in p.split("/")[:-1]))
           bad = [p for p in tracked if sensitive(p)]
           if bad:

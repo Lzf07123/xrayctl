@@ -574,8 +574,8 @@ func buildStepCommands(
 	if action == "current" {
 		if rec.MaintenanceDrain {
 			return []string{
-				fmt.Sprintf("[控制机] xrayctl mesh node undrain %s --apply --wait", rec.NodeName),
 				verifyCmd,
+				fmt.Sprintf("[控制机] xrayctl mesh node undrain %s --apply --wait", rec.NodeName),
 			}
 		}
 		return nil

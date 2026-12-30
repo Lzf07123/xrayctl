@@ -431,7 +431,11 @@ sudo /usr/local/bin/xrayctl uninstall --purge --apply
 
 发布保护遵循**撤权优先**原则：当节点临时离线、未收敛或确认故障导致可用线路跌破阈值时，`action: hold` 会保留远端上次已确认内容并将本地状态标记为 `Held`（本地快照仍正常更新）；一旦远端已推送内容中仍包含已吊销/踢出节点、角色降级节点、已撤权或轮换的集群静态上游，或被 `cluster.yaml` 移除授权的线路，系统会强制绕过暂缓立即推送并写入 `SubStoreGuardBypassedForRevocation` 审计事件与 `subscription_guard_bypassed` 告警。推送前 `Inspect` 若发现远端内容已偏离本地上次推送记录，也会自动记录 `SubStoreRemoteDriftDetected` 事件。
 
-**集群升级与控制机灾备核验（v1.12）**：
+**集群升级与控制机灾备核验（v1.12.1）**
+
+控制机备份必须逐文件记录 SHA-256 和大小，仅旧版退群清单可省略。恢复预览会核对同集群的现行成员角色、入群令牌撤销和使用次数。请检查 `safe_to_restore` 和 `conflicts`，不可仅凭退出码决定恢复。备份中的 `tokens.json` 仅供核对，恢复时保留现行令牌库或初始化空库，按需重新签发。
+
+节点仍处于排空状态时，即使版本已达标，也应先通过 `upgrade verify` 再解除排空。排空或角色变更后如安全审计写入失败，命令返回非零。排空后的汇总或订阅同步报错也会返回非零。若 JSON 中 `local_committed=true` 且 `partial_failure=true`，先排查失败项并核对当前状态，避免重复操作。
 
 | 命令 | 用途 |
 | --- | --- |

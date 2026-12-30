@@ -24,6 +24,7 @@ backup-manifest.json export-ignore
 mesh-leave.pending export-ignore
 leave_tx.json export-ignore
 **/mesh-leave-backup-*/** export-ignore
+**/mesh-cp-backup-*/** export-ignore
 **/xrayctl-upstreams/** export-ignore
 static.key.lock export-ignore
 sync_meta.json export-ignore

@@ -88,7 +88,8 @@ func TestControlPlaneEndToEndWithUnixIssuerAndLease(t *testing.T) {
 	}
 
 	nowMu := sync.Mutex{}
-	nowVal := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	// Certificates are issued against wall time. Start the simulated lease and renewal clock there too.
+	nowVal := time.Now().UTC()
 	nowFn := func() time.Time {
 		nowMu.Lock()
 		defer nowMu.Unlock()

@@ -9,6 +9,21 @@ import (
 	"time"
 )
 
+// ErrAuditAfterCommit signals that the state is durable and reconciliation must continue.
+var ErrAuditAfterCommit = errors.New("变更已本地提交，但写入安全审计日志失败")
+
+func (s *ControlPlaneServer) recordMemberChange(ev Event) error {
+	if s.Events != nil {
+		_ = s.Events.Append(ev)
+	}
+	if s.remoteSigner == nil && s.MeshDir != "" {
+		if err := AppendSecurityAuditEvent(s.MeshDir, ev); err != nil {
+			return fmt.Errorf("%w：%w", ErrAuditAfterCommit, err)
+		}
+	}
+	return nil
+}
+
 // SetNodeRole updates a node's runtime data-plane role, revokes stale exit
 // endpoints when the new role cannot provide exit, and recompiles specs.
 func (s *ControlPlaneServer) SetNodeRole(nodeName, newRole string) error {
@@ -114,16 +129,11 @@ func (s *ControlPlaneServer) SetNodeRole(nodeName, newRole string) error {
 		NodeID: rec.NodeID, NodeName: rec.NodeName,
 		Message: fmt.Sprintf("节点 %s (ip=%s) 角色从 %s 变更为 %s", rec.NodeName, rec.Status.Host, oldRole, newRole),
 	}
-	if s.Events != nil {
-		_ = s.Events.Append(roleEv)
-	}
-	if s.remoteSigner == nil && s.MeshDir != "" {
-		_ = AppendSecurityAuditEvent(s.MeshDir, roleEv)
-	}
+	auditErr := s.recordMemberChange(roleEv)
 	if cb != nil {
 		cb(stateCopy, compiledCopy)
 	}
-	return nil
+	return auditErr
 }
 
 // The state lock serializes this update with the issuer and CLI writers.
@@ -273,16 +283,11 @@ func (s *ControlPlaneServer) SetNodeMaintenanceDrain(nodeName string, drain bool
 		NodeID: updated.NodeID, NodeName: updated.NodeName, Reason: evReason,
 		Message: msg,
 	}
-	if s.Events != nil {
-		_ = s.Events.Append(drainEv)
-	}
-	if s.remoteSigner == nil && s.MeshDir != "" {
-		_ = AppendSecurityAuditEvent(s.MeshDir, drainEv)
-	}
+	auditErr := s.recordMemberChange(drainEv)
 	if cb != nil {
 		cb(stateCopy, compiledCopy)
 	}
-	return updated, nil
+	return updated, auditErr
 }
 
 // Persist RootTrust.DrainedNodes outside _xrayctl-mesh's write boundary before

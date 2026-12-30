@@ -561,6 +561,9 @@ func collectHostRestoreContext(statePath, meshDir string) mesh.HostRestoreContex
 			filepath.Join(meshDir, "root_trust.json"),
 			filepath.Join(meshDir, "agent", "identity.json"),
 			filepath.Join(meshDir, "ca.key.json"),
+			filepath.Join(meshDir, "tokens.json"),
+			filepath.Join(meshDir, "revoked.json"),
+			filepath.Join(meshDir, "agent", "cluster_state.json"),
 		} {
 			if _, err := os.Lstat(probe); !os.IsNotExist(err) {
 				ctx.HasMeshState = true
@@ -586,12 +589,37 @@ func collectHostRestoreContext(statePath, meshDir string) mesh.HostRestoreContex
 			} else {
 				ctx.LiveRevokedIDs = revoked
 			}
-			if rawState, sErr := mesh.ReadFileSafe(filepath.Join(meshDir, "agent", "cluster_state.json"), mesh.MaxMeshStateFileSize); sErr == nil {
-				var st mesh.ClusterState
-				if json.Unmarshal(rawState, &st) == nil {
-					ctx.LiveSpecGen = st.SpecGen
+			if err := withSpecRead(meshDir, func() error {
+				trust, err := controlTrust(meshDir)
+				if err != nil || trust.ClusterID != ctx.ClusterID || trust.NodeID != ctx.NodeID {
+					return errors.New("控制机根信任不可用或已变更")
 				}
-				clear(rawState)
+				st, revoked, err := readAuthorizedSpecState(meshDir, trust)
+				if err != nil {
+					return err
+				}
+				store, err := mesh.LoadTokenStore(filepath.Join(meshDir, "tokens.json"))
+				if err != nil {
+					return err
+				}
+				ctx.LiveTokens = make(map[string]mesh.TokenPublicView, len(store.Tokens))
+				now := time.Now().UTC()
+				for _, token := range store.Tokens {
+					if _, exists := ctx.LiveTokens[token.ID]; exists || token.ID == "" || token.SecretHash == "" || token.UsedCount < 0 || token.MaxUses < 0 {
+						return errors.New("现行入群令牌库异常")
+					}
+					ctx.LiveTokens[token.ID] = token.PublicView(now)
+				}
+				ctx.LiveSpecGen = st.SpecGen
+				ctx.LiveRevokedIDs = revoked
+				ctx.LiveRolePins = trust.MemberRoles
+				ctx.LiveRoles = make(map[string]string, len(st.Nodes))
+				for _, rec := range mesh.ManagedRecords(st, revoked) {
+					ctx.LiveRoles[rec.NodeID] = rec.Role
+				}
+				return nil
+			}); err != nil {
+				ctx.LiveAuthErr = err
 			}
 			if _, err := os.Lstat(filepath.Join(meshDir, mesh.StaticKeyFile)); err == nil {
 				ctx.HasLocalStaticKey = true

@@ -191,9 +191,10 @@ func buildUpgradePreflightInput(
 		}
 	}
 
-	staticGuardEnabled := true
+	staticGuardEnabled := false
 	if systemd != nil && systemd.ctl != nil {
-		staticGuardEnabled = systemd.inspectUnit(staticGuardTimer).Active
+		guard := systemd.inspectUnit(staticGuardTimer)
+		staticGuardEnabled = guard.Active && guard.Enabled
 	}
 
 	return mesh.UpgradePreflightInput{
@@ -381,7 +382,11 @@ func buildClusterDoctorUpgradeCheck(statePath, meshDir string, view clusterView)
 	}
 
 	pendingFiles := collectUpgradePendingFiles(statePath, meshDir)
-	in := buildUpgradePreflightInput(statePath, meshDir, cliVersion, trust, view, pendingFiles, nil)
+	var ms meshSystemd
+	if statePath == defaultState {
+		ms = defaultMeshSystemd()
+	}
+	in := buildUpgradePreflightInput(statePath, meshDir, cliVersion, trust, view, pendingFiles, &ms)
 	report := mesh.EvaluateUpgradePreflight(in)
 
 	var blockers, notes []string

@@ -28,15 +28,17 @@ func (rt meshRuntime) cmdNodeSetRole(opts meshCLIOptions) error {
 	var targetHost, targetName string
 	var localCommitted bool
 	var syncRes meshSyncResult
-	var syncErr error
+	var syncErr, auditErr error
 	svcOK, permsOK, fnErr, postErr := rt.runWithControlPlaneDaemonPaused(ctrlPort, func() error {
 		cpSrv, err := mesh.NewControlPlaneServer(meshDir, nil)
 		if err != nil {
 			return err
 		}
-		if err := cpSrv.SetNodeRole(opts.node, opts.role); err != nil {
+		err = cpSrv.SetNodeRole(opts.node, opts.role)
+		if err != nil && !errors.Is(err, mesh.ErrAuditAfterCommit) {
 			return err
 		}
+		auditErr = err
 		localCommitted = true
 		st := cpSrv.StateSnapshot()
 		if !mesh.CanConsumeUpstreams(opts.role) {
@@ -80,7 +82,7 @@ func (rt meshRuntime) cmdNodeSetRole(opts meshCLIOptions) error {
 	}
 	rollout, rolloutErr := rt.loadRolloutSummary()
 	subSynced := rolloutErr == nil && rolloutSubscriptionsSynced(rollout) && len(syncRes.SubStoreErrors) == 0
-	criticalErr := errors.Join(fnErr, postErr)
+	criticalErr := errors.Join(auditErr, fnErr, postErr)
 	partialFail := criticalErr != nil || !svcOK || !permsOK || rolloutErr != nil || len(syncRes.SubStoreErrors) > 0
 	if opts.jsonOutput {
 		out := object{

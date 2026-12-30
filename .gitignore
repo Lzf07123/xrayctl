@@ -62,6 +62,7 @@ root_trust.json
 leave_tx.json
 mesh-leave.pending
 mesh-leave-backup-*/
+mesh-cp-backup-*/
 agent/identity.json
 agent/cluster_state.json
 agent/cluster_state.json.lock

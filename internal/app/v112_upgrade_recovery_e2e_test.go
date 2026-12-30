@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -315,6 +316,23 @@ subscriptions:
 	}
 	if chk := findPreflightCheck(t, preRep, "pending_transactions"); chk.Status != "pass" {
 		t.Fatalf("expected pending_transactions pass on healthy cluster, got %+v", chk)
+	}
+	trust, err := controlTrust(h.cpRT.meshDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := h.cpRT.observeCluster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, enabled := range []string{"enabled", "disabled"} {
+		ms := meshSystemd{ctl: func(...string) (string, error) {
+			return "LoadState=loaded\nActiveState=active\nUnitFileState=" + enabled, nil
+		}}
+		in := buildUpgradePreflightInput(h.cpRT.statePath, h.cpRT.meshDir(), cliVersion, trust, view, nil, &ms)
+		if in.StaticGuardEnabled != (enabled == "enabled") {
+			t.Fatalf("active static guard timer with UnitFileState=%s misclassified", enabled)
+		}
 	}
 
 	// 2. Healthy converged cluster: doctor --cluster --json includes upgrade_compatibility with status="pass".
@@ -957,6 +975,69 @@ subscriptions:
 	if !slices.Equal(gotWaves, wantWaves) {
 		t.Fatalf("expected strict wave order %v, got %v", wantWaves, gotWaves)
 	}
+}
+
+func TestV112CommittedMemberChangeFailures(t *testing.T) {
+	t.Run("audit", func(t *testing.T) {
+		h := newV112ClusterHarness(t)
+		worker := h.joinWorker(t, "203.0.113.21", "TW", mesh.RoleExit)
+		dir := h.cpRT.meshDir()
+		path := filepath.Join(dir, mesh.SecurityAuditFile)
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0644); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{
+			{"node", "drain", "TW01", "--apply", "--json"},
+			{"node", "undrain", "TW01", "--apply", "--json"},
+			{"node", "set-role", "--node", "TW01", "--role", "entry", "--json"},
+		} {
+			out, err := runMeshCapture(t, h.cpRT, "", args...)
+			var result meshOpOutcome
+			if !errors.Is(err, mesh.ErrAuditAfterCommit) || json.Unmarshal([]byte(out), &result) != nil ||
+				!result.LocalCommitted || !result.PartialFailure || !strings.Contains(out, "安全审计日志失败") {
+				t.Fatalf("%s should report a committed audit failure: %v", args[1], err)
+			}
+			trust, err := mesh.LoadRootTrust(dir)
+			if err != nil || trust.DrainedNodes[worker.id] != (args[1] == "drain") ||
+				(args[1] == "set-role" && trust.MemberRoles[worker.id] != mesh.RoleEntry) {
+				t.Fatalf("%s did not preserve committed authorization", args[1])
+			}
+		}
+	})
+
+	t.Run("subscription", func(t *testing.T) {
+		h := newV112ClusterHarness(t, "relay")
+		h.joinWorker(t, "203.0.113.21", "TW", mesh.RoleExit)
+		h.joinWorker(t, "203.0.113.22", "JP", mesh.RoleExit)
+		h.applySpec(t, `
+apiVersion: xrayctl/v1
+kind: ClusterSpec
+subscriptions:
+  - name: relay
+    format: uri
+    routes:
+      - kind: relay
+        entry: {nodes: [HK01], protocol: vless}
+        exit: {regions: [TW, JP], protocol: vless}
+`)
+		h.convergeAll(t)
+		h.subSrv.mu.Lock()
+		delete(h.subSrv.subs, "relay")
+		h.subSrv.mu.Unlock()
+		out, err := runMeshCapture(t, h.cpRT, "", "node", "drain", "TW01", "--apply", "--json")
+		var result struct {
+			meshOpOutcome
+			Error     string            `json:"error"`
+			SubErrors map[string]string `json:"substore_errors"`
+		}
+		if err == nil || json.Unmarshal([]byte(out), &result) != nil || !result.LocalCommitted ||
+			!result.PartialFailure || result.SubscriptionSynced || result.Error == "" || result.SubErrors["relay"] == "" {
+			t.Fatalf("expected committed drain with a subscription error, got %v, %+v", err, result)
+		}
+	})
 }
 
 func TestV112ControlPlaneBackupCreateVerifyRestorePreviewAndDestroy(t *testing.T) {

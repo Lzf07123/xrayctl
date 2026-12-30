@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -724,10 +725,8 @@ func TestVerifyBackupDirLeaveSanitizedAndLegacyManifest(t *testing.T) {
 				rel == filepath.Join("agent", "status.json")
 		})
 		m.Files = append(m.Files, "static-cleanup.json")
-		// Also test v1.11 manifest compatibility (no Kind, no FileDigests, no FileSizes).
-		m.Kind = ""
-		m.FileDigests = nil
-		m.FileSizes = nil
+		// v1.11 stored only the name, timestamps and file list.
+		m = BackupManifest{Name: m.Name, CreatedAt: m.CreatedAt, ReviewAt: m.ReviewAt, Files: m.Files}
 		if err := WriteFileAtomic(mPath, MarshalPrettyJSON(m), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -762,6 +761,38 @@ func TestVerifyBackupDirLeaveSanitizedAndLegacyManifest(t *testing.T) {
 
 func TestVerifyBackupDirDirectoryAndManifestFailures(t *testing.T) {
 	now := time.Now().UTC()
+
+	for _, field := range []string{"file_digests", "file_sizes", "both", "untyped_control_plane", "modern_leave"} {
+		t.Run("missing_"+field, func(t *testing.T) {
+			kind := BackupKindControlPlane
+			if field == "modern_leave" {
+				kind = BackupKindLeave
+			}
+			fx := makeTestBackupFixture(t, kind, false, false, now)
+			path := filepath.Join(fx.backupDir, BackupManifestFile)
+			raw, err := os.ReadFile(path)
+			var m BackupManifest
+			if err != nil || json.Unmarshal(raw, &m) != nil {
+				t.Fatal("invalid fixture manifest")
+			}
+			if field != "file_sizes" {
+				m.FileDigests = nil
+			}
+			if field != "file_digests" {
+				m.FileSizes = nil
+			}
+			if field == "untyped_control_plane" {
+				m = BackupManifest{Name: m.Name, CreatedAt: m.CreatedAt, ReviewAt: m.ReviewAt, Files: m.Files}
+			}
+			if err := WriteFileAtomic(path, MarshalPrettyJSON(m), 0600); err != nil {
+				t.Fatal(err)
+			}
+			p := PreviewBackupRestore(fx.backupDir, HostRestoreContext{}, now)
+			if p.Verified || p.SafeToRestore || findBackupCheck(t, p.VerifyReport, "dir_and_manifest").Status != "fail" {
+				t.Fatal("accepted an incomplete manifest")
+			}
+		})
+	}
 
 	t.Run("bad_dir_perm", func(t *testing.T) {
 		fx := makeTestBackupFixture(t, BackupKindControlPlane, false, false, now)
@@ -1234,6 +1265,11 @@ subscriptions:
 func TestPreviewBackupRestoreScenarios(t *testing.T) {
 	now := time.Now().UTC()
 	fx := makeTestBackupFixture(t, BackupKindControlPlane, false, true, now)
+	roles := make(map[string]string)
+	for _, rec := range ManagedRecords(fx.state, []string{fx.revokedID}) {
+		roles[rec.NodeID] = rec.Role
+	}
+	tokens := map[string]TokenPublicView{"tok001": {Status: "active"}}
 
 	matchingEP := &HostEndpointSummary{
 		Host:            "203.0.113.10",
@@ -1286,6 +1322,7 @@ func TestPreviewBackupRestoreScenarios(t *testing.T) {
 
 	t.Run("same_cluster_cp_safe", func(t *testing.T) {
 		p := PreviewBackupRestore(fx.backupDir, HostRestoreContext{
+			LiveRoles: roles, LiveRolePins: fx.trust.MemberRoles, LiveTokens: tokens,
 			HasStandaloneNode: true,
 			HasMeshState:      true,
 			IsControlPlane:    true,
@@ -1301,7 +1338,44 @@ func TestPreviewBackupRestoreScenarios(t *testing.T) {
 		if !p.EndpointComparison.Matches || !p.CRLAntiRollback.Checked || !p.CRLAntiRollback.Safe || len(p.NewerLiveRevocations) != 0 {
 			t.Fatalf("unexpected endpoint/CRL comparison: ep=%+v crl=%+v", p.EndpointComparison, p.CRLAntiRollback)
 		}
+		if slices.ContainsFunc(p.RestorableComponents, func(c RestoreComponent) bool { return slices.Contains(c.Files, "tokens.json") }) ||
+			!slices.ContainsFunc(p.ExcludedOrMissing, func(e RestoreExclusion) bool { return e.Name == "tokens_json" }) {
+			t.Fatal("old tokens must be excluded from restore")
+		}
 	})
+
+	for _, scenario := range []string{"revoked", "used", "removed", "role", "pin", "unknown"} {
+		t.Run("authorization_"+scenario, func(t *testing.T) {
+			host := HostRestoreContext{
+				HasMeshState: true, IsControlPlane: true, ClusterID: fx.ca.ClusterID, NodeID: fx.trust.NodeID,
+				LiveRoles: roles, LiveRolePins: fx.trust.MemberRoles, LiveTokens: tokens,
+				LiveRevokedIDs: []string{fx.revokedID}, Endpoint: matchingEP,
+			}
+			switch scenario {
+			case "revoked":
+				host.LiveTokens = map[string]TokenPublicView{"tok001": {Status: "revoked"}}
+			case "used":
+				host.LiveTokens = map[string]TokenPublicView{"tok001": {Status: "active", UsedCount: 1}}
+			case "removed":
+				host.LiveTokens = map[string]TokenPublicView{}
+			case "role":
+				host.LiveRoles = maps.Clone(roles)
+				host.LiveRoles[fx.entryID] = RoleExit
+			case "pin":
+				host.LiveRolePins = nil
+			case "unknown":
+				host.LiveAuthErr = os.ErrPermission
+			}
+			p := PreviewBackupRestore(fx.backupDir, host, now)
+			if !p.Verified || p.SafeToRestore || len(p.Conflicts) == 0 || !p.CRLAntiRollback.Safe {
+				t.Fatal("expected a separate authorization conflict on a valid backup")
+			}
+			raw := string(MarshalPrettyJSON(p))
+			if strings.Contains(raw, "tok001") || strings.Contains(raw, hashTokenSecret(fx.secrets.tokenSecret)) {
+				t.Fatal("preview exposed token data")
+			}
+		})
+	}
 
 	t.Run("same_cluster_cp_crl_anti_rollback_blocks", func(t *testing.T) {
 		p := PreviewBackupRestore(fx.backupDir, HostRestoreContext{
@@ -1390,6 +1464,7 @@ func TestPreviewBackupRestoreScenarios(t *testing.T) {
 
 	t.Run("same_cluster_cp_higher_live_spec_gen_warns", func(t *testing.T) {
 		p := PreviewBackupRestore(fx.backupDir, HostRestoreContext{
+			LiveRoles: roles, LiveRolePins: fx.trust.MemberRoles, LiveTokens: tokens,
 			HasStandaloneNode: true,
 			HasMeshState:      true,
 			IsControlPlane:    true,

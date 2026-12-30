@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -224,6 +225,7 @@ type verifiedBackupArtifacts struct {
 	agentID        *AgentIdentity
 	revokedIDs     []string
 	revokedOK      bool
+	activeTokens   []TokenPublicView
 	clusterState   *ClusterState
 	clusterSpec    *ClusterSpec
 	externalCreds  string
@@ -397,7 +399,7 @@ func verifyBackupDirInternal(backupDir string, now time.Time) (BackupVerifyRepor
 	addCheck(declCheck)
 
 	// 10. tokens_and_substore
-	addCheck(checkBackupTokensAndSubStore(fileData))
+	addCheck(checkBackupTokensAndSubStore(fileData, now, &art))
 
 	// 11. static_vault
 	vaultCheck, hasVault := checkBackupStaticVault(fileData, manifest, clusterID)
@@ -558,6 +560,13 @@ func checkBackupDirAndManifest(backupDir, name string, now time.Time, fileData m
 	m.Overdue = !m.ReviewAt.IsZero() && !now.Before(m.ReviewAt)
 
 	var issues []string
+	// Only the original leave manifest predates per-file integrity records.
+	legacyLeave := kind == BackupKindLeave && m.Kind == "" && m.CLIVersion == "" &&
+		m.ClusterID == "" && m.NodeID == "" && m.NodeName == "" && m.CoreVersion == "" &&
+		!m.IncludesStaticSecrets && m.ExternalCredentialsFile == "" && m.FileDigests == nil && m.FileSizes == nil
+	if !legacyLeave && (len(m.FileDigests) != len(m.Files) || len(m.FileSizes) != len(m.Files)) {
+		issues = append(issues, "清单必须为每个文件提供 SHA-256 摘要与大小")
+	}
 	listedSet := make(map[string]bool, len(m.Files))
 	allowedDirs := make(map[string]bool)
 	for _, rel := range m.Files {
@@ -1244,7 +1253,7 @@ func checkBackupClusterDeclaration(fileData map[string][]byte, manifest *BackupM
 	}, &spec, ""
 }
 
-func checkBackupTokensAndSubStore(fileData map[string][]byte) BackupCheck {
+func checkBackupTokensAndSubStore(fileData map[string][]byte, now time.Time, art *verifiedBackupArtifacts) BackupCheck {
 	var validated []string
 	var warnings []string
 
@@ -1253,9 +1262,14 @@ func checkBackupTokensAndSubStore(fileData map[string][]byte) BackupCheck {
 		if err := json.Unmarshal(rawTokens, &ts); err != nil {
 			return BackupCheck{ID: "tokens_and_substore", Status: "fail", Message: "tokens.json 解析失败"}
 		}
+		seen := make(map[string]bool, len(ts.Tokens))
 		for _, rec := range ts.Tokens {
-			if rec.ID == "" || rec.SecretHash == "" {
-				return BackupCheck{ID: "tokens_and_substore", Status: "fail", Message: "tokens.json 包含缺少 id 或 secret_hash 的无效令牌记录"}
+			if rec.ID == "" || seen[rec.ID] || rec.SecretHash == "" || rec.UsedCount < 0 || rec.MaxUses < 0 {
+				return BackupCheck{ID: "tokens_and_substore", Status: "fail", Message: "tokens.json 包含重复或无效的令牌记录"}
+			}
+			seen[rec.ID] = true
+			if rec.Status(now) == "active" {
+				art.activeTokens = append(art.activeTokens, rec.PublicView(now))
 			}
 		}
 		validated = append(validated, fmt.Sprintf("tokens.json(%d 条记录)", len(ts.Tokens)))
@@ -1426,19 +1440,23 @@ type HostEndpointSummary struct {
 // HostRestoreContext captures read-only facts about the target host for
 // PreviewBackupRestore.
 type HostRestoreContext struct {
-	HasStandaloneNode bool                 `json:"has_standalone_node"`
-	HasMeshState      bool                 `json:"has_mesh_state"`
-	IsControlPlane    bool                 `json:"is_control_plane"`
-	ClusterID         string               `json:"cluster_id,omitempty"`
-	NodeID            string               `json:"node_id,omitempty"`
-	NodeName          string               `json:"node_name,omitempty"`
-	Endpoint          *HostEndpointSummary `json:"endpoint,omitempty"`
-	LiveRevokedIDs    []string             `json:"live_revoked_ids,omitempty"`
-	LiveRevokedErr    string               `json:"live_revoked_err,omitempty"`
-	PendingFiles      []string             `json:"pending_files,omitempty"`
-	LiveSpecGen       uint64               `json:"live_spec_gen,omitempty"`
-	HasLocalStaticKey bool                 `json:"has_local_static_key,omitempty"`
-	HasLocalVault     bool                 `json:"has_local_vault,omitempty"`
+	HasStandaloneNode bool                       `json:"has_standalone_node"`
+	HasMeshState      bool                       `json:"has_mesh_state"`
+	IsControlPlane    bool                       `json:"is_control_plane"`
+	ClusterID         string                     `json:"cluster_id,omitempty"`
+	NodeID            string                     `json:"node_id,omitempty"`
+	NodeName          string                     `json:"node_name,omitempty"`
+	Endpoint          *HostEndpointSummary       `json:"endpoint,omitempty"`
+	LiveRevokedIDs    []string                   `json:"live_revoked_ids,omitempty"`
+	LiveRevokedErr    string                     `json:"live_revoked_err,omitempty"`
+	LiveTokens        map[string]TokenPublicView `json:"-"`
+	LiveRoles         map[string]string          `json:"-"`
+	LiveRolePins      map[string]string          `json:"-"`
+	LiveAuthErr       error                      `json:"-"`
+	PendingFiles      []string                   `json:"pending_files,omitempty"`
+	LiveSpecGen       uint64                     `json:"live_spec_gen,omitempty"`
+	HasLocalStaticKey bool                       `json:"has_local_static_key,omitempty"`
+	HasLocalVault     bool                       `json:"has_local_vault,omitempty"`
 }
 
 // EndpointComparison compares the backup's ControlPlanes[0] against the host's
@@ -1608,6 +1626,32 @@ func PreviewBackupRestore(backupDir string, host HostRestoreContext, now time.Ti
 			preview.Conflicts = append(preview.Conflicts,
 				fmt.Sprintf("CRL 防回滚拦截：宿主机现行吊销列表包含 %d 个备份之后新增的已吊销节点 (%s)，直接覆盖将导致已吊销节点复活",
 					len(preview.NewerLiveRevocations), strings.Join(preview.NewerLiveRevocations, ", ")))
+		}
+	}
+
+	if preview.HostState == HostStateSameClusterCP {
+		if host.LiveAuthErr != nil || host.LiveTokens == nil || host.LiveRoles == nil {
+			preview.Conflicts = append(preview.Conflicts, "无法核实宿主机现行入群令牌或角色授权，禁止覆盖授权状态")
+		} else {
+			for _, old := range art.activeTokens {
+				live, ok := host.LiveTokens[old.ID]
+				if !ok || live.Status != "active" || live.UsedCount > old.UsedCount {
+					preview.Conflicts = append(preview.Conflicts, "备份中的入群令牌已撤销、失效、移除或使用次数已增加，禁止恢复旧令牌")
+					break
+				}
+			}
+			rolesChanged := !maps.Equal(host.LiveRolePins, art.trust.MemberRoles)
+			if art.clusterState != nil {
+				for _, rec := range ManagedRecords(*art.clusterState, art.revokedIDs) {
+					if host.LiveRoles[rec.NodeID] != rec.Role {
+						rolesChanged = true
+						break
+					}
+				}
+			}
+			if rolesChanged {
+				preview.Conflicts = append(preview.Conflicts, "备份角色授权与现行成员或角色不一致，须先核对并保留最新授权")
+			}
 		}
 	}
 
@@ -1807,9 +1851,6 @@ func buildRestorableComponents(art verifiedBackupArtifacts) []RestoreComponent {
 		slices.Sort(histFiles)
 		comps = append(comps, RestoreComponent{Name: "spec_history", Category: "history", Files: histFiles, Description: fmt.Sprintf("声明式配置修订历史链（%d 个修订）", len(histFiles))})
 	}
-	if f := existing("tokens.json"); len(f) > 0 {
-		comps = append(comps, RestoreComponent{Name: "bootstrap_tokens", Category: "identity", Files: f, Description: "节点入群令牌元数据"})
-	}
 	if f := existing("substore.secret.yaml"); len(f) > 0 {
 		comps = append(comps, RestoreComponent{Name: "substore_credentials", Category: "substore", Files: f, Description: "内置 Sub-Store 后端私有凭据配置"})
 	}
@@ -1878,7 +1919,13 @@ func buildRestoreExclusions(art verifiedBackupArtifacts) []RestoreExclusion {
 			Impact: "恢复后将按默认拓扑运行，如需声明式编排须另行执行 mesh apply",
 		})
 	}
-	if !art.files["tokens.json"] {
+	if art.files["tokens.json"] {
+		exclusions = append(exclusions, RestoreExclusion{
+			Name:   "tokens_json",
+			Reason: "备份中的 tokens.json 仅供授权核对，禁止还原旧入群令牌",
+			Impact: "保留现行令牌库或初始化空库，按需重新签发入群令牌",
+		})
+	} else {
 		exclusions = append(exclusions, RestoreExclusion{
 			Name:   "tokens_json",
 			Reason: "备份未包含 tokens.json",
@@ -1956,6 +2003,7 @@ func buildRestoreRequiredSteps(preview BackupRestorePreview, art verifiedBackupA
 		steps = append(steps, "先确认或恢复宿主机单机 Xray 配置，使控制隧道 Host/Port/SNI/REALITY 密钥与 ControlUUID 与备份 ControlPlanes[0] 一致（或规划全网成员重新入群）")
 	}
 	steps = append(steps, "恢复文件前先停止控制面相关 systemd 单元（xrayctl-mesh.service、xrayctl-mesh-issuer.service、xrayctl-sync.timer）")
+	steps = append(steps, "核对最新成员角色授权，禁止覆盖现行授权或恢复旧 tokens.json，按需重新签发入群令牌")
 	steps = append(steps, "按 0700/0600 权限与 root/_xrayctl-mesh 属主边界恢复受控文件，切勿放宽私钥权限或引入符号链接")
 	if !art.hasStaticVault && (hasStaticMembers || (art.clusterSpec != nil && len(art.clusterSpec.StaticUpstreams) > 0)) {
 		steps = append(steps, "若集群启用了 staticUpstreams，恢复启动后在 offlineGrace 窗口内执行 mesh static import / bind 重新建立静态凭据库与成员绑定")

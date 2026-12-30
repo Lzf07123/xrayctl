@@ -514,10 +514,11 @@ func (d deployment) appendLocalMeshChecks(statePath string, r *diagnosis) error 
 		}
 		syncPathSt := ms.inspectUnit(meshSyncPath)
 		syncTimerSt := ms.inspectUnit(meshSyncTimer)
-		syncOK := syncPathSt.Active && syncTimerSt.Active && ms.inspectUnit(staticGuardTimer).Active
+		guard := ms.inspectUnit(staticGuardTimer)
+		syncOK := syncPathSt.Active && syncTimerSt.Active && guard.Active && guard.Enabled
 		r.check("mesh_sync", syncOK, "集群协调与静态授权到期检查", "检查 xrayctl-sync.path、xrayctl-sync.timer 和 xrayctl-static-guard.timer，升级后执行 upstream sync --apply")
 		if !syncOK {
-			meshErr = errors.Join(meshErr, errors.New("xrayctl-sync 触发器未激活"))
+			meshErr = errors.Join(meshErr, errors.New("协调触发器未激活，或静态授权检查定时器未运行或未启用开机启动"))
 		}
 	}
 	status, statusErr := mesh.LoadAgentStatus(meshDir)

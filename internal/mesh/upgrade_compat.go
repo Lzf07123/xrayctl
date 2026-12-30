@@ -953,7 +953,7 @@ func (c preflightEvalContext) checkStaticBindingsAndVault() UpgradePreflightChec
 		affected = append(affected, pendingCleanup...)
 	}
 	if c.hasStaticRules && !c.in.StaticGuardEnabled {
-		warns = append(warns, "控制机存在静态上游规则但 xrayctl-static-guard.timer 未处于激活状态")
+		warns = append(warns, "控制机存在静态上游规则，但 xrayctl-static-guard.timer 未运行或未启用开机启动")
 		if c.cpName != "" {
 			affected = append(affected, c.cpName)
 		}

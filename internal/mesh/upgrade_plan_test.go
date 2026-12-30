@@ -967,6 +967,14 @@ func TestVerifyUpgradeNode(t *testing.T) {
 	// 2. Drained node that finished upgrading -> Ready=true with Drained=true & undrain hint.
 	drainedRec := baseRec
 	drainedRec.MaintenanceDrain = true
+	plan := BuildUpgradePlan(UpgradePlanInput{
+		Records: []ClusterNodeRecord{drainedRec}, TargetVersion: "v1.12.0", TargetCoreVersion: "26.12.22",
+	})
+	if len(plan.Steps) != 1 || plan.Steps[0].Action != "current" || len(plan.Steps[0].Commands) != 2 ||
+		!strings.Contains(plan.Steps[0].Commands[0], "upgrade verify --node US01") ||
+		!strings.Contains(plan.Steps[0].Commands[1], "node undrain US01") {
+		t.Fatal("a current drained node must be verified before undrain")
+	}
 	vDrained := VerifyUpgradeNode(drainedRec, PhaseConverged, "v1.12.0", "26.12.22", false)
 	if !vDrained.Ready || !vDrained.Drained {
 		t.Fatalf("expected drained upgraded node Ready=true Drained=true, got %+v", vDrained)
