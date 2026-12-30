@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -210,6 +211,22 @@ func readEventsFromReader(r io.Reader) ([]Event, error) {
 	return events, scanner.Err()
 }
 
+// Unlike the best-effort event log, audit history must be valid in full.
+// Report only the line number, never the contents of a damaged record.
+func decodeSecurityAudit(data []byte) ([]Event, error) {
+	var events []Event
+	for line := range bytes.Lines(data) {
+		var ev Event
+		if len(line) > 256*1024 || !utf8.Valid(line) || json.Unmarshal(line, &ev) != nil ||
+			ev.Timestamp.IsZero() || strings.TrimSpace(ev.Type) == "" ||
+			(ev.Level != "info" && ev.Level != "warn" && ev.Level != "error") {
+			return nil, fmt.Errorf("安全审计日志第 %d 行无效或超限，请保留原文件并核查", len(events)+1)
+		}
+		events = append(events, ev)
+	}
+	return events, nil
+}
+
 // AppendSecurityAuditEvent appends a critical security audit event to the
 // root-only 0600 file <meshDir>/security-audit.jsonl so unprivileged
 // _xrayctl-mesh cannot truncate or forge security audit records.
@@ -239,19 +256,31 @@ func AppendSecurityAuditEvent(meshDir string, ev Event, redactSecrets ...string)
 	defer unlock()
 
 	auditPath := filepath.Join(meshDir, SecurityAuditFile)
-	var events []Event
 	data, err := ReadPrivateFileSafe(auditPath, MaxMeshStateFileSize)
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	if len(data) > 0 {
-		events, _ = readEventsFromReader(bytes.NewReader(data))
+	line, err := json.Marshal(ev)
+	if err != nil {
+		return fmt.Errorf("编码安全审计事件失败：%w", err)
 	}
-	events = append(events, ev)
-	if len(events) > MaxSecurityAuditEvents {
-		events = events[len(events)-MaxSecurityAuditEvents:]
+	if len(data) > 0 && data[len(data)-1] != '\n' {
+		data = append(data, '\n')
 	}
-	return WriteFileAtomic(auditPath, encodeEventsJSONL(events), 0600)
+	data = append(data, line...)
+	data = append(data, '\n')
+	events, err := decodeSecurityAudit(data)
+	if err != nil {
+		return err
+	}
+	// Validate before rotation and keep retained records byte-for-byte.
+	for i := MaxSecurityAuditEvents; i < len(events); i++ {
+		_, data, _ = bytes.Cut(data, []byte{'\n'})
+	}
+	if len(data) > MaxMeshStateFileSize {
+		return errors.New("安全审计日志超过大小限制，请保留原文件并核查")
+	}
+	return WriteFileAtomic(auditPath, data, 0600)
 }
 
 // ReadSecurityAuditEvents reads critical security audit events from the
@@ -269,7 +298,7 @@ func ReadSecurityAuditEvents(meshDir string, limit int) ([]Event, error) {
 	if err != nil {
 		return nil, err
 	}
-	events, err := readEventsFromReader(bytes.NewReader(data))
+	events, err := decodeSecurityAudit(data)
 	if err != nil {
 		return nil, err
 	}

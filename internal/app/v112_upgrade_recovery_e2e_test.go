@@ -325,13 +325,38 @@ subscriptions:
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, enabled := range []string{"enabled", "disabled"} {
-		ms := meshSystemd{ctl: func(...string) (string, error) {
-			return "LoadState=loaded\nActiveState=active\nUnitFileState=" + enabled, nil
+	for _, tc := range []struct {
+		unit, replace, with string
+		ready               bool
+	}{
+		{ready: true},
+		{staticGuardTimer, "enabled", "disabled", false},
+		{staticGuardTimer, "enabled", "static", false},
+		{staticGuardTimer, "enabled", "enabled-runtime", false},
+		{staticGuardTimer, "State=active", "State=inactive", false},
+		{staticGuardTimer, "State=loaded", "State=not-found", false},
+		{staticGuardTimer, "/etc/systemd/system/", "/run/systemd/system/", false},
+		{staticGuardTimer, "/etc/systemd/system/" + staticGuardTimer, "", false},
+		{staticGuardTimer, "DropInPaths=", "DropInPaths=/etc/systemd/system/override.conf", false},
+		{staticGuardService, "DropInPaths=", "DropInPaths=/etc/systemd/system/override.conf", false},
+		{staticGuardService, "/etc/systemd/system/", "/run/systemd/system/", false},
+	} {
+		ms := meshSystemd{ctl: func(args ...string) (string, error) {
+			unit := args[len(args)-1]
+			props := "LoadState=loaded\nFragmentPath=/etc/systemd/system/" + unit + "\nDropInPaths=\n"
+			if unit == staticGuardTimer {
+				props += "ActiveState=active\nUnitFileState=enabled"
+			} else {
+				props += "ActiveState=inactive\nUnitFileState=static"
+			}
+			if unit == tc.unit {
+				props = strings.Replace(props, tc.replace, tc.with, 1)
+			}
+			return props, nil
 		}}
 		in := buildUpgradePreflightInput(h.cpRT.statePath, h.cpRT.meshDir(), cliVersion, trust, view, nil, &ms)
-		if in.StaticGuardEnabled != (enabled == "enabled") {
-			t.Fatalf("active static guard timer with UnitFileState=%s misclassified", enabled)
+		if in.StaticGuardEnabled != tc.ready {
+			t.Fatalf("misclassified static guard: %+v", tc)
 		}
 	}
 
@@ -978,6 +1003,27 @@ subscriptions:
 }
 
 func TestV112CommittedMemberChangeFailures(t *testing.T) {
+	t.Run("role_rollout", func(t *testing.T) {
+		h := newV112ClusterHarness(t)
+		tw := h.joinWorker(t, "203.0.113.21", "TW", mesh.RoleExit)
+		// Without a declaration there is no push. Only the rollout summary reads the metadata.
+		dir := filepath.Join(h.cpRT.meshDir(), "subscriptions")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte("{"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := runMeshCapture(t, h.cpRT, "", "node", "set-role", "--node", "TW01", "--role", "entry")
+		if err == nil || !strings.Contains(err.Error(), "已本地提交，后续检查失败") || strings.Contains(out, "已将节点") {
+			t.Fatalf("expected a committed role change and failed rollout check, got %v", err)
+		}
+		trust, err := mesh.LoadRootTrust(h.cpRT.meshDir())
+		if err != nil || trust.MemberRoles[tw.id] != mesh.RoleEntry {
+			t.Fatal("rollout error rolled back a committed role change")
+		}
+	})
+
 	t.Run("audit", func(t *testing.T) {
 		h := newV112ClusterHarness(t)
 		worker := h.joinWorker(t, "203.0.113.21", "TW", mesh.RoleExit)
@@ -1008,11 +1054,15 @@ func TestV112CommittedMemberChangeFailures(t *testing.T) {
 		}
 	})
 
-	t.Run("subscription", func(t *testing.T) {
-		h := newV112ClusterHarness(t, "relay")
-		h.joinWorker(t, "203.0.113.21", "TW", mesh.RoleExit)
-		h.joinWorker(t, "203.0.113.22", "JP", mesh.RoleExit)
-		h.applySpec(t, `
+	for _, args := range [][]string{
+		{"node", "drain", "TW01", "--apply", "--json"},
+		{"node", "set-role", "--node", "TW01", "--role", "entry", "--json"},
+	} {
+		t.Run("subscription_"+args[1], func(t *testing.T) {
+			h := newV112ClusterHarness(t, "relay")
+			tw := h.joinWorker(t, "203.0.113.21", "TW", mesh.RoleExit)
+			h.joinWorker(t, "203.0.113.22", "JP", mesh.RoleExit)
+			h.applySpec(t, `
 apiVersion: xrayctl/v1
 kind: ClusterSpec
 subscriptions:
@@ -1023,21 +1073,64 @@ subscriptions:
         entry: {nodes: [HK01], protocol: vless}
         exit: {regions: [TW, JP], protocol: vless}
 `)
-		h.convergeAll(t)
-		h.subSrv.mu.Lock()
-		delete(h.subSrv.subs, "relay")
-		h.subSrv.mu.Unlock()
-		out, err := runMeshCapture(t, h.cpRT, "", "node", "drain", "TW01", "--apply", "--json")
-		var result struct {
-			meshOpOutcome
-			Error     string            `json:"error"`
-			SubErrors map[string]string `json:"substore_errors"`
+			h.convergeAll(t)
+			h.subSrv.mu.Lock()
+			delete(h.subSrv.subs, "relay")
+			h.subSrv.mu.Unlock()
+			out, err := runMeshCapture(t, h.cpRT, "", args...)
+			var result struct {
+				meshOpOutcome
+				Error     string            `json:"error"`
+				SubErrors map[string]string `json:"substore_errors"`
+			}
+			if err == nil || json.Unmarshal([]byte(out), &result) != nil || !result.LocalCommitted ||
+				!result.PartialFailure || result.SubscriptionSynced || result.Error == "" || result.SubErrors["relay"] == "" {
+				t.Fatalf("expected committed %s with a subscription error, got %v, %+v", args[1], err, result)
+			}
+			if args[1] == "set-role" {
+				trust, err := mesh.LoadRootTrust(h.cpRT.meshDir())
+				if err != nil || trust.MemberRoles[tw.id] != mesh.RoleEntry {
+					t.Fatal("subscription failure rolled back a committed role change")
+				}
+			}
+		})
+	}
+}
+
+func TestV112RestorePreviewPreservesDrainAuthorization(t *testing.T) {
+	h := newV112ClusterHarness(t)
+	h.joinWorker(t, "203.0.113.21", "TW", mesh.RoleExit)
+	h.convergeAll(t)
+	backup := func() string {
+		t.Helper()
+		out, err := runMeshCapture(t, h.cpRT, "", "backup", "create", "--json")
+		var b struct{ Name string }
+		if err != nil || json.Unmarshal([]byte(out), &b) != nil || b.Name == "" {
+			t.Fatalf("backup failed: %v", err)
 		}
-		if err == nil || json.Unmarshal([]byte(out), &result) != nil || !result.LocalCommitted ||
-			!result.PartialFailure || result.SubscriptionSynced || result.Error == "" || result.SubErrors["relay"] == "" {
-			t.Fatalf("expected committed drain with a subscription error, got %v, %+v", err, result)
+		return b.Name
+	}
+	check := func(name string, safe bool) {
+		t.Helper()
+		out, err := runMeshCapture(t, h.cpRT, "", "backup", "restore-preview", "--name", name, "--json")
+		var p mesh.BackupRestorePreview
+		if err != nil || json.Unmarshal([]byte(out), &p) != nil || !p.Verified || p.SafeToRestore != safe ||
+			(!safe && !strings.Contains(strings.Join(p.Conflicts, " "), "维护排空授权")) {
+			t.Fatalf("expected safe=%t, got safe=%t, conflicts=%v, err=%v", safe, p.SafeToRestore, p.Conflicts, err)
 		}
-	})
+	}
+	before := backup()
+	if _, err := runMeshCapture(t, h.cpRT, "", "node", "drain", "TW01", "--apply"); err != nil {
+		t.Fatal(err)
+	}
+	check(before, false)
+	during := backup()
+	check(during, true)
+	if _, err := runMeshCapture(t, h.cpRT, "", "node", "undrain", "TW01", "--apply"); err != nil {
+		t.Fatal(err)
+	}
+	check(during, false)
+	check(before, true)
 }
 
 func TestV112ControlPlaneBackupCreateVerifyRestorePreviewAndDestroy(t *testing.T) {

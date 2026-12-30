@@ -12,6 +12,21 @@ import (
 	"xrayctl/internal/mesh"
 )
 
+// The timer needs a persistent enablement. Its oneshot service may be idle.
+func (m meshSystemd) checkStaticGuard() error {
+	timer := m.inspectUnit(staticGuardTimer)
+	if err := m.verifyUnitSource(timer); err != nil {
+		return err
+	}
+	if err := m.verifyInstalledUnit(staticGuardService); err != nil {
+		return err
+	}
+	if !timer.Active || !timer.Enabled {
+		return fmt.Errorf("%s 未运行或未持久启用", staticGuardTimer)
+	}
+	return nil
+}
+
 // Existing v1.9 installations already have a running agent. Install the
 // watchdog on explicit sync without restarting that agent or the issuer.
 func (m meshSystemd) ensureStaticGuard() error {
@@ -38,15 +53,21 @@ func (m meshSystemd) ensureStaticGuard() error {
 		}
 		changed = true
 	}
-	st := m.inspectUnit(staticGuardTimer)
-	if !changed && st.Active && st.Enabled {
+	if !changed && m.checkStaticGuard() == nil {
 		return nil
 	}
 	if _, err := m.ctl("daemon-reload"); err != nil {
 		return err
 	}
-	_, err := m.ctl("enable", "--now", staticGuardTimer)
-	return err
+	for _, name := range []string{staticGuardTimer, staticGuardService} {
+		if err := m.verifyInstalledUnit(name); err != nil {
+			return err
+		}
+	}
+	if _, err := m.ctl("enable", "--now", staticGuardTimer); err != nil {
+		return err
+	}
+	return m.checkStaticGuard()
 }
 
 type staticSafety struct {

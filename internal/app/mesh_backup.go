@@ -613,6 +613,7 @@ func collectHostRestoreContext(statePath, meshDir string) mesh.HostRestoreContex
 				ctx.LiveSpecGen = st.SpecGen
 				ctx.LiveRevokedIDs = revoked
 				ctx.LiveRolePins = trust.MemberRoles
+				ctx.LiveDrainedNodes = trust.DrainedNodes
 				ctx.LiveRoles = make(map[string]string, len(st.Nodes))
 				for _, rec := range mesh.ManagedRecords(st, revoked) {
 					ctx.LiveRoles[rec.NodeID] = rec.Role

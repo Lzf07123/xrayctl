@@ -936,6 +936,51 @@ func TestAuditV111AUD05HeartbeatSanitizationAndHostPortConflict(t *testing.T) {
 	}
 }
 
+func TestSecurityAuditPreservesHistory(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, SecurityAuditFile)
+	const first = `{"timestamp":"2026-12-29T12:00:00Z","type":"RoleChanged","level":"info","message":"first","extra":1}` + "\n"
+	next := Event{Type: "NodeRevoked", Message: "next"}
+	for _, damaged := range []string{
+		`{"type":"damaged-record"`, "null", "{}", "", "\xff", strings.Repeat("x", 256*1024),
+	} {
+		original := first + damaged + "\n" + first
+		if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if events, err := ReadSecurityAuditEvents(dir, 1); err == nil || len(events) != 0 {
+			t.Fatal("damaged audit history returned a partial result")
+		}
+		if err := AppendSecurityAuditEvent(dir, next); err == nil || !strings.Contains(err.Error(), "第 2 行") || strings.Contains(err.Error(), "damaged-record") {
+			t.Fatalf("expected a redacted line error, got %v", err)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != original {
+			t.Fatal("damaged audit history was overwritten")
+		}
+	}
+	history := strings.Repeat(first, MaxSecurityAuditEvents)
+	if err := os.WriteFile(path, []byte(history), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := AppendSecurityAuditEvent(dir, Event{Type: "Invalid", Timestamp: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}); err == nil {
+		t.Fatal("invalid event silently dropped")
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != history {
+		t.Fatal("encoding failure rotated the audit log")
+	}
+	if err := AppendSecurityAuditEvent(dir, next); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || !strings.HasPrefix(string(got), history[len(first):]) {
+		t.Fatal("rotation changed retained records")
+	}
+	events, err := ReadSecurityAuditEvents(dir, 0)
+	if err != nil || len(events) != MaxSecurityAuditEvents || events[len(events)-1].Message != next.Message {
+		t.Fatal("incorrect audit history after rotation")
+	}
+}
+
 func TestAuditV111AUD08SecurityAuditLogThrottleAndCacheIsolation(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)

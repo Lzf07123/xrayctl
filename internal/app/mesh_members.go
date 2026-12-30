@@ -82,8 +82,11 @@ func (rt meshRuntime) cmdNodeSetRole(opts meshCLIOptions) error {
 	}
 	rollout, rolloutErr := rt.loadRolloutSummary()
 	subSynced := rolloutErr == nil && rolloutSubscriptionsSynced(rollout) && len(syncRes.SubStoreErrors) == 0
-	criticalErr := errors.Join(auditErr, fnErr, postErr)
-	partialFail := criticalErr != nil || !svcOK || !permsOK || rolloutErr != nil || len(syncRes.SubStoreErrors) > 0
+	checkErr := syncRes.syncError(rolloutErr)
+	if localCommitted && checkErr != nil {
+		checkErr = fmt.Errorf("角色变更已本地提交，后续检查失败：%w", checkErr)
+	}
+	finalErr := errors.Join(auditErr, fnErr, postErr, checkErr)
 	if opts.jsonOutput {
 		out := object{
 			"updated":              localCommitted,
@@ -95,27 +98,22 @@ func (rt meshRuntime) cmdNodeSetRole(opts meshCLIOptions) error {
 			"permissions_verified": permsOK,
 			"cluster_converged":    rolloutErr == nil && rollout.Converged,
 			"subscription_synced":  subSynced,
-			"partial_failure":      partialFail,
+			"partial_failure":      finalErr != nil,
 			"rollout":              rollout,
 		}
 		if len(syncRes.SubStoreErrors) > 0 {
 			out["substore_errors"] = syncRes.SubStoreErrors
 		}
-		if criticalErr != nil {
-			out["error"] = mesh.SanitizeMessage(criticalErr.Error())
+		if finalErr != nil {
+			out["error"] = mesh.SanitizeMessage(finalErr.Error())
 		}
-		if _, wErr := rt.stdout.Write(asJSON(out)); wErr != nil {
-			return wErr
-		}
-		return criticalErr
+		_, wErr := rt.stdout.Write(asJSON(out))
+		return errors.Join(finalErr, wErr)
 	}
-	if criticalErr != nil {
-		return criticalErr
+	if finalErr != nil {
+		return finalErr
 	}
 	_, _ = fmt.Fprintf(rt.stdout, "已将节点 %s (%s) 的角色更新为 %s，并重新编译 ClusterSpec\n", targetName, formatHostOrDash(targetHost), opts.role)
-	if len(syncRes.SubStoreErrors) > 0 {
-		_, _ = fmt.Fprintf(rt.stdout, "告警 · 角色变更已本地提交，但外部 Sub-Store 订阅同步存在部分失败\n")
-	}
 	return writeRolloutText(rt.stdout, rollout)
 }
 

@@ -191,11 +191,7 @@ func buildUpgradePreflightInput(
 		}
 	}
 
-	staticGuardEnabled := false
-	if systemd != nil && systemd.ctl != nil {
-		guard := systemd.inspectUnit(staticGuardTimer)
-		staticGuardEnabled = guard.Active && guard.Enabled
-	}
+	staticGuardEnabled := systemd != nil && systemd.checkStaticGuard() == nil
 
 	return mesh.UpgradePreflightInput{
 		Now:                    now,

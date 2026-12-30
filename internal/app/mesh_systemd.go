@@ -335,9 +335,16 @@ func (m meshSystemd) verifyManagedBinary() (string, error) {
 }
 
 func (m meshSystemd) verifyInstalledUnit(name string) error {
-	st := m.inspectUnit(name)
+	return m.verifyUnitSource(m.inspectUnit(name))
+}
+
+func (m meshSystemd) verifyUnitSource(st meshUnitState) error {
+	name := st.Name
 	if len(st.DropInPaths) > 0 {
 		return fmt.Errorf("发现未受控的 systemd 覆盖配置 %s (%s)，拒绝接管", name, strings.Join(st.DropInPaths, ", "))
+	}
+	if (name == staticGuardTimer || name == staticGuardService) && (!st.Loaded || st.FragmentPath != m.unitPath(name)) {
+		return fmt.Errorf("静态授权检查单元 %s 未从受管路径加载", name)
 	}
 	if (m.unitDir == "" || m.unitDir == "/etc/systemd/system") && st.Loaded && st.FragmentPath != "" && st.FragmentPath != m.unitPath(name) {
 		return fmt.Errorf("托管单元 %s 实际加载路径异常 (%s != %s)，拒绝接管", name, st.FragmentPath, m.unitPath(name))
@@ -365,13 +372,17 @@ func (m meshSystemd) inspectUnit(name string) meshUnitState {
 		case "LoadState":
 			st.Loaded = v == "loaded"
 		case "ActiveState":
-			st.Active = v == "active" || v == "listening"
+			st.Active = v == "active" || (name != staticGuardTimer && v == "listening")
 		case "UnitFileState":
-			st.Enabled = v == "enabled" || v == "static"
+			st.Enabled = v == "enabled" || (name != staticGuardTimer && v == "static")
 		case "FragmentPath":
 			st.FragmentPath = v
 		case "DropInPaths":
-			st.DropInPaths = unexpectedSystemdDropIns(v)
+			if name == staticGuardTimer {
+				st.DropInPaths = strings.Fields(v)
+			} else {
+				st.DropInPaths = unexpectedSystemdDropIns(v)
+			}
 		}
 	}
 	if len(st.DropInPaths) > 0 || (st.Loaded && st.FragmentPath != "" && st.FragmentPath != m.unitPath(name)) {
@@ -462,6 +473,11 @@ func (m meshSystemd) installUnits(isControlPlane bool) error {
 	for _, u := range enableUnits {
 		if _, err := m.ctl("enable", "--now", u); err != nil {
 			return fmt.Errorf("启用 %s 失败，%w", u, err)
+		}
+		if u == staticGuardTimer {
+			if err := m.checkStaticGuard(); err != nil {
+				return err
+			}
 		}
 	}
 	if isControlPlane {

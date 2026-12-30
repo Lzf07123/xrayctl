@@ -316,6 +316,46 @@ func TestAudit11SystemdDropInAndFragmentPathDetection(t *testing.T) {
 	}
 }
 
+func TestStaticGuardChecksBeforeAndAfterEnable(t *testing.T) {
+	dir := t.TempDir()
+	override, enabled, attempts := true, false, 0
+	m := meshSystemd{unitDir: dir, ctl: func(args ...string) (string, error) {
+		name := args[len(args)-1]
+		switch args[0] {
+		case "daemon-reload":
+			return "", nil
+		case "enable":
+			attempts++
+			return "", nil
+		case "show":
+			props := "LoadState=loaded\nFragmentPath=" + filepath.Join(dir, name) + "\n"
+			if name == staticGuardService {
+				if override {
+					props += "DropInPaths=/etc/systemd/system/override.conf\n"
+				}
+				return props + "ActiveState=inactive\nUnitFileState=static", nil
+			}
+			if enabled {
+				return props + "ActiveState=active\nUnitFileState=enabled", nil
+			}
+			return props + "ActiveState=active\nUnitFileState=enabled-runtime", nil
+		}
+		t.Fatalf("unexpected systemctl operation: %v", args)
+		return "", nil
+	}}
+	if err := m.ensureStaticGuard(); err == nil || attempts != 0 {
+		t.Fatal("enabled timer with an unexpected service override")
+	}
+	override = false
+	if err := m.ensureStaticGuard(); err == nil || attempts != 1 {
+		t.Fatal("accepted runtime enablement after a successful systemctl exit")
+	}
+	enabled = true
+	if err := m.ensureStaticGuard(); err != nil || attempts != 1 {
+		t.Fatalf("healthy guard should need no repair: %v", err)
+	}
+}
+
 func TestAudit12SystemdUnitHardeningAndPathTriggerLimits(t *testing.T) {
 	if !strings.Contains(meshSyncPathText, "TriggerLimitIntervalSec=10s") || !strings.Contains(meshSyncPathText, "TriggerLimitBurst=5") {
 		t.Fatalf("AUD-12 REGRESSION: xrayctl-sync.path missing trigger rate limits:\n%s", meshSyncPathText)

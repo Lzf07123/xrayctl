@@ -1452,6 +1452,7 @@ type HostRestoreContext struct {
 	LiveTokens        map[string]TokenPublicView `json:"-"`
 	LiveRoles         map[string]string          `json:"-"`
 	LiveRolePins      map[string]string          `json:"-"`
+	LiveDrainedNodes  map[string]bool            `json:"-"`
 	LiveAuthErr       error                      `json:"-"`
 	PendingFiles      []string                   `json:"pending_files,omitempty"`
 	LiveSpecGen       uint64                     `json:"live_spec_gen,omitempty"`
@@ -1651,6 +1652,9 @@ func PreviewBackupRestore(backupDir string, host HostRestoreContext, now time.Ti
 			}
 			if rolesChanged {
 				preview.Conflicts = append(preview.Conflicts, "备份角色授权与现行成员或角色不一致，须先核对并保留最新授权")
+			}
+			if !maps.Equal(host.LiveDrainedNodes, art.trust.DrainedNodes) {
+				preview.Conflicts = append(preview.Conflicts, "备份与现行维护排空授权不一致，禁止覆盖现行排空或解除排空决定")
 			}
 		}
 	}
@@ -2003,7 +2007,7 @@ func buildRestoreRequiredSteps(preview BackupRestorePreview, art verifiedBackupA
 		steps = append(steps, "先确认或恢复宿主机单机 Xray 配置，使控制隧道 Host/Port/SNI/REALITY 密钥与 ControlUUID 与备份 ControlPlanes[0] 一致（或规划全网成员重新入群）")
 	}
 	steps = append(steps, "恢复文件前先停止控制面相关 systemd 单元（xrayctl-mesh.service、xrayctl-mesh-issuer.service、xrayctl-sync.timer）")
-	steps = append(steps, "核对最新成员角色授权，禁止覆盖现行授权或恢复旧 tokens.json，按需重新签发入群令牌")
+	steps = append(steps, "核对并保留最新成员角色与维护排空授权，确保根信任和成员状态一致，禁止恢复旧 tokens.json，按需重新签发入群令牌")
 	steps = append(steps, "按 0700/0600 权限与 root/_xrayctl-mesh 属主边界恢复受控文件，切勿放宽私钥权限或引入符号链接")
 	if !art.hasStaticVault && (hasStaticMembers || (art.clusterSpec != nil && len(art.clusterSpec.StaticUpstreams) > 0)) {
 		steps = append(steps, "若集群启用了 staticUpstreams，恢复启动后在 offlineGrace 窗口内执行 mesh static import / bind 重新建立静态凭据库与成员绑定")
