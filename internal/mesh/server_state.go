@@ -71,6 +71,13 @@ func (s *ControlPlaneServer) syncDiskChangesLocked(force bool) error {
 			return errors.New("集群状态损坏、归属已变化或代数回退")
 		}
 		for id, rec := range st.Nodes {
+			if rec.MaintenanceDrain {
+				rec.MaintenanceDrainReason = SanitizeMessage(rec.MaintenanceDrainReason)
+			} else {
+				rec.MaintenanceDrainedAt = time.Time{}
+				rec.MaintenanceDrainReason = ""
+			}
+			st.Nodes[id] = rec
 			if prev, ok := s.state.Nodes[id]; ok && rec.LeaseState != LeaseRemoved && rec.LeaseState != LeaseDraining {
 				if err := rec.DesiredSpec.CheckGeneration(prev.DesiredSpec.DesiredGen, prev.DesiredSpec.DesiredHash); err != nil {
 					return err
@@ -151,9 +158,16 @@ func (s *ControlPlaneServer) UpdateControlPlaneSelfStatus(selfNodeID string, sta
 		rec.StateGen++
 	}
 	prevRegion, prevTags := rec.Region, slices.Clone(rec.Tags)
+	// Preserve reversible maintenance drain metadata across control-plane self-status refreshes.
+	maintenanceDrain := rec.MaintenanceDrain
+	maintenanceDrainedAt := rec.MaintenanceDrainedAt
+	maintenanceDrainReason := rec.MaintenanceDrainReason
 	rec.Status = status
 	rec.LastHeartbeat = s.now()
 	rec.LeaseState = LeaseReady
+	rec.MaintenanceDrain = maintenanceDrain
+	rec.MaintenanceDrainedAt = maintenanceDrainedAt
+	rec.MaintenanceDrainReason = maintenanceDrainReason
 	if status.Region != "" {
 		if norm := NormalizeRegion(status.Region); norm != "" {
 			rec.Region = norm

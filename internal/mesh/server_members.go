@@ -64,6 +64,9 @@ func (s *ControlPlaneServer) SetNodeRole(nodeName, newRole string) error {
 		rec.Status.ExitEndpoints = nil
 		rec.Status.ExitEndpointsProof = nil
 		rec.Status.PublishedRoutes = nil
+		rec.MaintenanceDrain = false
+		rec.MaintenanceDrainedAt = time.Time{}
+		rec.MaintenanceDrainReason = ""
 	}
 	rec.StateGen++
 	s.state.Nodes[targetID] = rec
@@ -136,6 +139,13 @@ func (s *ControlPlaneServer) saveRoleChangeLocked(rec ClusterNodeRecord) error {
 			return errors.New("控制机身份不匹配")
 		}
 		next.AcceptedGen, next.AcceptedHash = rec.DesiredSpec.DesiredGen, rec.DesiredSpec.DesiredHash
+		if rec.Role == RoleNone && len(old.DrainedNodes) > 0 && old.DrainedNodes[rec.NodeID] {
+			next.DrainedNodes = maps.Clone(old.DrainedNodes)
+			delete(next.DrainedNodes, rec.NodeID)
+			if len(next.DrainedNodes) == 0 {
+				next.DrainedNodes = nil
+			}
+		}
 	} else {
 		next.MemberRoles = maps.Clone(old.MemberRoles)
 		if next.MemberRoles == nil {
@@ -150,6 +160,190 @@ func (s *ControlPlaneServer) saveRoleChangeLocked(rec ClusterNodeRecord) error {
 		return errors.Join(err, SaveRootTrust(s.MeshDir, old))
 	}
 	return nil
+}
+
+// SetNodeMaintenanceDrain toggles a node's reversible maintenance drain flag
+// without revoking identity or triggering permanent LeaseDraining/LeaseRemoved.
+func (s *ControlPlaneServer) SetNodeMaintenanceDrain(nodeName string, drain bool, reason string) (ClusterNodeRecord, error) {
+	if s.remoteSigner != nil {
+		return ClusterNodeRecord{}, errors.New("仅控制机管理进程支持修改节点维护排空状态")
+	}
+	nodeName = strings.TrimSpace(nodeName)
+	unlock, err := s.lockStateFile()
+	if err != nil {
+		return ClusterNodeRecord{}, err
+	}
+	defer unlock()
+	s.mu.Lock()
+	if err := s.syncDiskChangesLocked(false); err != nil {
+		s.mu.Unlock()
+		return ClusterNodeRecord{}, err
+	}
+	var targetID string
+	for id, rec := range s.state.Nodes {
+		if strings.EqualFold(rec.NodeName, nodeName) || id == nodeName {
+			targetID = id
+			break
+		}
+	}
+	if targetID == "" {
+		s.mu.Unlock()
+		return ClusterNodeRecord{}, fmt.Errorf("未找到集群节点 %q", SanitizeMessage(nodeName))
+	}
+	rec := s.state.Nodes[targetID]
+	if _, deleted := s.state.DeletedNodeIDs[targetID]; deleted ||
+		(rec.LeaseState != LeaseReady && rec.LeaseState != LeaseSuspect && rec.LeaseState != LeaseOffline) {
+		s.mu.Unlock()
+		return ClusterNodeRecord{}, errors.New("只能对在管节点执行维护排空操作")
+	}
+	if rec.Role == RoleNone {
+		s.mu.Unlock()
+		return ClusterNodeRecord{}, errors.New("纯控制机（role=none）无数据面线路需要排空")
+	}
+	if rec.MaintenanceDrain == drain {
+		s.mu.Unlock()
+		return rec, nil
+	}
+	if s.state.SpecGen == ^uint64(0) {
+		s.mu.Unlock()
+		return ClusterNodeRecord{}, errors.New("集群代数已到上限")
+	}
+
+	prevState, prevCompiled := s.cloneStateLocked(), s.compiled
+	now := s.now()
+	cleanReason := SanitizeMessage(reason)
+	rec.MaintenanceDrain = drain
+	if drain {
+		rec.MaintenanceDrainedAt = now
+		rec.MaintenanceDrainReason = cleanReason
+	} else {
+		rec.MaintenanceDrainedAt = time.Time{}
+		rec.MaintenanceDrainReason = ""
+	}
+	rec.StateGen++
+	s.state.Nodes[targetID] = rec
+	s.state.SpecGen++
+	if s.spec != nil {
+		if rec.LeaseState == LeaseOffline {
+			if err := s.ensureDefaultNodeSpecLocked(targetID); err != nil {
+				s.state, s.compiled = prevState, prevCompiled
+				s.mu.Unlock()
+				return ClusterNodeRecord{}, err
+			}
+		}
+		compiled, cErr := s.compileLocked()
+		if cErr != nil {
+			s.state, s.compiled = prevState, prevCompiled
+			s.mu.Unlock()
+			return ClusterNodeRecord{}, fmt.Errorf("维护排空状态变更后重新编译 ClusterSpec 失败，%w", cErr)
+		}
+		s.compiled = compiled
+	} else {
+		if err := s.ensureDefaultNodeSpecLocked(targetID); err != nil {
+			s.state, s.compiled = prevState, prevCompiled
+			s.mu.Unlock()
+			return ClusterNodeRecord{}, err
+		}
+	}
+	s.state.UpdatedAt = now
+	updated := s.state.Nodes[targetID]
+	if err := s.saveDrainChangeLocked(updated); err != nil {
+		s.state, s.compiled = prevState, prevCompiled
+		s.mu.Unlock()
+		return ClusterNodeRecord{}, err
+	}
+	stateCopy := s.cloneStateLocked()
+	compiledCopy := s.compiled
+	cb := s.OnStateChanged
+	s.mu.Unlock()
+
+	evType := "NodeMaintenanceUndrained"
+	msg := fmt.Sprintf("节点 %s (ip=%s) 已退出维护排空状态并恢复路由编排", updated.NodeName, updated.Status.Host)
+	evReason := ""
+	if drain {
+		evType = "NodeMaintenanceDrained"
+		evReason = updated.MaintenanceDrainReason
+		msg = fmt.Sprintf("节点 %s (ip=%s) 已进入维护排空状态（保留身份与证书，可逆恢复）", updated.NodeName, updated.Status.Host)
+		if evReason != "" {
+			msg += " · 原因: " + evReason
+		}
+	}
+	drainEv := Event{
+		Timestamp: now, Level: "info", Type: evType,
+		NodeID: updated.NodeID, NodeName: updated.NodeName, Reason: evReason,
+		Message: msg,
+	}
+	if s.Events != nil {
+		_ = s.Events.Append(drainEv)
+	}
+	if s.remoteSigner == nil && s.MeshDir != "" {
+		_ = AppendSecurityAuditEvent(s.MeshDir, drainEv)
+	}
+	if cb != nil {
+		cb(stateCopy, compiledCopy)
+	}
+	return updated, nil
+}
+
+// Persist RootTrust.DrainedNodes outside _xrayctl-mesh's write boundary before
+// updating cluster_state.json, rolling back RootTrust if saving state fails.
+func (s *ControlPlaneServer) saveDrainChangeLocked(rec ClusterNodeRecord) error {
+	old, err := LoadRootTrust(s.MeshDir)
+	if err != nil {
+		return err
+	}
+	next := old
+	next.DrainedNodes = maps.Clone(old.DrainedNodes)
+	if rec.MaintenanceDrain {
+		if next.DrainedNodes == nil {
+			next.DrainedNodes = make(map[string]bool)
+		}
+		next.DrainedNodes[rec.NodeID] = true
+	} else {
+		delete(next.DrainedNodes, rec.NodeID)
+		if len(next.DrainedNodes) == 0 {
+			next.DrainedNodes = nil
+		}
+	}
+	if err := SaveRootTrust(s.MeshDir, next); err != nil {
+		return err
+	}
+	if err := s.saveStateLockedNoFlock(); err != nil {
+		return errors.Join(err, SaveRootTrust(s.MeshDir, old))
+	}
+	return nil
+}
+
+func (s *ControlPlaneServer) clearDrainedTrustLocked(nodeIDs ...string) error {
+	if s.remoteSigner != nil || s.MeshDir == "" || len(nodeIDs) == 0 {
+		return nil
+	}
+	old, err := LoadRootTrust(s.MeshDir)
+	if err != nil {
+		if errors.Is(err, ErrRootTrustMissing) {
+			return nil
+		}
+		return err
+	}
+	if len(old.DrainedNodes) == 0 {
+		return nil
+	}
+	changed := false
+	next := old
+	next.DrainedNodes = maps.Clone(old.DrainedNodes)
+	for _, id := range nodeIDs {
+		if next.DrainedNodes[id] {
+			delete(next.DrainedNodes, id)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	if len(next.DrainedNodes) == 0 {
+		next.DrainedNodes = nil
+	}
+	return SaveRootTrust(s.MeshDir, next)
 }
 
 // RevokeNode adds a node to revoked.json, marks it Removed, and recompiles immediately.
@@ -191,6 +385,9 @@ func (s *ControlPlaneServer) RevokeNode(nodeName, reason string) (ClusterNodeRec
 	}
 	target.LeaseState = LeaseRemoved
 	target.OfflineSince = now
+	target.MaintenanceDrain = false
+	target.MaintenanceDrainedAt = time.Time{}
+	target.MaintenanceDrainReason = ""
 	target.Status.ExitEndpoints = nil
 	target.Status.ExitEndpointsProof = nil
 	target.Status.PublishedRoutes = nil
@@ -216,7 +413,8 @@ func (s *ControlPlaneServer) RevokeNode(nodeName, reason string) (ClusterNodeRec
 		}
 	}
 	s.state.UpdatedAt = now
-	err = s.saveStateLockedNoFlock()
+	trustErr := s.clearDrainedTrustLocked(target.NodeID)
+	err = errors.Join(s.saveStateLockedNoFlock(), trustErr)
 	stateCopy := s.cloneStateLocked()
 	compiledCopy := s.compiled
 	cb := s.OnStateChanged
@@ -312,7 +510,8 @@ func (s *ControlPlaneServer) KickNode(nodeName, reason string) (ClusterNodeRecor
 		}
 	}
 	s.state.UpdatedAt = now
-	err = s.saveStateLockedNoFlock()
+	trustErr := s.clearDrainedTrustLocked(target.NodeID)
+	err = errors.Join(s.saveStateLockedNoFlock(), trustErr)
 	stateCopy := s.cloneStateLocked()
 	compiledCopy := s.compiled
 	cb := s.OnStateChanged
@@ -359,12 +558,14 @@ func (s *ControlPlaneServer) PruneRemovedNodes() ([]ClusterNodeRecord, error) {
 		s.state.DeletedNodeIDs = map[string]time.Time{}
 	}
 	var pruned []ClusterNodeRecord
+	var prunedIDs []string
 	for id, rec := range s.state.Nodes {
 		if rec.IsControlPlane {
 			continue
 		}
 		if rec.LeaseState == LeaseRemoved || rec.LeaseState == LeaseOffline {
 			pruned = append(pruned, rec)
+			prunedIDs = append(prunedIDs, id)
 			s.state.UsedNames[rec.NodeName] = true
 			s.state.DeletedNodeIDs[id] = now
 			delete(s.state.Nodes, id)
@@ -389,7 +590,8 @@ func (s *ControlPlaneServer) PruneRemovedNodes() ([]ClusterNodeRecord, error) {
 		}
 	}
 	s.state.UpdatedAt = now
-	err = s.saveStateLockedNoFlock()
+	trustErr := s.clearDrainedTrustLocked(prunedIDs...)
+	err = errors.Join(s.saveStateLockedNoFlock(), trustErr)
 	stateCopy := s.cloneStateLocked()
 	compiledCopy := s.compiled
 	cb := s.OnStateChanged

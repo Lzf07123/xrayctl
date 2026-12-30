@@ -25,6 +25,9 @@ const meshHelp = `xrayctl mesh · 集群自动发现、协议编排与声明式�
   mesh join [--token-stdin | --file 文件] [--role 角色] [--name 编号] [--dry-run] [--json]
   mesh leave [--apply] [--force] [--json]
   mesh backup list [--json]
+  mesh backup create [--include-static-secrets] [--json]
+  mesh backup verify --name 备份目录名 [--json]
+  mesh backup restore-preview --name 备份目录名 [--json]
   mesh backup destroy --name 备份目录名 [--apply] [--json]
   mesh static import --ref 版本标识 --file 私有链接文件 [--json]
   mesh static key [--json]
@@ -41,11 +44,16 @@ const meshHelp = `xrayctl mesh · 集群自动发现、协议编排与声明式�
   mesh routes [--issues | --unhealthy] [--node 编号] [--exit 目标] [--protocol 协议] [--source 来源] [--subscription 订阅名] [--json]
   mesh explain (--subscription 订阅名 | --route 线路ID) [--json]
   mesh versions [--json]                       全网 CLI、运行中 Agent 与已部署核心版本分布
+  mesh upgrade preflight [--target-version vX.Y.Z] [--json]  预检混合版本兼容性与单向迁移风险
+  mesh upgrade plan [--target-version vX.Y.Z] [--node 编号] [--json]  生成逐台升级波次计划与排空影响
+  mesh upgrade verify [--node 编号] [--target-version vX.Y.Z] [--allow-core-skew] [--wait] [--timeout 2m] [--json]  单步核验升级后收敛与版本对齐
   mesh alerts [--json]                         列出当前故障，有告警时返回非零
   mesh metrics [--listen 127.0.0.1:9108]       输出 Prometheus 指标，可选回环 /metrics
   mesh nodes [--json]
   mesh node describe <节点编号> [--impact] [--json]
   mesh node set-role --node 节点编号 --role 角色 [--json]
+  mesh node drain <节点编号> [--reason 原因] [--apply] [--wait] [--timeout 2m] [--json]
+  mesh node undrain <节点编号> [--apply] [--wait] [--timeout 2m] [--json]
   mesh node kick <节点编号> [--apply] [--json]
   mesh node prune [--apply] [--json]
   mesh kick <节点编号> [--apply] [--json]
@@ -91,46 +99,50 @@ func defaultMeshRuntime(d deployment, statePath string) meshRuntime {
 }
 
 type meshCLIOptions struct {
-	role               string
-	name               string
-	controlHost        string
-	ttl                string
-	uses               int
-	printJoinCommand   bool
-	showSecret         bool
-	out                string
-	file               string
-	nodesFile          string
-	from, to, revision uint64
-	tokenStdin         bool
-	id                 string
-	node               string
-	sub                string
-	level              string
-	since              string
-	timeout            string
-	dryRun             bool
-	apply              bool
-	force              bool
-	wait               bool
-	effective          bool
-	secret             bool
-	jsonOutput         bool
-	freezeProto        bool
-	unfreezeProto      bool
-	enableRouteProbe   bool
-	disableRouteProbe  bool
-	issues             bool
-	unhealthy          bool
-	impact             bool
-	check              bool
-	exit               string
-	protocol           string
-	source             string
-	route              string
-	socket             string
-	idleTimeout        string
-	listen             string
+	role                 string
+	name                 string
+	controlHost          string
+	ttl                  string
+	uses                 int
+	printJoinCommand     bool
+	showSecret           bool
+	out                  string
+	file                 string
+	nodesFile            string
+	from, to, revision   uint64
+	tokenStdin           bool
+	id                   string
+	node                 string
+	sub                  string
+	level                string
+	since                string
+	timeout              string
+	dryRun               bool
+	apply                bool
+	force                bool
+	wait                 bool
+	effective            bool
+	secret               bool
+	jsonOutput           bool
+	freezeProto          bool
+	unfreezeProto        bool
+	enableRouteProbe     bool
+	disableRouteProbe    bool
+	issues               bool
+	unhealthy            bool
+	impact               bool
+	check                bool
+	exit                 string
+	protocol             string
+	source               string
+	route                string
+	socket               string
+	idleTimeout          string
+	listen               string
+	targetVersion        string
+	allowCoreSkew        bool
+	includeStaticSecrets bool
+	reason               string
 }
 
 func buildMeshFlagSet(subAction string, opts *meshCLIOptions) (*flag.FlagSet, bool) {
@@ -197,9 +209,14 @@ func buildMeshFlagSet(subAction string, opts *meshCLIOptions) (*flag.FlagSet, bo
 		fs.StringVar(&opts.name, "name", "", "显式请求集群识别编号（如 TW01）")
 		fs.BoolVar(&opts.dryRun, "dry-run", false, "仅预览加入参数，不连接控制机或写入文件")
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出结果")
-	case "backup list", "backup destroy":
-		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出清单")
-		if subAction == "backup destroy" {
+	case "backup list", "backup destroy", "backup create", "backup verify", "backup restore-preview":
+		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出结果")
+		switch subAction {
+		case "backup create":
+			fs.BoolVar(&opts.includeStaticSecrets, "include-static-secrets", false, "显式纳入加密静态凭据库 (static-vault.json 与密钥，仅 root 0600)")
+		case "backup verify", "backup restore-preview":
+			fs.StringVar(&opts.name, "name", "", "单个受控备份目录名")
+		case "backup destroy":
 			fs.StringVar(&opts.name, "name", "", "单个受控备份目录名")
 			fs.BoolVar(&opts.apply, "apply", false, "确认不再需要恢复，删除受控备份")
 		}
@@ -252,6 +269,20 @@ func buildMeshFlagSet(subAction string, opts *meshCLIOptions) (*flag.FlagSet, bo
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出解释详情")
 	case "versions", "alerts":
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出集群观测结果")
+	case "upgrade preflight":
+		fs.StringVar(&opts.targetVersion, "target-version", "", "目标 CLI 版本（如 v1.12.0，默认当前控制机版本）")
+		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出兼容性预检报告")
+	case "upgrade plan":
+		fs.StringVar(&opts.targetVersion, "target-version", "", "目标 CLI 版本（如 v1.12.0，默认当前控制机版本）")
+		fs.StringVar(&opts.node, "node", "", "仅规划指定节点编号")
+		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出逐台升级计划")
+	case "upgrade verify":
+		fs.StringVar(&opts.node, "node", "", "目标集群节点编号（省略时核验全网在管节点）")
+		fs.StringVar(&opts.targetVersion, "target-version", "", "目标 CLI 版本（如 v1.12.0，默认当前控制机版本）")
+		fs.BoolVar(&opts.allowCoreSkew, "allow-core-skew", false, "允许已部署 Xray 核心版本暂不等于控制机内置核心版本")
+		fs.BoolVar(&opts.wait, "wait", false, "轮询等待节点完成重启与配置收敛")
+		fs.StringVar(&opts.timeout, "timeout", "2m", "配合 --wait 使用的核验超时时间")
+		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出核验结果")
 	case "metrics":
 		fs.StringVar(&opts.listen, "listen", "", "可选回环地址和端口（如 127.0.0.1:9108），默认仅输出一次")
 	case "nodes":
@@ -263,6 +294,15 @@ func buildMeshFlagSet(subAction string, opts *meshCLIOptions) (*flag.FlagSet, bo
 	case "node set-role":
 		fs.StringVar(&opts.node, "node", "", "目标集群节点编号")
 		fs.StringVar(&opts.role, "role", "", "新角色: entry|exit|relay|none")
+		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出结果")
+	case "node drain", "node undrain":
+		fs.StringVar(&opts.node, "node", "", "目标集群节点编号（也可作为位置参数传入）")
+		if subAction == "node drain" {
+			fs.StringVar(&opts.reason, "reason", "", "可选维护排空原因（脱敏记录至审计事件）")
+		}
+		fs.BoolVar(&opts.apply, "apply", false, "提交可逆维护排空变更，默认仅预览影响")
+		fs.BoolVar(&opts.wait, "wait", false, "配合 --apply 阻塞等待全网收敛")
+		fs.StringVar(&opts.timeout, "timeout", "2m", "配合 --wait 使用的收敛超时时间")
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出结果")
 	case "node kick", "kick":
 		fs.StringVar(&opts.node, "node", "", "要踢出的集群节点编号（也可作为位置参数传入）")
@@ -347,7 +387,7 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 
 	// Resolve 1-level or 2-level mesh subcommand.
 	twoLevelParents := map[string]bool{
-		"token": true, "spec": true, "rollout": true, "node": true, "policy": true, "sub": true, "static": true, "backup": true,
+		"token": true, "spec": true, "rollout": true, "node": true, "policy": true, "sub": true, "static": true, "backup": true, "upgrade": true,
 	}
 	subAction := args[0]
 	flagArgs := args[1:]
@@ -368,8 +408,9 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 	if !ok {
 		return errors.New(meshHelp)
 	}
-	// Allow positional NODE_NAME before flags in `mesh node describe|kick NODE_NAME ...`.
-	if (subAction == "node describe" || subAction == "node kick" || subAction == "kick") && len(flagArgs) > 0 && !strings.HasPrefix(flagArgs[0], "-") {
+	// Allow positional NODE_NAME before flags in `mesh node describe|kick|drain|undrain NODE_NAME ...`.
+	positionalNodeCmd := subAction == "node describe" || subAction == "node kick" || subAction == "kick" || subAction == "node drain" || subAction == "node undrain"
+	if positionalNodeCmd && len(flagArgs) > 0 && !strings.HasPrefix(flagArgs[0], "-") {
 		opts.node = flagArgs[0]
 		flagArgs = flagArgs[1:]
 	}
@@ -379,7 +420,7 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 		}
 		return err
 	}
-	if (subAction == "node describe" || subAction == "node kick" || subAction == "kick") && opts.node == "" && fs.NArg() == 1 {
+	if positionalNodeCmd && opts.node == "" && fs.NArg() == 1 {
 		opts.node = fs.Arg(0)
 	} else if fs.NArg() != 0 {
 		return errors.New("参数无效，请使用子命令 --help 查看说明")
@@ -407,6 +448,29 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 		if opts.wait && opts.dryRun {
 			return errors.New("预览不能使用 --wait")
 		}
+		var explicitTimeout bool
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "timeout" {
+				explicitTimeout = true
+			}
+		})
+		if d, err := time.ParseDuration(opts.timeout); err != nil || d <= 0 || (explicitTimeout && !opts.wait) {
+			return errors.New("--timeout 仅可与 --wait 一起使用，须为正时长")
+		}
+	case "node drain", "node undrain":
+		if opts.wait && !opts.apply {
+			return errors.New("预览不能使用 --wait")
+		}
+		var explicitTimeout bool
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "timeout" {
+				explicitTimeout = true
+			}
+		})
+		if d, err := time.ParseDuration(opts.timeout); err != nil || d <= 0 || (explicitTimeout && !opts.wait) {
+			return errors.New("--timeout 仅可与 --wait 一起使用，须为正时长")
+		}
+	case "upgrade verify":
 		var explicitTimeout bool
 		fs.Visit(func(f *flag.Flag) {
 			if f.Name == "timeout" {
@@ -462,7 +526,7 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 		}
 	}
 
-	if subAction == "token create" || subAction == "node set-role" || (opts.apply && slices.Contains([]string{"node kick", "kick", "node prune", "revoke", "sub sync", "leave", "rotate-exit", "sub clear", "sub retire"}, subAction)) || subAction == "sub set" {
+	if subAction == "token create" || subAction == "node set-role" || (opts.apply && slices.Contains([]string{"node kick", "kick", "node prune", "node drain", "node undrain", "revoke", "sub sync", "leave", "rotate-exit", "sub clear", "sub retire"}, subAction)) || subAction == "sub set" {
 		unlock, err := rt.lockControlMutation()
 		if err != nil {
 			return err
@@ -470,7 +534,7 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 		defer unlock()
 	}
 	switch subAction {
-	case "backup list", "backup destroy":
+	case "backup list", "backup destroy", "backup create", "backup verify", "backup restore-preview":
 		return rt.cmdBackup(subAction, opts)
 	case "static import", "static bind", "static key", "static retire":
 		return rt.cmdStatic(subAction, opts)
@@ -500,12 +564,22 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 		return rt.cmdExplain(opts)
 	case "versions", "alerts", "metrics":
 		return rt.runObserver(subAction, opts)
+	case "upgrade preflight":
+		return rt.runUpgradePreflight(opts.targetVersion, opts.jsonOutput)
+	case "upgrade plan":
+		return rt.runUpgradePlan(opts.targetVersion, opts.node, opts.jsonOutput)
+	case "upgrade verify":
+		return rt.runUpgradeVerify(opts.node, opts.targetVersion, opts.allowCoreSkew, opts.wait, opts.timeout, opts.jsonOutput)
 	case "nodes":
 		return rt.cmdNodes(opts)
 	case "node describe":
 		return rt.cmdNodeDescribe(opts)
 	case "node set-role":
 		return rt.cmdNodeSetRole(opts)
+	case "node drain":
+		return rt.runNodeDrain(opts.node, opts.reason, true, opts.apply, opts.wait, opts.timeout, opts.jsonOutput)
+	case "node undrain":
+		return rt.runNodeDrain(opts.node, "", false, opts.apply, opts.wait, opts.timeout, opts.jsonOutput)
 	case "node kick", "kick":
 		return rt.cmdNodeKick(opts)
 	case "node prune":

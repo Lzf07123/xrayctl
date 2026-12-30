@@ -37,6 +37,7 @@
 | `version [--json]` | 显示 CLI 版本、内置核心版本、构建编号和 Git 提交 |
 | `dashboard [--once] [--interval 3s]` | [查看集群看板](#集群观测)，按 Enter 查看节点详情 |
 | `mesh versions [--json]` / `mesh alerts [--json]` / `mesh metrics [--listen 127.0.0.1:9108]` | [查询版本分布、故障告警和 Prometheus 指标](#集群观测) |
+| `mesh upgrade preflight \| plan \| verify` / `mesh node drain \| undrain` / `mesh backup list \| create \| verify \| restore-preview \| destroy` | [混合版本升级预检、逐台波次计划与核验、可逆维护排空，以及控制机灾备创建、校验与恢复预览](#集群观测) |
 
 **`recover`、`prune`、`upstream prune` 和 `uninstall` 默认预览，添加 `--apply` 才执行。** `up`、`rollback`、`select`、上游增删改清和修改标签需要加 `--dry-run` 才仅预览。
 
@@ -429,6 +430,19 @@ sudo /usr/local/bin/xrayctl uninstall --purge --apply
 | `xrayctl mesh sub sync [--subscription <名称>] --apply --force` | 管理员确认非空缩减可接受或需覆盖远端漂移时，人工绕过 `publishGuard` 强制推送（`emptyGuard` 的 0 条保护仍保持独立生效） |
 
 发布保护遵循**撤权优先**原则：当节点临时离线、未收敛或确认故障导致可用线路跌破阈值时，`action: hold` 会保留远端上次已确认内容并将本地状态标记为 `Held`（本地快照仍正常更新）；一旦远端已推送内容中仍包含已吊销/踢出节点、角色降级节点、已撤权或轮换的集群静态上游，或被 `cluster.yaml` 移除授权的线路，系统会强制绕过暂缓立即推送并写入 `SubStoreGuardBypassedForRevocation` 审计事件与 `subscription_guard_bypassed` 告警。推送前 `Inspect` 若发现远端内容已偏离本地上次推送记录，也会自动记录 `SubStoreRemoteDriftDetected` 事件。
+
+**集群升级与控制机灾备核验（v1.12）**：
+
+| 命令 | 用途 |
+| --- | --- |
+| `xrayctl mesh upgrade preflight [--target-version vX.Y.Z] [--json]` | 只读预检混合版本兼容性、未决事务（`.pending`、`static-purge.pending`）、`control.keys.json` 就绪状态、`ExitEndpointsProof` 抗降级风险、明文 `static-vault.json` 与 `static.key` 绑定、Xray-core 版本差异、旧版 `subscriptions/meta.json` 与控制面 `offlineGrace` 窗口；存在阻断项时返回非零退出码。`doctor --cluster` 同步包含非破坏性的 `upgrade_compatibility` 巡检项（仅在真实阻断项或活跃节点 Agent 与 CLI 不一致时失败） |
+| `xrayctl mesh upgrade plan [--target-version vX.Y.Z] [--node 编号] [--json]` | 只读生成按波次排序的严格逐台升级清单（`control_plane` → `exit` → `relay` → `entry`，同波次按影响半径与节点编号排序），模拟各节点排空对依赖入口、`blocked` 风险、受影响订阅及 `publishGuard` 的影响，并给出含显式 `plan` / `up --upgrade-core` 在内的建议命令 |
+| `xrayctl mesh upgrade verify [--node 编号] [--target-version vX.Y.Z] [--allow-core-skew] [--wait] [--timeout 2m] [--json]` | 单步核验指定节点（省略 `--node` 时核验全网）的租约（`Ready`）、CLI 与运行中 Agent 版本对齐、已部署核心版本一致（暂不升级核心可附加 `--allow-core-skew`）、配置收敛（`Converged`）与无目标回执告警；配合 `--wait` 按 500ms 轮询直至就绪或超时 |
+| `xrayctl mesh node drain <节点编号> [--reason 原因] [--apply] [--wait] [--timeout 2m] [--json]` / `xrayctl mesh node undrain <节点编号> [--apply] [--wait] [--timeout 2m] [--json]` | 默认仅预览排空或恢复影响，加 `--apply` 提交可逆维护排空（权威授权写入控制机 `root_trust.json`，纯控制机 `role=none` 跳过）；节点升级核验后执行 `undrain --apply` 恢复流量 |
+| `xrayctl mesh backup create [--include-static-secrets] [--json]` / `verify --name <备份目录名> [--json]` / `restore-preview --name <备份目录名> [--json]` / `list [--json]` / `destroy --name <备份目录名> [--apply] [--json]` | 在控制机创建 `0700`/`0600` 受控灾备快照（`mesh-cp-backup-*`），离线校验文件权限、SHA-256 摘要、CA/控制面/节点证书链、CRL 一致性与 `spec-history/` 哈希链，只读预览宿主机恢复范围与冲突，或按需预览并删除受控备份（`destroy` 加 `--apply` 执行） |
+
+- **可逆维护排空与撤权的边界**：`mesh node drain` 用于升级与维护窗口，与 `mesh leave`、`mesh node kick` 及 `mesh revoke` 严格区分——排空期间节点保留身份、mTLS 证书、正常心跳续约及原直出策略（不会因无可用上游而误翻开直出），仅从其他入口的集群上游与订阅路由中摘除；`publishGuard` 不会将维护排空视为安全撤权，若排空导致启用了 `publishGuard` 的订阅可用线路跌破阈值，`action: hold` 会正常暂缓远端推送以保护客户端不断流。
+- **受控备份隔离与 CRL 防回滚**：`mesh backup create` 拒绝在存在 `.pending` 未决事务时创建，并**默认排除** `static-vault.json`、`static-vault.key`、`static.key` 等静态凭据，仅在显式传入 `--include-static-secrets` 并完成解密自检后才以 root-only `0600` 纳入（若 `cluster.yaml` 引用了 `mesh/` 之外的外部 `credentialsFile`，会提示单独归档）。`mesh backup restore-preview` 须先通过完整 `backup verify`，并核对宿主机状态、Control-over-REALITY 入口参数以及**同集群 CRL 防回滚**（若宿主机现行 `revoked.json` 包含备份之后新增的吊销节点，将标记冲突并阻止误覆盖复活已吊销成员）；当前仅提供只读恢复预览，自动执行恢复留待后续版本评估。
 
 `mesh versions --json` 按 CLI、运行中的 Agent 及已部署的核心版本分组。成员的 CLI 信息来自最近一次协调，`agent` 来自常驻进程心跳，两者分别列出版本、构建编号和 Git 提交。离线节点单独标记，旧 Agent 未上报的字段显示 `unknown`。出现 `agent_version_mismatch` 时，在对应节点运行 `mesh status` 核对进程，升级后重启 `xrayctl-mesh.service`。本机 `version --json` 的 `core_version` 是内置核心版本，本地开发构建编号为 `dev`。
 

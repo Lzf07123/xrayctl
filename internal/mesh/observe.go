@@ -606,6 +606,7 @@ type RolloutNodeRow struct {
 	Region             string          `json:"region,omitempty"`
 	Role               string          `json:"role"`
 	LeaseState         LeaseState      `json:"lease_state"`
+	Drained            bool            `json:"drained,omitempty"`
 	Protocols          []string        `json:"protocols"`
 	DesiredGen         uint64          `json:"desired_gen"`
 	SeenGen            uint64          `json:"seen_gen"`
@@ -753,6 +754,7 @@ func BuildRolloutSummaryWithOptions(compiled CompiledCluster, records []ClusterN
 			Region:             rec.Region,
 			Role:               rec.Role,
 			LeaseState:         rec.LeaseState,
+			Drained:            rec.MaintenanceDrain,
 			Protocols:          protos,
 			DesiredGen:         rec.DesiredSpec.DesiredGen,
 			SeenGen:            rec.Status.SeenGen,

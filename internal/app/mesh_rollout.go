@@ -267,8 +267,11 @@ func writeRolloutText(out io.Writer, s mesh.RolloutSummary) error {
 		s.ClusterID, s.DesiredGen, stateLabel, s.ConvergedCnt, s.TotalNodes, s.PendingCnt, s.ApplyingCnt, s.DegradedCnt, s.FailedCnt, s.OfflineCnt)
 	for _, n := range s.Nodes {
 		extra := ""
+		if n.Drained {
+			extra += " [drained]"
+		}
 		if n.Issue != "" {
-			extra = " · " + n.Issue
+			extra += " · " + n.Issue
 		}
 		if n.AgentMismatch && n.Phase != mesh.PhaseOffline {
 			extra += " · Agent 与 CLI 不一致"

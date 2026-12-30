@@ -858,6 +858,7 @@ type RootTrust struct {
 	AcceptedGen      uint64            `json:"accepted_gen,omitempty"`
 	AcceptedHash     string            `json:"accepted_hash,omitempty"`
 	MemberRoles      map[string]string `json:"member_roles,omitempty"`
+	DrainedNodes     map[string]bool   `json:"drained_nodes,omitempty"`
 	ClusterID        string            `json:"cluster_id"`
 	NodeID           string            `json:"node_id"`
 	NodeName         string            `json:"node_name"`
@@ -872,6 +873,11 @@ func ValidateRootTrust(trust RootTrust) error {
 	for id, role := range trust.MemberRoles {
 		if !trust.IsControlPlane || id == "" || id == trust.NodeID || !ValidMemberRole(role) {
 			return fmt.Errorf("%w: 成员角色授权无效", ErrRootTrustInvalid)
+		}
+	}
+	for id := range trust.DrainedNodes {
+		if !trust.IsControlPlane || strings.TrimSpace(id) == "" {
+			return fmt.Errorf("%w: 节点维护排空授权无效", ErrRootTrustInvalid)
 		}
 	}
 	if (trust.AcceptedGen != 0 || trust.AcceptedHash != "") && !meshHex64Pattern.MatchString(trust.AcceptedHash) {
@@ -1077,27 +1083,30 @@ type NodeStatus struct {
 }
 
 type ClusterNodeRecord struct {
-	LeaveProof       *StaticLeaveProof `json:"static_leave_proof,omitempty"`
-	StaticLeaving    string            `json:"static_leaving,omitempty"`
-	StaticReceipt    string            `json:"static_receipt,omitempty"`
-	NodeID           string            `json:"node_id"`
-	NodeName         string            `json:"node_name"`
-	Region           string            `json:"region,omitempty"`
-	Tags             []string          `json:"tags,omitempty"`
-	Role             string            `json:"role"`
-	IsControlPlane   bool              `json:"is_control_plane,omitempty"`
-	LeaseState       LeaseState        `json:"lease_state"`
-	JoinedAt         time.Time         `json:"joined_at"`
-	LastHeartbeat    time.Time         `json:"last_heartbeat"`
-	MissedHeartbeats int               `json:"missed_heartbeats,omitempty"`
-	OfflineSince     time.Time         `json:"offline_since,omitempty"`
-	DrainingSince    time.Time         `json:"draining_since,omitempty"`
-	StateGen         uint64            `json:"state_gen"`
-	UnseenGen        uint64            `json:"unseen_gen,omitempty"`
-	UnseenHeartbeats uint8             `json:"unseen_heartbeats,omitempty"`
-	DigestFailures   uint8             `json:"digest_failures,omitempty"`
-	Status           NodeStatus        `json:"status"`
-	DesiredSpec      NodeSpec          `json:"desired_spec"`
+	LeaveProof             *StaticLeaveProof `json:"static_leave_proof,omitempty"`
+	StaticLeaving          string            `json:"static_leaving,omitempty"`
+	StaticReceipt          string            `json:"static_receipt,omitempty"`
+	NodeID                 string            `json:"node_id"`
+	NodeName               string            `json:"node_name"`
+	Region                 string            `json:"region,omitempty"`
+	Tags                   []string          `json:"tags,omitempty"`
+	Role                   string            `json:"role"`
+	IsControlPlane         bool              `json:"is_control_plane,omitempty"`
+	LeaseState             LeaseState        `json:"lease_state"`
+	JoinedAt               time.Time         `json:"joined_at"`
+	LastHeartbeat          time.Time         `json:"last_heartbeat"`
+	MissedHeartbeats       int               `json:"missed_heartbeats,omitempty"`
+	OfflineSince           time.Time         `json:"offline_since,omitempty"`
+	DrainingSince          time.Time         `json:"draining_since,omitempty"`
+	MaintenanceDrain       bool              `json:"maintenance_drain,omitempty"`
+	MaintenanceDrainedAt   time.Time         `json:"maintenance_drained_at,omitempty"`
+	MaintenanceDrainReason string            `json:"maintenance_drain_reason,omitempty"`
+	StateGen               uint64            `json:"state_gen"`
+	UnseenGen              uint64            `json:"unseen_gen,omitempty"`
+	UnseenHeartbeats       uint8             `json:"unseen_heartbeats,omitempty"`
+	DigestFailures         uint8             `json:"digest_failures,omitempty"`
+	Status                 NodeStatus        `json:"status"`
+	DesiredSpec            NodeSpec          `json:"desired_spec"`
 }
 
 type ClusterState struct {

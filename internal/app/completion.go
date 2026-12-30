@@ -425,6 +425,8 @@ func completeDynamicValue(
 		return filterItems(env.meshSubItems(), eqPrefix, valPrefix), compDirNoFileComp | compDirKeepOrder
 	case "mesh-token":
 		return filterItems(env.meshTokenItems(), eqPrefix, valPrefix), compDirNoFileComp | compDirKeepOrder
+	case "mesh-backup":
+		return filterItems(env.meshBackupItems(), eqPrefix, valPrefix), compDirNoFileComp | compDirKeepOrder
 	default:
 		return nil, compDirNoFileComp
 	}
@@ -745,5 +747,37 @@ func (env completionEnv) meshTokenItems() []compItem {
 			})
 		}
 	}
+	return items
+}
+
+func (env completionEnv) meshBackupItems() []compItem {
+	if env.statePath == "" {
+		return nil
+	}
+	if env.checkRoot {
+		if os.Geteuid() != 0 {
+			return nil
+		}
+		if err := preparePath(env.statePath, true); err != nil {
+			return nil
+		}
+	}
+	entries, err := os.ReadDir(filepath.Dir(env.statePath))
+	if err != nil {
+		return nil
+	}
+	var items []compItem
+	for _, entry := range entries {
+		name := entry.Name()
+		kind, created, ok := mesh.ParseBackupDirName(name)
+		if !ok {
+			continue
+		}
+		items = append(items, compItem{
+			Value: name,
+			Desc:  fmt.Sprintf("%s · %s", kind, created.Format(time.DateOnly)),
+		})
+	}
+	slices.SortFunc(items, func(a, b compItem) int { return strings.Compare(b.Value, a.Value) })
 	return items
 }

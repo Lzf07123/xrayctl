@@ -499,6 +499,7 @@ func detectRevocationsInPushed(in SubGuardInput) []string {
 			}
 			cp := rec
 			cp.LeaseState = LeaseReady
+			cp.MaintenanceDrain = false
 			idealRecs = append(idealRecs, cp)
 		}
 		if c, err := CompileWithRevoked(*in.Spec, in.State.ClusterID, idealRecs, in.State.ControlPlanes, in.State.SpecGen, in.RevokedIDs); err == nil {

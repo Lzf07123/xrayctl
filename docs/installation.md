@@ -111,6 +111,33 @@ sudo /usr/local/bin/xrayctl status
 
 在控制机升级后执行 `sudo systemctl restart xrayctl-mesh.service`。确认控制机恢复后，再逐台升级成员机并重启同一服务。仅替换磁盘上的 CLI 可能让旧 Agent 继续运行。用本机 `xrayctl mesh status` 检查进程是否仍使用旧文件，在控制机用 `xrayctl mesh versions` 和 `xrayctl mesh rollout status` 核对版本和同步状态。新版成员机拒绝旧版仅使用 TLS 证书的配置签名。未启用 Mesh 的单机无需执行这些步骤。
 
+**推荐集群升级闭环（v1.12 起）**：可借助 `mesh backup`、`mesh upgrade` 与可逆维护排空命令辅助上述“先控制机、后逐台成员”流程（命令详解见[集群观测](operations.md#集群观测)，涉及 Xray 核心变更时仍需在本机显式[迁移核心](#迁移核心)）：
+
+```bash
+# 1. 控制机：升级前创建并离线校验受控备份（默认排除 static-vault，按需加 --include-static-secrets）
+sudo /usr/local/bin/xrayctl mesh backup create
+sudo /usr/local/bin/xrayctl mesh backup verify --name mesh-cp-backup-<时间戳>
+
+# 2. 控制机：预检混合版本兼容性，并生成按波次排序的逐台升级计划
+sudo /usr/local/bin/xrayctl mesh upgrade preflight --target-version vX.Y.Z
+sudo /usr/local/bin/xrayctl mesh upgrade plan --target-version vX.Y.Z
+
+# 3. 逐台升级（先控制机，再按计划逐台处理成员）：具备冗余的数据面节点可先预览并执行可逆维护排空
+sudo /usr/local/bin/xrayctl mesh node drain <节点编号> --reason rolling-upgrade
+sudo /usr/local/bin/xrayctl mesh node drain <节点编号> --reason rolling-upgrade --apply --wait
+
+# 4. 当前目标节点本机：替换新版单文件或升级 RPM，刷新协调单元并重启 Mesh Agent
+sudo /usr/local/bin/xrayctl upstream sync --apply
+sudo systemctl restart xrayctl-mesh.service
+# 如需同步升级 Xray-core（后台协调不会自动切换核心），在本机显式预览并迁移：
+sudo /usr/local/bin/xrayctl plan
+sudo /usr/local/bin/xrayctl up --upgrade-core
+
+# 5. 控制机：单步核验版本对齐与配置收敛（暂不切换核心可加 --allow-core-skew），通过后解除排空
+sudo /usr/local/bin/xrayctl mesh upgrade verify --node <节点编号> --target-version vX.Y.Z --wait
+sudo /usr/local/bin/xrayctl mesh node undrain <节点编号> --apply --wait
+```
+
 使用 v1.9 的[集群静态上游](cluster-static.md)前，请确认控制机和入口运行的是新版 Mesh 服务。旧版升级的入口需执行 `mesh static key`，由控制机核对公钥并执行 `mesh static bind`。新版新入群的成员在注册时自动绑定。
 
 升级到 v1.9.1 后，在控制机和各成员机分别执行 `sudo /usr/local/bin/xrayctl upstream sync --apply` 安装独立的静态授权检查定时器。用 `mesh status --json` 核对 `xrayctl-static-guard.timer` 已启用且运行中。控制机首次协调或更新凭据库时会加密旧库，升级前请核对原始凭据的受保护备份。旧版程序无法读取新库。

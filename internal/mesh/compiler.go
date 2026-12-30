@@ -746,6 +746,12 @@ func CompileWithRevoked(spec ClusterSpec, clusterID string, records []ClusterNod
 			if seenRouteKeys[entry.Key] {
 				return
 			}
+			if byID[entry.Key.EntryNodeID].MaintenanceDrain {
+				return
+			}
+			if entry.Key.ExitKind == "mesh" && byID[entry.Key.ExitKey].MaintenanceDrain {
+				return
+			}
 			seenRouteKeys[entry.Key] = true
 			csub.DesiredRoutes = append(csub.DesiredRoutes, entry)
 			nodeSubs[entry.Key.EntryNodeID][sub.Name] = true
@@ -822,7 +828,7 @@ func CompileWithRevoked(spec ClusterSpec, clusterID string, records []ClusterNod
 					// Collect candidate exits in deterministic order.
 					var matchedExits []ClusterNodeRecord
 					for _, exitRec := range active {
-						if exitRec.NodeID == entryRec.NodeID {
+						if exitRec.NodeID == entryRec.NodeID || exitRec.MaintenanceDrain {
 							continue
 						}
 						if !CanProvideExit(exitRec.Role) || !matchesSelector(exitRec, exitSel) {
@@ -875,10 +881,12 @@ func CompileWithRevoked(spec ClusterSpec, clusterID string, records []ClusterNod
 										}
 									}
 								}
-								if relayEdges[entryRec.NodeID] == nil {
-									relayEdges[entryRec.NodeID] = make(map[string]bool)
+								if !entryRec.MaintenanceDrain {
+									if relayEdges[entryRec.NodeID] == nil {
+										relayEdges[entryRec.NodeID] = make(map[string]bool)
+									}
+									relayEdges[entryRec.NodeID][exitRec.NodeID] = true
 								}
-								relayEdges[entryRec.NodeID][exitRec.NodeID] = true
 
 								addDesiredRoute(DesiredRouteEntry{
 									Key: SemanticRouteKey{
@@ -975,11 +983,33 @@ func CompileWithRevoked(spec ClusterSpec, clusterID string, records []ClusterNod
 			ns.ExposeHy2Exit = false
 		}
 
-		// Single-node guarantee: only grant fallback direct egress when a non-none
-		// node has 0 upstreams AND is not bound as a relay-only entry in ClusterSpec.
-		ns.StaticDirectGuard = !ns.AllowDirect && (len(ns.StaticUpstreams) > 0 || byID[nodeID].DesiredSpec.StaticDirectGuard)
-		if !ns.NoProxy && !ns.StaticDirectGuard && len(ns.Upstreams) == 0 && !matchedRelayEntry[nodeID] {
-			ns.AllowDirect = true
+		// Preserve a drained node's existing egress and Hy2 listener posture
+		// instead of letting drain flip AllowDirect=true or tear down Hy2 certs.
+		rec := byID[nodeID]
+		if rec.MaintenanceDrain {
+			if rec.DesiredSpec.NodeID != "" {
+				if !ns.NoProxy {
+					ns.AllowDirect = rec.DesiredSpec.AllowDirect
+					ns.Hy2.Enabled = rec.DesiredSpec.Hy2.Enabled
+					if CanProvideExit(ns.Role) {
+						ns.ExposeHy2Exit = rec.DesiredSpec.ExposeHy2Exit
+					} else {
+						ns.ExposeHy2Exit = false
+					}
+				} else {
+					ns.AllowDirect = false
+					ns.Hy2.Enabled = false
+					ns.ExposeHy2Exit = false
+				}
+			}
+			ns.StaticDirectGuard = !ns.AllowDirect && (len(ns.StaticUpstreams) > 0 || rec.DesiredSpec.StaticDirectGuard)
+		} else {
+			// Single-node guarantee: only grant fallback direct egress when a non-none
+			// node has 0 upstreams AND is not bound as a relay-only entry in ClusterSpec.
+			ns.StaticDirectGuard = !ns.AllowDirect && (len(ns.StaticUpstreams) > 0 || rec.DesiredSpec.StaticDirectGuard)
+			if !ns.NoProxy && !ns.StaticDirectGuard && len(ns.Upstreams) == 0 && !matchedRelayEntry[nodeID] {
+				ns.AllowDirect = true
+			}
 		}
 		if !ns.NoProxy {
 			if ns.AllowDirect {

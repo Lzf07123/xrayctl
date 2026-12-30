@@ -243,12 +243,31 @@ func meshSubcommands() []cmdSpec {
 			{Name: "json", Desc: "以 JSON 输出解释详情", Kind: compBool},
 		}},
 		{Name: "versions", Desc: "查看集群构建及核心版本分布", Flags: []flagSpec{{Name: "json", Desc: "以 JSON 输出版本分布", Kind: compBool}}},
+		{Name: "upgrade", Desc: "混合版本兼容预检、逐台升级编排与单步核验", Subcmds: []cmdSpec{
+			{Name: "preflight", Desc: "预检混合版本兼容性、迁移风险与升级前置条件", Flags: []flagSpec{
+				{Name: "target-version", Desc: "目标 CLI 版本（如 v1.12.0，默认当前控制机版本）", Kind: compString},
+				{Name: "json", Desc: "以 JSON 输出预检报告", Kind: compBool},
+			}},
+			{Name: "plan", Desc: "生成按波次排序的逐台升级计划与排空影响模拟", Flags: []flagSpec{
+				{Name: "target-version", Desc: "目标 CLI 版本（如 v1.12.0，默认当前控制机版本）", Kind: compString},
+				{Name: "node", Desc: "仅规划指定集群节点", Kind: compDynamic, Dynamic: "mesh-node"},
+				{Name: "json", Desc: "以 JSON 输出升级计划", Kind: compBool},
+			}},
+			{Name: "verify", Desc: "单步核验节点升级后版本对齐与配置收敛", Flags: []flagSpec{
+				{Name: "node", Desc: "目标集群节点编号（省略时核验全网）", Kind: compDynamic, Dynamic: "mesh-node"},
+				{Name: "target-version", Desc: "目标 CLI 版本（如 v1.12.0，默认当前控制机版本）", Kind: compString},
+				{Name: "allow-core-skew", Desc: "允许已部署 Xray 核心版本暂不同于内置版本", Kind: compBool},
+				{Name: "wait", Desc: "轮询等待节点就绪", Kind: compBool},
+				{Name: "timeout", Desc: "等待核验超时时间（如 2m）", Kind: compString},
+				{Name: "json", Desc: "以 JSON 输出核验结果", Kind: compBool},
+			}},
+		}},
 		{Name: "alerts", Desc: "检查当前集群告警", Flags: []flagSpec{{Name: "json", Desc: "以 JSON 输出告警", Kind: compBool}}},
 		{Name: "metrics", Desc: "输出 Prometheus 指标", Flags: []flagSpec{{Name: "listen", Desc: "回环监听地址与端口", Kind: compString}}},
 		{Name: "nodes", Desc: "列出全网节点编号、角色、版本与收敛状态", Flags: []flagSpec{
 			{Name: "json", Desc: "以 JSON 输出节点列表", Kind: compBool},
 		}},
-		{Name: "node", Desc: "查看节点详情、调整角色、踢出或清理节点", Subcmds: []cmdSpec{
+		{Name: "node", Desc: "查看节点详情、调整角色、维护排空、踢出或清理节点", Subcmds: []cmdSpec{
 			{Name: "describe", Desc: "展开节点 6 项 Conditions、维护影响与近期事件", Flags: []flagSpec{
 				{Name: "node", Desc: "集群节点编号", Kind: compDynamic, Dynamic: "mesh-node"},
 				{Name: "impact", Desc: "附加评估维护该节点对入口、线路和订阅的影响范围", Kind: compBool},
@@ -257,6 +276,21 @@ func meshSubcommands() []cmdSpec {
 			{Name: "set-role", Desc: "在线调整节点数据面角色", Flags: []flagSpec{
 				{Name: "node", Desc: "集群节点编号", Kind: compDynamic, Dynamic: "mesh-node"},
 				{Name: "role", Desc: "新角色", Kind: compEnum, Enums: meshRoleEnums},
+				{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
+			}},
+			{Name: "drain", Desc: "将节点置为可逆维护排空状态（摘除流量并保留身份）", Flags: []flagSpec{
+				{Name: "node", Desc: "要排空的集群节点编号", Kind: compDynamic, Dynamic: "mesh-node"},
+				{Name: "reason", Desc: "可选维护排空原因", Kind: compString},
+				{Name: "apply", Desc: "执行维护排空", Kind: compBool},
+				{Name: "wait", Desc: "配合 --apply 等待全网收敛", Kind: compBool},
+				{Name: "timeout", Desc: "等待收敛超时时间（如 2m）", Kind: compString},
+				{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
+			}},
+			{Name: "undrain", Desc: "解除节点维护排空状态并恢复路由编排", Flags: []flagSpec{
+				{Name: "node", Desc: "要解除排空的集群节点编号", Kind: compDynamic, Dynamic: "mesh-node"},
+				{Name: "apply", Desc: "执行解除排空", Kind: compBool},
+				{Name: "wait", Desc: "配合 --apply 等待全网收敛", Kind: compBool},
+				{Name: "timeout", Desc: "等待收敛超时时间（如 2m）", Kind: compString},
 				{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
 			}},
 			{Name: "kick", Desc: "踢出集群节点（吊销证书并移除记录）", Flags: []flagSpec{
@@ -292,12 +326,24 @@ func meshSubcommands() []cmdSpec {
 				{Name: "json", Desc: "以 JSON 输出本机策略", Kind: compBool},
 			}},
 		}},
-		{Name: "backup", Desc: "管理控制机退群灾备", Subcmds: []cmdSpec{
-			{Name: "list", Desc: "查看清单与复核期限", Flags: []flagSpec{
+		{Name: "backup", Desc: "管理控制机灾备与退群备份（创建、校验、恢复预览与清理）", Subcmds: []cmdSpec{
+			{Name: "list", Desc: "查看受控备份清单与复核期限", Flags: []flagSpec{
 				{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
 			}},
+			{Name: "create", Desc: "创建控制机受控灾备快照（默认排除静态凭据库）", Flags: []flagSpec{
+				{Name: "include-static-secrets", Desc: "显式纳入加密静态凭据库及密钥（仅 root 0600）", Kind: compBool},
+				{Name: "json", Desc: "以 JSON 输出创建结果", Kind: compBool},
+			}},
+			{Name: "verify", Desc: "离线校验指定受控备份的完整性与密码学链条", Flags: []flagSpec{
+				{Name: "name", Desc: "单个备份目录名", Kind: compDynamic, Dynamic: "mesh-backup"},
+				{Name: "json", Desc: "以 JSON 输出校验报告", Kind: compBool},
+			}},
+			{Name: "restore-preview", Desc: "只读预览指定控制机备份的恢复范围、冲突与防回滚风险", Flags: []flagSpec{
+				{Name: "name", Desc: "单个备份目录名", Kind: compDynamic, Dynamic: "mesh-backup"},
+				{Name: "json", Desc: "以 JSON 输出恢复范围预览", Kind: compBool},
+			}},
 			{Name: "destroy", Desc: "删除指定受控备份", Flags: []flagSpec{
-				{Name: "name", Desc: "单个备份目录名", Kind: compString},
+				{Name: "name", Desc: "单个备份目录名", Kind: compDynamic, Dynamic: "mesh-backup"},
 				{Name: "apply", Desc: "确认删除", Kind: compBool},
 				{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
 			}},

@@ -51,7 +51,7 @@ func newRouteCatalog(in ClusterRouteReportInput, sortedRecs []ClusterNodeRecord)
 	pubBySemantic := make(map[SemanticRouteKey]PublishedRoute)
 	pubByStaticWildcard := make(map[string]PublishedRoute) // entryID|entryProto|staticName
 	for _, rec := range sortedRecs {
-		if rec.Role == RoleNone || (rec.LeaseState != LeaseReady && rec.LeaseState != LeaseSuspect) {
+		if rec.Role == RoleNone || rec.MaintenanceDrain || (rec.LeaseState != LeaseReady && rec.LeaseState != LeaseSuspect) {
 			continue
 		}
 		for _, pr := range rec.Status.PublishedRoutes {
@@ -309,7 +309,8 @@ func (c *routeCatalog) compareBaseline(sa *subAnalysis, subName string, base Sub
 
 			reason, detail := explainBaselineMissingRoute(bk, c.records, c.names, c.revoked, spec, sub)
 			mem := RouteSubscriptionMembership{Subscription: subName, State: SubRouteMissing, Reason: reason}
-			if reason == "selector_unmatched" || reason == "role_changed" || reason == "rule_removed" {
+			if reason == "selector_unmatched" || reason == "role_changed" || reason == "rule_removed" ||
+				reason == "entry_maintenance_drain" || reason == "exit_maintenance_drain" {
 				mem.State = SubRouteExcluded
 			}
 			sa.routeStates[bk] = mem
@@ -476,12 +477,17 @@ func explainMissingDesiredRoute(want DesiredRouteEntry, recByID map[string]Clust
 	if rec.LeaseState == LeaseOffline || rec.LeaseState == LeaseRemoved {
 		return "entry_node_offline"
 	}
+	if rec.MaintenanceDrain {
+		return "entry_maintenance_drain"
+	}
 	if want.Key.ExitKind == "mesh" {
 		if revoked[want.Key.ExitKey] {
 			return "exit_node_revoked"
 		}
 		if exitRec, ok := recByID[want.Key.ExitKey]; !ok || exitRec.LeaseState == LeaseOffline || exitRec.LeaseState == LeaseRemoved {
 			return "exit_node_offline"
+		} else if exitRec.MaintenanceDrain {
+			return "exit_maintenance_drain"
 		}
 	}
 	if rec.Status.EgressMode == EgressBlocked {
@@ -533,6 +539,9 @@ func explainBaselineMissingRoute(
 	if entryRec.LeaseState == LeaseOffline || entryRec.LeaseState == LeaseRemoved {
 		return "entry_node_offline", fmt.Sprintf("入口节点 %s 当前处于 %s 状态", entryRec.NodeName, entryRec.LeaseState)
 	}
+	if entryRec.MaintenanceDrain {
+		return "entry_maintenance_drain", fmt.Sprintf("入口节点 %s 当前处于维护排空状态", entryRec.NodeName)
+	}
 	if entryRec.Role == RoleNone || (bk.ExitKind != "direct" && !CanConsumeUpstreams(entryRec.Role)) {
 		return "role_changed", fmt.Sprintf("入口节点 %s 角色已变更为 %s", entryRec.NodeName, entryRec.Role)
 	}
@@ -550,6 +559,9 @@ func explainBaselineMissingRoute(
 		}
 		if exitRec.LeaseState == LeaseOffline || exitRec.LeaseState == LeaseRemoved {
 			return "exit_node_offline", fmt.Sprintf("出口节点 %s 当前处于 %s 状态", exitRec.NodeName, exitRec.LeaseState)
+		}
+		if exitRec.MaintenanceDrain {
+			return "exit_maintenance_drain", fmt.Sprintf("出口节点 %s 当前处于维护排空状态", exitRec.NodeName)
 		}
 		if !CanProvideExit(exitRec.Role) {
 			return "role_changed", fmt.Sprintf("出口节点 %s 角色已变更为 %s", exitRec.NodeName, exitRec.Role)

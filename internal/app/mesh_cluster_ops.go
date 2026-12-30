@@ -569,9 +569,9 @@ func runClusterDoctor(statePath string, jsonOutput bool, out io.Writer) error {
 	// A broken declaration or revocation list must still yield a structured
 	// diagnosis, without counting any unverified targets as converged.
 	rollout := mesh.RolloutSummary{ClusterID: trust.ClusterID}
+	var view clusterView
 	var metaErr, stateErr error
 	if revErr == nil {
-		var view clusterView
 		view, stateErr = (meshRuntime{statePath: statePath}).observeCluster()
 		if stateErr == nil {
 			rollout, metaErr = view.RolloutSummary, view.subMetaErr
@@ -663,6 +663,13 @@ func runClusterDoctor(statePath string, jsonOutput bool, out io.Writer) error {
 		subMsg += " · " + strings.Join(subIssues, "; ")
 	}
 	addCheck("substore_consistency", subOK, subMsg, "运行 xrayctl mesh sub diff 与 mesh sub sync --apply")
+	if stateErr == nil && revErr == nil {
+		compat := buildClusterDoctorUpgradeCheck(statePath, meshDir, view)
+		if compat.Status == "fail" {
+			rep.OK = false
+		}
+		rep.Checks = append(rep.Checks, compat)
+	}
 	rep.Rollout.Converged = rep.OK && rollout.Converged
 
 	if jsonOutput {

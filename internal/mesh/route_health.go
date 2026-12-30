@@ -43,8 +43,14 @@ func evaluateRouteConfigState(
 		if !hasEntry || entryRec.LeaseState == LeaseOffline || entryRec.LeaseState == LeaseRemoved {
 			return RouteConfigWithdrawn, "entry_node_offline"
 		}
+		if entryRec.MaintenanceDrain {
+			return RouteConfigExcluded, "entry_maintenance_drain"
+		}
 		if k.ExitKind == "mesh" && (revoked[k.ExitKey] || !hasExit || exitRec.LeaseState == LeaseOffline || exitRec.LeaseState == LeaseRemoved) {
 			return RouteConfigWithdrawn, "exit_node_offline"
+		}
+		if k.ExitKind == "mesh" && hasExit && exitRec.MaintenanceDrain {
+			return RouteConfigExcluded, "exit_maintenance_drain"
 		}
 		if k.ExitKind == ClusterStatic || k.ExitKind == "static" {
 			return RouteConfigWithdrawn, "static_withdrawn"

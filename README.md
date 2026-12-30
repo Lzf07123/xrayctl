@@ -207,6 +207,7 @@ sudo /usr/local/bin/xrayctl export --format universal --output ./nodes.jsonl
 | **集群与订阅** | `mesh init \| token \| join \| leave \| validate \| diff \| apply \| history \| rollback \| rollout \| nodes \| node \| events \| status \| policy`、`mesh sub set \| test \| diff \| status \| sync \| clear \| retire`、`mesh rotate-exit`、`mesh revoke` |
 | **诊断与排障** | `status [--json=false]`、`verify [--json]`、`doctor [--cluster] [--json]` |
 | **[集群观测](docs/operations.md#集群观测)** | `dashboard [--once]`、`mesh routes [--issues \| --unhealthy]`、`mesh explain (--subscription <名称> \| --route <ID>)`、`mesh node describe <编号> --impact`、`mesh policy local --enable-route-probe`、`mesh versions [--json]`、`mesh alerts [--json]`、`mesh metrics [--listen 127.0.0.1:9108]` |
+| **[集群升级与灾备](docs/operations.md#集群观测)** | `mesh upgrade preflight \| plan \| verify`、`mesh node drain \| undrain`、`mesh backup list \| create \| verify \| restore-preview \| destroy` |
 | **修订与清理** | `history`、`diff [--from <编号>] [--to <编号>]`、`rollback [--revision <编号>] [--dry-run]`、`recover [--apply]`、`prune [--all] [--apply]`、`uninstall [--purge \| --remove-core \| --resolve-pending] [--apply]` |
 | **版本与补齐** | `version [--json]`、`completion bash \| zsh \| fish` |
 

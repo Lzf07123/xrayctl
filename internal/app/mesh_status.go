@@ -137,8 +137,12 @@ func (rt meshRuntime) cmdNodes(opts meshCLIOptions) error {
 	}
 	fmt.Fprintf(rt.stdout, "%-6s %-15s %-6s %-6s %-8s %-10s %-10s %-8s %s\n", "NODE", "IP", "REGION", "ROLE", "LEASE", "PROTOCOLS", "GEN(A/D)", "UPSTREAM", "PHASE")
 	for _, n := range summary.Nodes {
+		phase := string(n.Phase)
+		if n.Drained {
+			phase += " [drained]"
+		}
 		fmt.Fprintf(rt.stdout, "%-6s %-15s %-6s %-6s %-8s %-10s %d/%-8d %-8s %s\n",
-			n.NodeName, formatHostOrDash(n.Host), n.Region, n.Role, n.LeaseState, strings.Join(n.Protocols, ","), n.AppliedGen, n.DesiredGen, n.UpstreamsReady, n.Phase)
+			n.NodeName, formatHostOrDash(n.Host), n.Region, n.Role, n.LeaseState, strings.Join(n.Protocols, ","), n.AppliedGen, n.DesiredGen, n.UpstreamsReady, phase)
 	}
 	return nil
 }
@@ -212,6 +216,7 @@ func (rt meshRuntime) cmdNodeDescribe(opts meshCLIOptions) error {
 		"role":             mesh.StripControlChars(rec.Role),
 		"is_control_plane": rec.IsControlPlane,
 		"lease_state":      mesh.StripControlChars(string(rec.LeaseState)),
+		"drained":          rec.MaintenanceDrain,
 		"phase":            phase,
 		"host":             mesh.StripControlChars(rec.Status.Host),
 		"port":             rec.Status.Port,
@@ -226,6 +231,12 @@ func (rt meshRuntime) cmdNodeDescribe(opts meshCLIOptions) error {
 		"conditions":       safeConds,
 		"events":           events,
 	}
+	if rec.MaintenanceDrain {
+		view["maintenance_drained_at"] = rec.MaintenanceDrainedAt
+		if rec.MaintenanceDrainReason != "" {
+			view["maintenance_drain_reason"] = mesh.SanitizeMessage(rec.MaintenanceDrainReason)
+		}
+	}
 	if impact != nil {
 		view["impact"] = impact
 	}
@@ -237,9 +248,21 @@ func (rt meshRuntime) cmdNodeDescribe(opts meshCLIOptions) error {
 		return err
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "节点 %s (%s) · 公网 IP %s:%d · 地区 %s · 角色 %s · 租约 %s · 收敛 %s\n",
+	drainSuffix := ""
+	if rec.MaintenanceDrain {
+		drainSuffix = " [drained]"
+	}
+	fmt.Fprintf(&b, "节点 %s (%s) · 公网 IP %s:%d · 地区 %s · 角色 %s · 租约 %s · 收敛 %s%s\n",
 		mesh.StripControlChars(rec.NodeName), rec.NodeID, mesh.StripControlChars(formatHostOrDash(rec.Status.Host)), rec.Status.Port,
-		mesh.StripControlChars(rec.Region), mesh.StripControlChars(rec.Role), mesh.StripControlChars(string(rec.LeaseState)), phase)
+		mesh.StripControlChars(rec.Region), mesh.StripControlChars(rec.Role), mesh.StripControlChars(string(rec.LeaseState)), phase, drainSuffix)
+	if rec.MaintenanceDrain {
+		reason := mesh.SanitizeMessage(rec.MaintenanceDrainReason)
+		if reason == "" {
+			reason = "-"
+		}
+		fmt.Fprintf(&b, "维护排空 · 已排空（时间 %s · 原因 %s），可使用 mesh node undrain %s --apply 恢复\n",
+			rec.MaintenanceDrainedAt.UTC().Format(time.RFC3339), reason, mesh.StripControlChars(rec.NodeName))
+	}
 	fmt.Fprintf(&b, "版本 · desired=%d seen=%d applied=%d · 修订 %s · 上报线路 %d 条\n", rec.DesiredSpec.DesiredGen, rec.Status.SeenGen, rec.Status.AppliedGen, mesh.StripControlChars(rec.Status.ActiveRevision), len(rec.Status.PublishedRoutes))
 	cli, agent := rec.Status.Software.Validated(), rec.Status.AgentSoftware.Validated()
 	fmt.Fprintf(&b, "软件 · CLI %s build %s · Agent %s build %s\n", knownVersion(cli.Version), knownVersion(cli.BuildNumber), knownVersion(agent.Version), knownVersion(agent.BuildNumber))

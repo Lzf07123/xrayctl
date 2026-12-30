@@ -183,6 +183,9 @@ func (req targetRequest) validate(trust RootTrust, revoked []string, migrating b
 		if role, pinned := trust.MemberRoles[id]; pinned && role != rec.Role {
 			return errors.New("成员角色与控制机最近授权不一致")
 		}
+		if rec.MaintenanceDrain != trust.DrainedNodes[id] {
+			return errors.New("节点维护排空状态与控制机最近授权不一致")
+		}
 		prev := rec.DesiredSpec
 		if id == req.joiningID && !rec.IsControlPlane && prev.NodeID == "" {
 			if len(rec.Status.ExitEndpoints) > 0 {
@@ -282,7 +285,16 @@ func (s *ControlPlaneServer) authorizeStoredTargets(st ClusterState) error {
 		if err != nil {
 			return err
 		}
-		trust = RootTrust{ClusterID: id.ClusterID, NodeID: id.NodeID, NodeName: id.NodeName, IsControlPlane: id.IsControlPlane, CACertPEM: s.signingCA}
+		var drained map[string]bool
+		for nid, rec := range st.Nodes {
+			if rec.MaintenanceDrain {
+				if drained == nil {
+					drained = make(map[string]bool)
+				}
+				drained[nid] = true
+			}
+		}
+		trust = RootTrust{ClusterID: id.ClusterID, NodeID: id.NodeID, NodeName: id.NodeName, IsControlPlane: id.IsControlPlane, CACertPEM: s.signingCA, DrainedNodes: drained}
 	} else {
 		var err error
 		trust, err = LoadRootTrust(s.MeshDir)

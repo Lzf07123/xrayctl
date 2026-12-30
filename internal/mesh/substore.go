@@ -99,7 +99,7 @@ func AggregateSubscription(csub CompiledSubscription, records []ClusterNodeRecor
 	bySemantic := make(map[SemanticRouteKey]PublishedRoute)
 	byStatic := make(map[string]PublishedRoute) // entryNodeID|entryProto|staticName
 	for _, rec := range sortedRecs {
-		if rec.Role == RoleNone || (rec.LeaseState != LeaseReady && rec.LeaseState != LeaseSuspect) {
+		if rec.Role == RoleNone || rec.MaintenanceDrain || (rec.LeaseState != LeaseReady && rec.LeaseState != LeaseSuspect) {
 			continue
 		}
 		for _, pr := range rec.Status.PublishedRoutes {
