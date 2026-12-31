@@ -23,7 +23,7 @@ sudo firewall-cmd --get-active-zones
 
 按[首页的架构表和安装步骤](../README.md#选择分发包)校验程序并安装到 `/usr/local/bin/xrayctl`。程序可以直接运行，无需 Bash 启动脚本。
 
-首次执行 `up` 时，程序会校验内置 ZIP 和其中的核心文件，将核心写入 `/usr/local/bin/xrayctl-core-26.12.22`。systemd 单独运行该核心。安装 CLI 本身不会启动服务或修改防火墙。内置核心的依赖版本、安全公告复核与 SBOM 说明见[核心依赖与安全公告说明](security-advisories.md)。
+首次执行 `up` 时，程序会校验内置 ZIP 和其中的核心文件，将核心写入 `/usr/local/bin/xrayctl-core-26.12.31`。systemd 单独运行该核心。安装 CLI 本身不会启动服务或修改防火墙。内置核心的依赖版本、安全公告复核与 SBOM 说明见[核心依赖与安全公告说明](security-advisories.md)。
 
 ## RPM 安装包
 
@@ -142,7 +142,7 @@ sudo /usr/local/bin/xrayctl mesh node undrain <节点编号> --apply --wait
 
 升级到 v1.9.1 后，在控制机和各成员机分别执行 `sudo /usr/local/bin/xrayctl upstream sync --apply` 安装独立的静态授权检查定时器。用 `mesh status --json` 核对 `xrayctl-static-guard.timer` 已启用且运行中。控制机首次协调或更新凭据库时会加密旧库，升级前请核对原始凭据的受保护备份。旧版程序无法读取新库。
 
-**从使用 Xray-core 26.11.9 的旧版本（v0.5–v1.6 早期构建）更新到内置 Xray-core 26.12.22 的新版**时，先将新版 CLI 安装到原管理程序路径（或在新目录解压完整包），执行 `sudo /usr/local/bin/xrayctl status --json=false` 核对当前 `version`（`26.11.9`）与 `bundled_version`（`26.12.22`）。已有节点在未迁移核心前不会自动重启服务，如需将运行中的 Xray-core 升级至 `26.12.22`，请按下方[迁移核心](#迁移核心)执行 `plan` 与 `up --upgrade-core`。升级时 Hysteria2 默认关闭，启用前请查看[应急入口配置](operations.md#hysteria2-应急入口)。自动化脚本请留意 [status 的 zone_active 和 bundled_version 字段](operations.md#检查连接)。
+**从 Xray-core `26.12.22` 或 `26.11.9` 升级**时，先将新版 CLI 安装到原管理程序路径（或在新目录解压完整包），执行 `sudo /usr/local/bin/xrayctl status --json`，核对当前核心 `version` 与内置核心 `bundled_version`（`26.12.31`）。替换 CLI 不会自动切换核心或重启服务。请按下方[迁移核心](#迁移核心)执行 `plan` 与 `up --upgrade-core`。已有 Hysteria2 设置会保留，首次启用前请查看[应急入口配置](operations.md#hysteria2-应急入口)。自动化脚本请留意 [status 的 zone_active 和 bundled_version 字段](operations.md#检查连接)。
 
 从 v0.6 起，写操作会留下普通文件 `selection.json.lock`。进程退出时内核自动释放锁，日常操作中文件保留是正常现象；仅在执行 `uninstall --purge --apply` 且状态目录内无其他异常或未知残留时才会一并移除该锁文件与 `/var/lib/xrayctl`。请统一使用新版管理节点，旧版会把该文件视为锁冲突。若同名路径是 v0.5 遗留的**目录**，请先检查是否仍有进程运行，并核对服务配置、选参状态及防火墙规则。新版不会接管旧目录，也无法恢复旧版没有记录的变更。
 

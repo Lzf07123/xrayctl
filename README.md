@@ -3,7 +3,7 @@
 [![CI/CD](https://img.shields.io/github/actions/workflow/status/Lzf07123/xrayctl/ci.yml?branch=main&label=CI%2FCD&logo=githubactions&logoColor=white)](https://github.com/Lzf07123/xrayctl/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/Lzf07123/xrayctl?sort=date&logo=github&color=2563eb)](https://github.com/Lzf07123/xrayctl/releases/latest)
 [![Go Version](https://img.shields.io/github/go-mod/go-version/Lzf07123/xrayctl?logo=go&logoColor=white&color=007d9c)](go.mod)
-[![Xray-core v26.12.22](https://img.shields.io/badge/Xray--core-v26.12.22-6254bc)](https://github.com/XTLS/Xray-core/releases/tag/v26.12.22)
+[![Xray-core v26.12.31](https://img.shields.io/badge/Xray--core-v26.12.31-6254bc)](https://github.com/XTLS/Xray-core/releases/tag/v26.12.31)
 [![Linux amd64 | arm64](https://img.shields.io/badge/Linux-amd64%20%7C%20arm64-374151?logo=linux&logoColor=white)](docs/installation.md#检查服务器)
 [![License: MIT](https://img.shields.io/badge/License-MIT-16a34a)](LICENSE)
 
@@ -12,7 +12,7 @@
 
 **面向 RHEL 系 Linux 服务器的工程化 Xray-core 运维与多机声明式编排 CLI。**
 
-单文件静态分发（内置经双重 SHA-256 固定的 Xray-core `v26.12.22`），以基础设施运维工具的标准管理代理节点：提供事务化部署、可审计修订历史与零残留卸载；并原生内置 Kubernetes 风格的多机控制面，支持零新增公网端口组网、YAML 订阅驱动协议编排、可观测收敛闭环与外部 Sub-Store 无损同步。
+单文件静态分发（内置经双重 SHA-256 固定的 Xray-core `v26.12.31`），以基础设施运维工具的标准管理代理节点：提供事务化部署、可审计修订历史与零残留卸载；并原生内置 Kubernetes 风格的多机控制面，支持零新增公网端口组网、YAML 订阅驱动协议编排、可观测收敛闭环与外部 Sub-Store 无损同步。
 
 [下载发布版](https://github.com/Lzf07123/xrayctl/releases) · [安装与升级](docs/installation.md) · [命令与故障处理](docs/operations.md) · [集群静态上游与纯静态订阅](docs/cluster-static.md) · [安全与 SBOM](docs/security-advisories.md)
 
