@@ -22,7 +22,7 @@ import (
 	"xrayctl/internal/probe"
 )
 
-const cliVersion = "v1.12.5"
+const cliVersion = "v1.12.6"
 
 // Release builds set both values with -X, including when -buildvcs=false.
 var buildNumber = "dev"

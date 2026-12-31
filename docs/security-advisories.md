@@ -8,7 +8,7 @@
 
 | 组件 | 当前版本 | 固定校验方式 | 源码/官方来源 |
 | --- | --- | --- | --- |
-| `xrayctl` | `v1.12.5` | 仓库 `SHA256SUMS` + 发布清单 + GitHub Artifact Attestations | 本仓库 |
+| `xrayctl` | `v1.12.6` | 仓库 `SHA256SUMS` + 发布清单 + GitHub Artifact Attestations | 本仓库 |
 | `gopkg.in/yaml.v3` | `v3.0.1` | `go.sum` + `go mod verify` | 直接且唯一的零传递依赖 |
 | 内置 `Xray-core` | `v26.12.31` | `internal/core/archive.go` ZIP 与解压后 ELF 双重 SHA-256 固定 | [XTLS/Xray-core v26.12.31](https://github.com/XTLS/Xray-core/releases/tag/v26.12.31) |
 | 历史兼容 `Xray-core` | `v26.12.22`、`v26.11.9` | 保留双架构摘要，用于已有节点迁移、失败恢复与卸载校验。未记录版本的旧修订沿用 `LegacyVersion`（`26.11.9`） | [v26.12.22](https://github.com/XTLS/Xray-core/releases/tag/v26.12.22)、[v26.11.9](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9) |
@@ -59,5 +59,5 @@ CI 在每次提交、PR 及每周定时巡检中均会安装固定版本的扫�
 
 ```bash
 gh attestation verify xrayctl-linux-amd64 --repo Lzf07123/xrayctl
-gh attestation verify xrayctl-rhel-v1.12.5.tar.gz --repo Lzf07123/xrayctl
+gh attestation verify xrayctl-rhel-v1.12.6.tar.gz --repo Lzf07123/xrayctl
 ```

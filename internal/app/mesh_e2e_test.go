@@ -826,6 +826,76 @@ func TestMeshSubscriptionSelectionAndObservation(t *testing.T) {
 	}
 }
 
+func TestMeshRemovedSubscriptionCleanup(t *testing.T) {
+	h := newV112ClusterHarness(t, "direct-nodes", "internal-nodes")
+	dir := h.cpRT.meshDir()
+	run := func(args ...string) string {
+		t.Helper()
+		out, err := runMeshCapture(t, h.cpRT, "", args...)
+		if err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		return out
+	}
+	metadata := func() map[string]mesh.SubPushMeta {
+		t.Helper()
+		m, err := mesh.LoadSubPushMetaMap(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+
+	h.applySpec(t, mesh.ClusterExampleYAML)
+	old := metadata()["direct-nodes"]
+	snapshot := filepath.Join(dir, "subscriptions", "direct-nodes."+mesh.SubscriptionExt(old.Format))
+	if _, err := os.Stat(snapshot); err != nil || old.State != mesh.SubStateVerified {
+		t.Fatal("missing initial verified subscription")
+	}
+	h.applySpec(t, strings.Replace(mesh.ClusterExampleYAML, "name: direct-nodes", "name: internal-nodes", 1))
+	m := metadata()
+	if _, exists := m["direct-nodes"]; exists || m["internal-nodes"].State != mesh.SubStateVerified || m["daily-main"].State != mesh.SubStateDisabled {
+		t.Fatal("apply failed to distinguish removed, active and disabled subscriptions")
+	}
+	if _, err := os.Stat(snapshot); !os.IsNotExist(err) || h.subSrv.patches("direct-nodes") != 1 {
+		t.Fatal("removed subscription retained its snapshot or was pushed again")
+	}
+
+	// Simulate a pre-upgrade record and a removed static subscription.
+	m["direct-nodes"] = old
+	retired := old
+	retired.Subscription, retired.HasClusterStatic, retired.LastPushedTargetID = "retired", true, "old-target"
+	m["retired"] = retired
+	if err := mesh.SaveSubPushMetaMap(dir, m); err != nil {
+		t.Fatal(err)
+	}
+	for _, out := range []string{run("sub", "status"), run("sub", "status", "--json")} {
+		if strings.Contains(out, "direct-nodes") || !strings.Contains(out, "daily-main") || !strings.Contains(out, "internal-nodes") {
+			t.Fatal("status did not follow the applied declaration")
+		}
+	}
+	run("sub", "sync", "--subscription", "internal-nodes", "--apply")
+	if metadata()["direct-nodes"].State != mesh.SubStateVerified {
+		t.Fatal("read-only status or targeted sync pruned unrelated metadata")
+	}
+	run("sub", "sync", "--apply")
+	m = metadata()
+	if _, exists := m["direct-nodes"]; exists || len(m["retired"].LastPushedRoutes) == 0 {
+		t.Fatal("full sync retained stale metadata or lost pending revocation evidence")
+	}
+	if out := run("sub", "status"); strings.Count(out, "retired") != 1 || !strings.Contains(out, "retired · target-id=old-target") {
+		t.Fatal("expected only a pending retirement for the removed static subscription")
+	}
+	run("sub", "retire", "--subscription", "retired", "--target-id", "old-target", "--apply")
+	if strings.Contains(run("sub", "status", "--json"), "retired") {
+		t.Fatal("confirmed retirement still listed as a subscription")
+	}
+	run("sub", "sync", "--apply")
+	if _, exists := metadata()["retired"]; exists {
+		t.Fatal("full sync retained a fully retired subscription")
+	}
+}
+
 func TestMeshSpecHistoryAndRecovery(t *testing.T) {
 	rt, svc, fw := newMockMeshRuntime(t, "203.0.113.10", "HK")
 	run := func(args ...string) string {

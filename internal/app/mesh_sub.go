@@ -219,9 +219,20 @@ func (rt meshRuntime) cmdSubStatus(opts meshCLIOptions) error {
 	if view.subMetaErr != nil {
 		return view.subMetaErr
 	}
-	metaMap := view.subMeta
+	// Historical push records are not declarations. For removed groups expose
+	// only pending retirements, including before the first post-upgrade sync.
+	metaMap := make(map[string]mesh.SubPushMeta, len(view.Subscriptions))
+	for _, r := range view.RemoteRetirements {
+		if _, declared := view.compiled.Subscriptions[r.Subscription]; declared {
+			continue
+		}
+		m := metaMap[r.Subscription]
+		m.Subscription, m.Format, m.State = r.Subscription, view.subMeta[r.Subscription].Format, mesh.SubStateDisabled
+		m.Retirements = append(m.Retirements, r)
+		metaMap[r.Subscription] = m
+	}
 	for _, sub := range view.Subscriptions {
-		m := metaMap[sub.Name]
+		m := view.subMeta[sub.Name]
 		m.Subscription, m.Format = sub.Name, sub.Format
 		m.State, m.RemoteEnabled = sub.PublishState, sub.RemoteEnabled
 		m.EmptyGuarded = m.EmptyGuarded && sub.Published == 0 && m.SubRevision == sub.SubRevision
@@ -262,12 +273,15 @@ func (rt meshRuntime) cmdSubStatus(opts meshCLIOptions) error {
 		return err
 	}
 	for _, r := range rows {
-		targetMatch := r.TargetID != "" && r.LastPushedTargetID == r.TargetID
 		for _, old := range r.Retirements {
 			if old.ConfirmedAt.IsZero() {
 				fmt.Fprintf(rt.stdout, "远端退役待确认 · %s · target-id=%s\n", r.Subscription, old.TargetID)
 			}
 		}
+		if _, declared := view.compiled.Subscriptions[r.Subscription]; !declared {
+			continue
+		}
+		targetMatch := r.TargetID != "" && r.LastPushedTargetID == r.TargetID
 		synced := r.LastError == "" && r.SubRevision != "" && r.LastPushedRev == r.SubRevision && targetMatch && r.State == mesh.SubStateVerified
 		pushedAt := "-"
 		if !r.LastPushAt.IsZero() {

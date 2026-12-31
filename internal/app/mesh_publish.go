@@ -166,7 +166,8 @@ func publishControlPlaneSubscriptionsDetailed(
 			if onlySub != "" && onlySub != name {
 				continue
 			}
-			if !old.HasClusterStatic && old.StaticTargetID == "" {
+			sub, exists := compiled.Subscriptions[name]
+			if exists && !old.HasClusterStatic && old.StaticTargetID == "" {
 				// v1.9 cleared HasClusterStatic when it disabled a subscription.
 				if old.State == mesh.SubStateDisabled && old.LastPushedTargetID != "" {
 					old.RetireRemote()
@@ -174,11 +175,10 @@ func publishControlPlaneSubscriptionsDetailed(
 				}
 				continue
 			}
-			sub, exists := compiled.Subscriptions[name]
-			if old.Subscription != name || !routeName.MatchString(name) || strings.EqualFold(name, "meta") {
+			if old.Subscription != name || !routeName.MatchString(name) || strings.Contains(name, "..") || strings.EqualFold(name, "meta") {
 				return errors.New("订阅快照名称无效，拒绝清理")
 			}
-			if old.StaticTargetID == "" {
+			if old.HasClusterStatic && old.StaticTargetID == "" {
 				old.StaticTargetID = old.LastPushedTargetID
 			}
 			active := exists && sub.Spec.IsEnabled()
@@ -195,10 +195,28 @@ func publishControlPlaneSubscriptionsDetailed(
 			if active && mesh.SubscriptionExt(old.Format) == mesh.SubscriptionExt(sub.Spec.Format) {
 				continue
 			}
-			if err := removeFile(filepath.Join(meshDir, "subscriptions", name+"."+mesh.SubscriptionExt(old.Format))); err != nil {
+			path := filepath.Join(meshDir, "subscriptions", name+"."+mesh.SubscriptionExt(old.Format))
+			if err := validateWriteTarget(path, true); err != nil {
+				return fmt.Errorf("拒绝清理订阅快照：%w", err)
+			}
+			if err := removeFile(path); err != nil {
 				return err
 			}
-			if !exists || !sub.Spec.IsEnabled() {
+			if !exists {
+				if !slices.ContainsFunc(old.Retirements, func(r mesh.RemoteRetirement) bool { return r.ConfirmedAt.IsZero() }) {
+					delete(metaMap, name)
+					continue
+				}
+				// Preserve the guard's revocation evidence on re-add. Targets
+				// are already tracked by retirements, so the legacy Disabled
+				// fallback must not retire an unrelated target on the next sync.
+				metaMap[name] = mesh.SubPushMeta{
+					Subscription: name, Format: old.Format, State: mesh.SubStateDisabled,
+					Retirements: old.Retirements, LastPushAt: old.LastPushAt, LastPushedRev: old.LastPushedRev,
+					LastPushedSpecDigest: old.LastPushedSpecDigest, LastPushedRoutes: old.LastPushedRoutes,
+					LastPushedRouteCount: old.LastPushedRouteCount,
+				}
+			} else if !active {
 				old.State, old.HasClusterStatic, old.StaticTargetID = mesh.SubStateDisabled, false, ""
 				metaMap[name] = old
 			}

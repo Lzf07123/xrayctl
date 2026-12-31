@@ -405,6 +405,8 @@ sudo /usr/local/bin/xrayctl uninstall --purge --apply
 
 `mesh sub test`、`mesh sub diff` 和 `mesh sub sync` 默认只处理启用的订阅。指定 `--subscription` 时，名称为空、不存在或已停用均返回非零，预览和正式同步采用相同规则。全部停用时批量操作也会提示没有可处理的订阅。
 
+`mesh sub status` 按已应用的声明列出订阅。`enabled: false` 的组显示为 `Disabled`。从声明中移除的组只保留待确认的远端退役提示。应用声明或执行不带 `--subscription` 的 `mesh sub sync --apply` 时，控制机会清理已移除组的本地快照和无待确认事项的推送记录，保留 Sub-Store 上的原有内容。
+
 更换 Sub-Store 后端地址或订阅目标后，原目标的确认记录不再计入同步成功。运行 `mesh sub sync --apply` 推送到新目标。控制面状态更新或订阅发布失败时，`upstream sync --apply` 返回非零退出码，`--json` 输出保留 `substore_errors`。使用自定义 `credentialsFile` 时请自行维护该文件，`mesh sub set` 和 `mesh sub clear` 不会覆盖或删除它。
 
 ### 集群观测
@@ -433,7 +435,7 @@ sudo /usr/local/bin/xrayctl uninstall --purge --apply
 
 发布保护遵循**撤权优先**原则：当节点临时离线、未收敛或确认故障导致可用线路跌破阈值时，`action: hold` 会保留远端上次已确认内容并将本地状态标记为 `Held`（本地快照仍正常更新）；一旦远端已推送内容中仍包含已吊销/踢出节点、角色降级节点、已撤权或轮换的集群静态上游，或被 `cluster.yaml` 移除授权的线路，系统会强制绕过暂缓立即推送并写入 `SubStoreGuardBypassedForRevocation` 审计事件与 `subscription_guard_bypassed` 告警。推送前 `Inspect` 若发现远端内容已偏离本地上次推送记录，也会自动记录 `SubStoreRemoteDriftDetected` 事件。
 
-**集群升级与控制机灾备核验（v1.12.5）**
+**集群升级与控制机灾备核验（v1.12.6）**
 
 控制机备份必须逐文件记录 SHA-256 和大小，仅旧版退群清单可省略。恢复预览会核对同集群的现行成员角色、维护排空授权、入群令牌撤销和使用次数。若备份与当前排空状态不同，须保留最新决定并确保根信任与成员状态一致。请检查 `safe_to_restore` 和 `conflicts`，不可仅凭退出码决定恢复。备份中的 `tokens.json` 仅供核对，恢复时保留现行令牌库或初始化空库，按需重新签发。
 
