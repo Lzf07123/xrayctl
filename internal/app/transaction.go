@@ -6,6 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
+
+	"xrayctl/internal/core"
 )
 
 // The selection rename (or unlink on uninstall) commits a transaction.
@@ -368,15 +371,24 @@ func (d deployment) resolve(path string, t transaction) error {
 }
 
 func (d deployment) recover(path string, apply bool) error {
+	return d.recoverJournal(path, apply, "", nil)
+}
+
+func (d deployment) recoverJournal(path string, apply bool, expected string, launch func(string) error) error {
+	var release func()
 	if apply {
 		unlock, err := acquire(path)
 		if err != nil {
 			return err
 		}
-		defer unlock()
+		release = sync.OnceFunc(unlock)
+		defer release()
 	}
 	t, err := readTransaction(path)
 	if os.IsNotExist(err) {
+		if expected != "" {
+			return errors.New("恢复任务启动前原恢复记录已不存在")
+		}
 		fmt.Println("没有待恢复的变更")
 		return nil
 	}
@@ -386,14 +398,18 @@ func (d deployment) recover(path string, apply bool) error {
 	if t.serviceChange() && d.service.unit == "" {
 		return errors.New("自定义状态路径仅支持独立选参恢复")
 	}
+	if expected != "" && core.Digest(asJSON(t)) != expected {
+		return errors.New("恢复任务启动前恢复记录已变化，已停止，请重新运行 recover 检查")
+	}
 	done, err := t.committed(path)
 	if err != nil {
 		return err
 	}
+	restoreService := !done && !t.Preparing && t.serviceChange()
 	if done {
 		fmt.Println("状态已提交，仅需清理恢复记录")
 	} else {
-		fmt.Printf("回到变更前的状态 · 涉及服务 %t · 待核对规则 %d\n", t.serviceChange() && !t.Preparing, len(t.Attempted))
+		fmt.Printf("回到变更前的状态 · 涉及服务 %t · 待核对规则 %d\n", restoreService, len(t.Attempted))
 		if t.NewCore || t.NewRevision {
 			fmt.Printf("清理本次首次部署新增的文件 · 核心 %t · 修订 %t\n", t.NewCore, t.NewRevision)
 		}
@@ -408,10 +424,21 @@ func (d deployment) recover(path string, apply bool) error {
 		}
 	}
 	if !apply {
+		if restoreService {
+			fmt.Println("恢复可能停止或重启 Xray，经过本机代理的 SSH 连接可能中断")
+		}
 		fmt.Println("仅预览，添加 --apply 执行恢复")
 		return nil
 	}
-	if err = d.resolve(path, t); err != nil {
+	if launch != nil && restoreService {
+		// Never wait for systemd while holding the worker's lock. The worker
+		// locks again and checks the journal before touching the service.
+		release()
+		err = launch(core.Digest(asJSON(t)))
+	} else {
+		err = d.resolve(path, t)
+	}
+	if err != nil {
 		return err
 	}
 	fmt.Println("恢复记录已处理")

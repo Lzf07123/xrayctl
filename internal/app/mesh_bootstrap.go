@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"xrayctl/internal/core"
 	"xrayctl/internal/mesh"
 	"xrayctl/internal/probe"
 )
@@ -375,6 +376,20 @@ func (rt meshRuntime) cmdJoin(opts meshCLIOptions) error {
 		}
 		_, err = fmt.Fprintf(rt.stdout, "预览 · 加入集群 · 控制机 %s · 请求角色 %s · 识别地区 %s\n", payload.Endpoint, reqRole, reg)
 		return err
+	}
+
+	// The first reconciliation cannot migrate a core. Stop before creating
+	// local keys or consuming a token, even if both binaries are installed.
+	if s.version() != core.Version {
+		return fmt.Errorf("本机已部署核心 %s，当前 CLI 内置核心 %s。请先在本机运行 xrayctl plan，确认后执行 xrayctl up --upgrade-core，再重试 mesh join", s.version(), core.Version)
+	}
+	if rt.dialOverride == nil {
+		// The tunnel still verifies the path, permissions and digest at launch.
+		if _, err := os.Lstat(corePath); errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("入群所需的核心文件缺失，请先在本机执行 xrayctl up 补装，再重试 mesh join（%w）", err)
+		} else if err != nil {
+			return fmt.Errorf("无法检查入群所需的核心文件，%w", err)
+		}
 	}
 
 	cpHost, cpPortStr, err := net.SplitHostPort(payload.Endpoint)

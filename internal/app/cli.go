@@ -22,7 +22,7 @@ import (
 	"xrayctl/internal/probe"
 )
 
-const cliVersion = "v1.12.4"
+const cliVersion = "v1.12.5"
 
 // Release builds set both values with -X, including when -buildvcs=false.
 var buildNumber = "dev"
@@ -404,6 +404,16 @@ func Run(args []string, source core.Source) error {
 		action += " " + args[1]
 		args = args[1:]
 	}
+	// A transient system service can only resume the default journal it was
+	// given. Use the normal platform, path and transaction checks below.
+	var recoveryID string
+	if action == "_recover" {
+		if len(args) != 2 || !revisionID.MatchString(args[1]) {
+			return errors.New("恢复任务标识无效")
+		}
+		recoveryID = args[1]
+		action, args = "recover", []string{"recover", "--apply"}
+	}
 	var opts cliOptions
 	fs, ok := buildCommandFlagSet(action, &opts)
 	if !ok {
@@ -591,6 +601,12 @@ func Run(args []string, source core.Source) error {
 			res.NodeName, formatHostOrDash(res.Host), res.AppliedGen, res.Phase, len(res.ManagedUpstreams))
 		return nil
 	case "recover":
+		if recoveryID != "" {
+			return d.recoverJournal(path, true, recoveryID, nil)
+		}
+		if apply && path == defaultState && detectActiveSSHPort(os.Getenv, hasSSHDAncestor, readSystemSSHDPort) > 0 {
+			return d.recoverJournal(path, true, "", runRecoveryService)
+		}
 		return d.recover(path, apply)
 	case "prune":
 		return d.pruneWithOptions(pruneOptions{

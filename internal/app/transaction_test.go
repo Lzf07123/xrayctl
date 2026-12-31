@@ -3,9 +3,11 @@ package app
 import (
 	"bytes"
 	"context"
+	"errors"
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -96,6 +98,58 @@ func TestRecoverInterruptedWrites(t *testing.T) {
 				t.Fatal("left a service")
 			}
 		})
+	}
+}
+
+func TestRecoverSSHDisconnect(t *testing.T) {
+	d, r, m, f := setup(t)
+	old := deployForTest(t, d, r)
+	before := maps.Clone(f.rules)
+	r.rotatePort = true
+	interruptWrite(t, d, func(c deployment) error { _, err := c.up(r); return err })
+	partial, starts := maps.Clone(f.rules), m.starts
+	if err := d.recoverJournal(r.path, false, "", func(string) error {
+		return errors.New("preview started a worker")
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Losing the waiter must not cause a second, foreground rollback.
+	var workerID string
+	lost := errors.New("waiter disconnected")
+	err := d.recoverJournal(r.path, true, "", func(id string) error {
+		unlock, err := acquire(r.path)
+		if err != nil {
+			t.Fatalf("parent kept the state lock during handoff: %v", err)
+		}
+		unlock()
+		workerID = id
+		return lost
+	})
+	if !errors.Is(err, lost) || !revisionID.MatchString(workerID) {
+		t.Fatalf("lost worker identity or waiter error: %v", err)
+	}
+	cmd := recoveryCommand(xrayctlBinPath, workerID)
+	for _, arg := range []string{"--wait", "--collect", "--unit=" + recoveryUnit, "--property=StandardOutput=journal", "--property=StandardError=journal"} {
+		if !slices.Contains(cmd.Args, arg) {
+			t.Fatalf("missing recovery service option %s", arg)
+		}
+	}
+	if !slices.Equal(cmd.Args[len(cmd.Args)-3:], []string{xrayctlBinPath, "_recover", workerID}) ||
+		slices.ContainsFunc(cmd.Args, func(arg string) bool { return arg == "--scope" || arg == "--pipe" || arg == "--pty" }) {
+		t.Fatal("worker command depends on the caller's session")
+	}
+	if err := d.recoverJournal(r.path, true, strings.Repeat("0", 64), nil); err == nil {
+		t.Fatal("worker accepted a different journal")
+	}
+	if !maps.Equal(partial, f.rules) || m.starts != starts || checkPending(r.path) == nil {
+		t.Fatal("waiter or stale worker changed the interrupted deployment")
+	}
+	if err := d.recoverJournal(r.path, true, workerID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !maps.Equal(before, f.rules) || !m.active || m.port != old.Port || m.starts != starts+1 || checkPending(r.path) != nil {
+		t.Fatal("worker did not finish recovery after disconnect")
 	}
 }
 
@@ -335,7 +389,10 @@ func TestRecoveryAfterCommit(t *testing.T) {
 	if err = save(journal, asJSON(tx)); err != nil {
 		t.Fatal(err)
 	}
-	if err = d.recover(r.path, true); err != nil || !m.active || m.starts != 1 || f.writes != 2 {
+	err = d.recoverJournal(r.path, true, "", func(string) error {
+		return errors.New("committed transaction started a worker")
+	})
+	if err != nil || !m.active || m.starts != 1 || f.writes != 2 {
 		t.Fatal("committed deployment undone", err)
 	}
 	if _, err = os.Stat(journal); !os.IsNotExist(err) {

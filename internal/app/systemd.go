@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 )
 
 const unitName = "xrayctl.service"
+const recoveryUnit = "xrayctl-recover.service"
 const unitPath = "/etc/systemd/system/" + unitName
 const unitText = "[Unit]\nDescription=Xray-core managed by xrayctl\nAfter=network-online.target firewalld.service\nWants=network-online.target\n\n" +
 	"[Service]\nType=simple\nDynamicUser=yes\nStandardInput=file:/var/lib/xrayctl/server.json\nExecStart=" + corePath + " run -format json -c stdin:\n" +
@@ -46,6 +48,33 @@ func systemService() service {
 	return service{unit: unitPath, ctl: func(args ...string) (string, error) {
 		return command(45*time.Second, "/usr/bin/systemctl", args...)
 	}, owns: ownsSocket, ownsUDP: ownsUDPSocket, label: restoreLabel, stable: 5 * time.Second, verifyPrevious: verifyPreviousCore}
+}
+
+// Only systemd-run waits in the SSH session. The system manager owns the
+// worker and its journal streams even if the terminal and waiter disappear.
+func recoveryCommand(exe, id string) *exec.Cmd {
+	cmd := exec.Command("/usr/bin/systemd-run", "--wait", "--collect", "--quiet", "--unit="+recoveryUnit,
+		"--property=StandardInput=null", "--property=StandardOutput=journal", "--property=StandardError=journal",
+		"--property=UMask=0077", "--", exe, "_recover", id)
+	cmd.Env = []string{"LC_ALL=C", "PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
+	cmd.Stderr = os.Stderr
+	return cmd
+}
+
+func runRecoveryService(id string) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if err := verifyXrayctlBinary(exe); err != nil {
+		return fmt.Errorf("无法安全启动独立恢复任务，%w", err)
+	}
+	fmt.Fprintf(os.Stderr, "将交由 systemd 独立恢复，SSH 可能中断。重连后请查看 journalctl -u %s -b -n 30\n", recoveryUnit)
+	if err := recoveryCommand(exe, id).Run(); err != nil {
+		// A failed waiter does not mean the worker never started.
+		return fmt.Errorf("独立恢复未确认成功，%w。请查看 journalctl -u %s -b -n 30，确认任务结束后再运行 recover 检查", err, recoveryUnit)
+	}
+	return nil
 }
 
 func (m service) expectedUnit(s selection) (string, error) {

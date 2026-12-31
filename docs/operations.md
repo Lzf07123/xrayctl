@@ -305,6 +305,8 @@ sudo /usr/local/bin/xrayctl recover
 
 确认后执行 `sudo /usr/local/bin/xrayctl recover --apply`，再用 `status` 核对结果。已提交的变更仅清理记录。未提交的变更会尝试恢复原服务和规则。首次部署失败还会核对并清理本次新增的修订和独立核心，保留原有文件及已启动的 firewalld。若本来没有节点，恢复后 `status` 提示没有部署记录是预期结果。
 
+**经本机 Xray 登录时，恢复可能中断 SSH。** 检测到 SSH 或 sudo 会话且需要还原服务时，`recover --apply` 通过 `systemd-run` 将任务交给独立的 `xrayctl-recover.service`。终端在线时会等待结果，任务启动后断线也会继续。重连后用 `sudo journalctl -u xrayctl-recover.service -b -n 30` 查看结果，等任务结束再运行 `sudo xrayctl recover` 检查剩余变更。如果恢复会停掉唯一代理入口，请事先准备云控制台或独立的管理连接。
+
 恢复失败时保留记录，排除故障后可重试。请勿手工删除 `.pending`、锁或相关修订。断电、文件损坏或其他管理员并发更改都可能需要人工核对。若不再需要原节点、希望跳过旧服务重启直接彻底清理该中断变更及其关联端口，可先用 `sudo /usr/local/bin/xrayctl uninstall --resolve-pending [--purge]` 预览，确认后加 `--apply` 拆解。
 
 ### 状态文件与恢复范围
@@ -431,7 +433,7 @@ sudo /usr/local/bin/xrayctl uninstall --purge --apply
 
 发布保护遵循**撤权优先**原则：当节点临时离线、未收敛或确认故障导致可用线路跌破阈值时，`action: hold` 会保留远端上次已确认内容并将本地状态标记为 `Held`（本地快照仍正常更新）；一旦远端已推送内容中仍包含已吊销/踢出节点、角色降级节点、已撤权或轮换的集群静态上游，或被 `cluster.yaml` 移除授权的线路，系统会强制绕过暂缓立即推送并写入 `SubStoreGuardBypassedForRevocation` 审计事件与 `subscription_guard_bypassed` 告警。推送前 `Inspect` 若发现远端内容已偏离本地上次推送记录，也会自动记录 `SubStoreRemoteDriftDetected` 事件。
 
-**集群升级与控制机灾备核验（v1.12.4）**
+**集群升级与控制机灾备核验（v1.12.5）**
 
 控制机备份必须逐文件记录 SHA-256 和大小，仅旧版退群清单可省略。恢复预览会核对同集群的现行成员角色、维护排空授权、入群令牌撤销和使用次数。若备份与当前排空状态不同，须保留最新决定并确保根信任与成员状态一致。请检查 `safe_to_restore` 和 `conflicts`，不可仅凭退出码决定恢复。备份中的 `tokens.json` 仅供核对，恢复时保留现行令牌库或初始化空库，按需重新签发。
 

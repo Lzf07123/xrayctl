@@ -343,6 +343,17 @@ subscriptions:
 	// 4. Join TW01 (--tag TW) and JP01 (--tag JP) via stdin!
 	twRT, _, _ := newMockMeshRuntime(t, "203.0.113.21", "TW")
 	twRT.dialOverride = dialCP
+	// An old standalone deployment must be upgraded before registration.
+	oldDep, oldRequest, _, _, oldSelection := previousDeployment(t)
+	oldRT := meshRuntime{statePath: oldRequest.path, dep: oldDep, dialOverride: dialCP, skipPlatform: true}
+	if _, err := runMeshCapture(t, oldRT, tokResp.JoinToken+"\n", "join", "--token-stdin"); err == nil ||
+		!strings.Contains(err.Error(), oldSelection.version()) || !strings.Contains(err.Error(), "up --upgrade-core") {
+		t.Fatalf("expected migration guidance before joining with an old core, got %v", err)
+	}
+	if _, err := os.Stat(oldRT.meshDir()); !os.IsNotExist(err) {
+		t.Fatal("core mismatch created mesh state before registration")
+	}
+
 	// Reject the root signing request without using a token or reserving TW01.
 	pending := filepath.Join(dir, "spec.pending")
 	if err := os.WriteFile(pending, []byte("{}"), 0600); err != nil {
