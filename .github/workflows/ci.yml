@@ -33,7 +33,8 @@ jobs:
           forbidden_names = {
               "ca.key.json", "tokens.json", "tokens.json.lock", "root_trust.json",
               "substore.secret.yaml", "substore.secret.yml",
-              "identity.json", "revoked.json.bak", "revoked.json.lock",
+              "identity.json", "revoked.json", "revoked.json.bak", "revoked.json.lock",
+              "cluster.yaml", "local_policy.json",
               "control.keys.json", "static-vault.json", "static-vault.lock",
               "static-lease.json", "static.key.lock", "static-purge.pending",
               "static-safety.json", "static-safety.lock", "static-cleanup.json",
@@ -49,7 +50,7 @@ jobs:
               name = p.rsplit("/", 1)[-1]
               return (name in forbidden_names or name.endswith((".key", ".pem", ".uri"))
                       or name.startswith((".mesh-tmp-", "mesh-retirement-", ".env."))
-                      or any(d.startswith(("mesh-leave-backup-", "mesh-cp-backup-")) or d in {"agent", "subscriptions", "revisions", "xrayctl-upstreams"}
+                      or any(d.startswith(("mesh-leave-backup-", "mesh-cp-backup-")) or d in {"agent", "subscriptions", "revisions", "spec-history", "xrayctl-upstreams"}
                              for d in p.split("/")[:-1]))
           bad = [p for p in tracked if sensitive(p)]
           if bad:

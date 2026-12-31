@@ -32,6 +32,9 @@ events.jsonl export-ignore
 security-audit.jsonl export-ignore
 security-audit.lock export-ignore
 tombstones.json export-ignore
+cluster.yaml export-ignore
+local_policy.json export-ignore
+**/spec-history/** export-ignore
 spec.pending export-ignore
 spec.lock export-ignore
 route_observe*.json export-ignore
@@ -46,6 +49,7 @@ ca.key.json export-ignore
 root_trust.json export-ignore
 tokens.json export-ignore
 tokens.json.lock export-ignore
+revoked.json export-ignore
 revoked.json.bak export-ignore
 revoked.json.lock export-ignore
 identity.json export-ignore

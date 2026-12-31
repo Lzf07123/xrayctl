@@ -34,6 +34,9 @@ mesh-retirement-*.json
 mesh-backup-audit.jsonl
 backup-manifest.json
 .mesh-tmp-*
+cluster.yaml
+local_policy.json
+spec-history/
 spec.pending
 spec.lock
 tombstones.json
@@ -56,6 +59,7 @@ ca.key.json
 control.keys.json
 tokens.json
 tokens.json.lock
+revoked.json
 revoked.json.lock
 revoked.json.bak
 root_trust.json

@@ -169,6 +169,25 @@ subscriptions:
 	if !hasAuditEventType(auditEvs, "SubStoreGuardForced") {
 		t.Fatalf("expected SubStoreGuardForced in security-audit.jsonl, got %+v", auditEvs)
 	}
+	checkEmptySync := func(decision mesh.SubGuardDecision, patches int) {
+		t.Helper()
+		next, err := cpRT.dep.reconcileMeshNode(cpRT.statePath, true, true, cpRT.subClient)
+		if err != nil || len(next.SubStoreErrors) != 0 {
+			t.Fatalf("subsequent sync after %s: err=%v subErrs=%v", decision, err, next.SubStoreErrors)
+		}
+		if got := subSrv.patches("solo-relay"); got != patches {
+			t.Fatalf("redundant PATCH after %s: got %d, want %d", decision, got, patches)
+		}
+		summary, err := cpRT.loadRolloutSummary()
+		if err != nil || len(summary.Subscriptions) != 1 {
+			t.Fatalf("rollout after %s: err=%v subscriptions=%d", decision, err, len(summary.Subscriptions))
+		}
+		sub := summary.Subscriptions[0]
+		if !sub.Synced || sub.PublishState != mesh.SubStateVerified || sub.Published != 0 || sub.GuardDecision != decision {
+			t.Fatalf("lost verified empty push after %s: state=%s synced=%t published=%d guard=%s", decision, sub.PublishState, sub.Synced, sub.Published, sub.GuardDecision)
+		}
+	}
+	checkEmptySync(mesh.GuardDecisionBypassForce, 2)
 
 	// 3. Bring TW01 back -> sync restores 1 route on remote, then KICK TW01 ->
 	//    0 routes remain due to REVOCATION -> MUST bypass emptyGuard & immediately clear remote!
@@ -208,14 +227,7 @@ subscriptions:
 		t.Fatalf("expected NodeKicked in security-audit.jsonl, got %+v", auditEvs)
 	}
 
-	// Subsequent reconcile tick with 0 routes already verified empty must NOT spuriously flip to failed/emptyGuarded.
-	nextRes, err := cpRT.dep.reconcileMeshNode(cpRT.statePath, true, true, cpRT.subClient)
-	if err != nil || len(nextRes.SubStoreErrors) != 0 {
-		t.Fatalf("subsequent tick after verified empty clear should stay clean, got err=%v subErrs=%v", err, nextRes.SubStoreErrors)
-	}
-	if subSrv.patches("solo-relay") != 4 {
-		t.Fatalf("subsequent tick should not send redundant PATCH, got %d", subSrv.patches("solo-relay"))
-	}
+	checkEmptySync(mesh.GuardDecisionBypassRevocation, 4)
 }
 
 func TestAuditFixAUD07PeerResolvedIPSelfLoopBlocked(t *testing.T) {
@@ -697,6 +709,24 @@ subscriptions:
 	comp, err := mesh.CompileState(spec, st, nil, st.SpecGen)
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	// A post-commit guard must report a failed re-read even with a valid prior snapshot.
+	for _, path := range []string{"cluster.yaml", "root_trust.json", "agent/cluster_state.json", "revoked.json"} {
+		file := filepath.Join(cpRT.meshDir(), path)
+		if err := os.Rename(file, file+".saved"); err != nil {
+			t.Fatal(err)
+		}
+		summary, readErr := buildClusterRolloutSummary(cpRT.meshDir(), comp, recs)
+		if err := os.Rename(file+".saved", file); err != nil {
+			t.Fatal(err)
+		}
+		if readErr == nil || summary.Converged || len(summary.Nodes) != len(recs) || len(summary.Subscriptions) != 1 {
+			t.Fatalf("missing %s: expected a partial, non-converged rollout with error, got %v", path, readErr)
+		}
+		if sub := summary.Subscriptions[0]; sub.Synced || sub.PublishState != mesh.SubStateFailed || sub.LastError == "" {
+			t.Fatalf("missing %s: guard failure not reflected in subscription status", path)
+		}
 	}
 
 	// Corrupt static-vault.json (without key / corrupt json) -> fail closed!

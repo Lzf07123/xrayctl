@@ -100,17 +100,18 @@ func (rt meshRuntime) cmdSpecChange(command string, opts meshCLIOptions) error {
 				result.FailureStage = "wait"
 			}
 		} else {
-			var metaErr error
-			result.Rollout, metaErr = rt.loadRolloutSummary()
-			if metaErr != nil {
+			var rolloutErr error
+			result.Rollout, rolloutErr = rt.loadRolloutSummary()
+			if rolloutErr != nil {
 				result.FailureStage = "rollout"
+				result.Errors = []string{mesh.SanitizeMessage(rolloutErr.Error())}
 			}
 		}
 	}
 	result.Applied = result.LocalCommitted
 	publishFailed := len(result.LocalSync.SubStoreErrors) > 0 && !(opts.wait && err == nil)
 	result.ClusterConverged = result.Rollout.Converged && err == nil && !publishFailed
-	result.SubscriptionSynced = result.Rollout.DesiredGen >= result.Gen && rolloutSubscriptionsSynced(result.Rollout) && !publishFailed
+	result.SubscriptionSynced = result.FailureStage != "rollout" && result.Rollout.DesiredGen >= result.Gen && rolloutSubscriptionsSynced(result.Rollout) && !publishFailed
 	if _, bad := result.LocalSync.SubStoreErrors["_permissions"]; bad {
 		result.PermissionsVerified = false
 	}

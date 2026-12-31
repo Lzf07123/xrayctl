@@ -230,8 +230,8 @@ func publishControlPlaneSubscriptionsDetailed(
 				metaMap[name] = meta
 				continue
 			}
-			meta := metaMap[name]
-			prevState := meta.State
+			previous := metaMap[name]
+			meta := previous
 			meta.HasClusterStatic = slices.ContainsFunc(csub.Spec.Routes, func(r mesh.RouteRule) bool { return r.Kind == "static" })
 			meta.Subscription = agg.Name
 			meta.Format = agg.Format
@@ -291,15 +291,19 @@ func publishControlPlaneSubscriptionsDetailed(
 					meta.TargetID = targetID
 					prevTargetMatches := meta.LastPushedTargetID != "" && meta.LastPushedTargetID == targetID
 					alreadyCurrent := !forcePush && meta.LastPushedRev != "" && meta.LastPushedRev == agg.SubRevision && prevTargetMatches &&
-						(prevState == "" || prevState == mesh.SubStateVerified || prevState == mesh.SubStateHeld) &&
+						(previous.State == "" || previous.State == mesh.SubStateVerified || previous.State == mesh.SubStateHeld) &&
 						eval.Decision != mesh.GuardDecisionBypassRevocation && eval.Decision != mesh.GuardDecisionBypassForce
-					alreadyVerifiedEmpty := len(agg.Routes) == 0 && agg.EmptyGuard && meta.LastPushedRouteCount == 0 && prevState == mesh.SubStateVerified
+					guardedEmpty := len(agg.Routes) == 0 && agg.EmptyGuard
 
-					if alreadyCurrent && (!(len(agg.Routes) == 0 && agg.EmptyGuard) || alreadyVerifiedEmpty) {
+					if alreadyCurrent && (!guardedEmpty || previous.VerifiedFor(agg, targetID)) {
+						if guardedEmpty {
+							// A no-op must retain the decision that authorized the empty push.
+							meta.LastGuard = previous.LastGuard
+						}
 						meta.State = mesh.SubStateVerified
 						meta.LastError = ""
 						meta.EmptyGuarded = false
-						if prevState == mesh.SubStateHeld {
+						if previous.State == mesh.SubStateHeld {
 							_ = evLog.Append(mesh.Event{
 								Level: "info", Type: "SubStorePublishRecovered", Subscription: name,
 								Message: fmt.Sprintf("订阅 %s 可用线路已恢复至上次已确认内容（%d 条线路，rev=%s），自动解除暂缓状态", name, len(agg.Routes), shortHash(agg.SubRevision)),
@@ -310,7 +314,7 @@ func publishControlPlaneSubscriptionsDetailed(
 						meta.LastError = ""
 						meta.EmptyGuarded = false
 						held[name] = eval.Message
-						if prevState != mesh.SubStateHeld || meta.SubRevision != prevMeta[name].SubRevision {
+						if previous.State != mesh.SubStateHeld || meta.SubRevision != prevMeta[name].SubRevision {
 							_ = evLog.Append(mesh.Event{
 								Level: "warn", Type: "SubStorePublishHeld", Subscription: name, Reason: eval.Reason,
 								Message: eval.Message,

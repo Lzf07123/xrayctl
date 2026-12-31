@@ -667,6 +667,20 @@ type SubPushMeta struct {
 	LastGuard            *SubGuardEvaluation `json:"last_guard,omitempty"`
 }
 
+// VerifiedFor binds the last confirmed push to this content and destination.
+// A guarded empty result additionally needs evidence of an intentional clear.
+func (m SubPushMeta) VerifiedFor(agg AggregatedSubscription, targetID string) bool {
+	if m.State != SubStateVerified || targetID == "" || m.TargetID != targetID || m.LastPushedTargetID != targetID ||
+		agg.SubRevision == "" || m.SubRevision != agg.SubRevision || m.LastPushedRev != agg.SubRevision {
+		return false
+	}
+	if !agg.EmptyGuard || len(agg.Routes) > 0 {
+		return true
+	}
+	return m.LastPushedRouteCount == 0 && m.LastGuard != nil && m.LastGuard.OutputCount == 0 &&
+		(m.LastGuard.Decision == GuardDecisionBypassRevocation || m.LastGuard.Decision == GuardDecisionBypassForce)
+}
+
 type RolloutNodeRow struct {
 	AgentSoftware      SoftwareVersion `json:"agent_software,omitzero"`
 	AgentMismatch      bool            `json:"agent_mismatch,omitempty"`
@@ -741,6 +755,7 @@ type RolloutSummary struct {
 type RolloutSummaryOptions struct {
 	RemoteSubStoreRequired bool
 	SubMetaErr             error
+	GuardErr               error
 	Guards                 map[string]SubGuardEvaluation
 	SnapshotSynced         map[string]bool
 }
@@ -900,13 +915,8 @@ func BuildRolloutSummaryWithOptions(compiled CompiledCluster, records []ClusterN
 			meta.RemoteEnabled || meta.TargetID != "" || meta.LastPushedRev != "" ||
 			meta.State == SubStateVerified || meta.State == SubStatePublishing || meta.State == SubStateFailed || meta.State == SubStateHeld
 		row.RemoteEnabled = remoteRequired
-		targetMatches := meta.TargetID != "" && meta.LastPushedTargetID == meta.TargetID
-		revMatches := agg.SubRevision != "" && meta.SubRevision == agg.SubRevision && meta.LastPushedRev == agg.SubRevision
-		emptyClearedIntentionally := agg.EmptyGuard && len(agg.Routes) == 0 && meta.LastGuard != nil &&
-			meta.SubRevision == agg.SubRevision &&
-			(meta.LastGuard.Decision == GuardDecisionBypassRevocation || meta.LastGuard.Decision == GuardDecisionBypassForce)
-		alreadyVerifiedCurrent := remoteRequired && hasMeta && revMatches && targetMatches && meta.State == SubStateVerified && (!(agg.EmptyGuard && len(agg.Routes) == 0) || emptyClearedIntentionally)
-		if alreadyVerifiedCurrent && meta.LastGuard != nil && meta.SubRevision == agg.SubRevision &&
+		alreadyVerifiedCurrent := remoteRequired && hasMeta && meta.VerifiedFor(agg, meta.TargetID)
+		if alreadyVerifiedCurrent && meta.LastGuard != nil &&
 			(meta.LastGuard.Decision == GuardDecisionBypassForce || meta.LastGuard.Decision == GuardDecisionBypassRevocation) {
 			row.GuardDecision = meta.LastGuard.Decision
 			row.GuardReason = meta.LastGuard.Reason
@@ -919,6 +929,9 @@ func BuildRolloutSummaryWithOptions(compiled CompiledCluster, records []ClusterN
 			row.PublishState = SubStateFailed
 			row.Synced = false
 			row.LastError = SanitizeMessage(fmt.Sprintf("订阅同步元数据读取或解析失败：%v", opts.SubMetaErr))
+		case opts.GuardErr != nil:
+			row.PublishState = SubStateFailed
+			row.LastError = SanitizeMessage(fmt.Sprintf("订阅发布保护评估失败：%v", opts.GuardErr))
 		case aggErr != nil:
 			row.PublishState = SubStateFailed
 			row.LastError = "无法聚合当前订阅线路"

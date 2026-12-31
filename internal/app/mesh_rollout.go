@@ -50,11 +50,9 @@ func (v *clusterView) summarizeRollout(dir string, remoteRequired bool, guardErr
 	opts := mesh.RolloutSummaryOptions{
 		RemoteSubStoreRequired: remoteRequired,
 		SubMetaErr:             v.subMetaErr,
+		GuardErr:               guardErr,
 		Guards:                 v.subGuards,
 		SnapshotSynced:         v.subSnapshotSynced,
-	}
-	if guardErr != nil {
-		opts.SubMetaErr = errors.Join(opts.SubMetaErr, guardErr)
 	}
 	v.RolloutSummary = mesh.BuildRolloutSummaryWithOptions(v.compiled, v.allRecords, v.subMeta, opts)
 	// Cleanup depends on the original metadata read, independently of guard evaluation.
@@ -62,7 +60,7 @@ func (v *clusterView) summarizeRollout(dir string, remoteRequired bool, guardErr
 }
 
 // A post-mutation check must return the available summary even on metadata
-// or guard errors. Without a readable declaration, keep the basic summary.
+// or guard errors. Only a cluster without a declaration can skip the guard.
 func buildClusterRolloutSummary(dir string, compiled mesh.CompiledCluster, recs []mesh.ClusterNodeRecord) (mesh.RolloutSummary, error) {
 	v := clusterView{compiled: compiled, allRecords: recs}
 	v.subMeta, v.subMetaErr = mesh.LoadCurrentSubPushMeta(dir, compiled)
@@ -72,21 +70,31 @@ func buildClusterRolloutSummary(dir string, compiled mesh.CompiledCluster, recs 
 		guardErr = v.loadRolloutRoutes(dir)
 	}
 	cleanupErr := v.summarizeRollout(dir, remoteRequired, guardErr)
-	return v.RolloutSummary, errors.Join(v.subMetaErr, guardErr, cleanupErr)
+	err := errors.Join(v.subMetaErr, guardErr, cleanupErr)
+	if err != nil {
+		v.Converged = false
+	}
+	return v.RolloutSummary, err
 }
 
 func (v *clusterView) loadRolloutRoutes(dir string) error {
 	spec, err := currentDeclaration(dir)
-	if err != nil || spec.Kind == "" {
+	if err != nil {
+		return err
+	}
+	if spec.Kind == "" {
+		if _, histErr := os.Lstat(filepath.Join(dir, specHistoryDir)); v.compiled.Subscriptions != nil || !os.IsNotExist(histErr) {
+			return mesh.ErrClusterDeclaration
+		}
 		return nil
 	}
 	trust, err := controlTrust(dir)
 	if err != nil {
-		return nil
+		return err
 	}
-	st, revoked, err := readSpecState(dir, trust)
+	st, revoked, err := readAuthorizedSpecState(dir, trust)
 	if err != nil {
-		return nil
+		return fmt.Errorf("读取集群授权状态失败：%w", err)
 	}
 	v.revoked, v.at = revoked, time.Now().UTC()
 	return v.evaluateRolloutRoutes(dir, trust.NodeID, spec, st)
@@ -173,7 +181,7 @@ func (rt meshRuntime) waitForRevision(targetGen uint64, timeout time.Duration, r
 		if err != nil {
 			return mesh.RolloutSummary{}, err
 		}
-		summary, metaErr := buildClusterRolloutSummary(meshDir, cpSrv.CompiledSnapshot(), mesh.ManagedRecords(st, revoked))
+		summary, rolloutErr := buildClusterRolloutSummary(meshDir, cpSrv.CompiledSnapshot(), mesh.ManagedRecords(st, revoked))
 		if revision != 0 {
 			head, err := latestRevision(meshDir, st.ClusterID)
 			if err != nil {
@@ -187,16 +195,16 @@ func (rt meshRuntime) waitForRevision(targetGen uint64, timeout time.Duration, r
 				return summary, fmt.Errorf("superseded：目标修订 %d 已被其他提交取代", revision)
 			}
 		}
-		if metaErr == nil && summary.Converged && summary.DesiredGen >= targetGen {
+		if rolloutErr == nil && summary.Converged && summary.DesiredGen >= targetGen {
 			return summary, nil
 		}
 		blocked := slices.ContainsFunc(summary.Subscriptions, func(s mesh.RolloutSubRow) bool {
 			return s.Enabled && s.PublishState == mesh.SubStateFailed && s.Desired == 0
 		})
-		if metaErr != nil || blocked || summary.FailedCnt > 0 || time.Now().After(deadline) {
+		if rolloutErr != nil || blocked || summary.FailedCnt > 0 || time.Now().After(deadline) {
 			var reasons []string
-			if metaErr != nil {
-				reasons = append(reasons, fmt.Sprintf("订阅同步元数据异常: %s", mesh.SanitizeMessage(metaErr.Error())))
+			if rolloutErr != nil {
+				reasons = append(reasons, fmt.Sprintf("集群状态汇总失败：%s", mesh.SanitizeMessage(rolloutErr.Error())))
 			}
 			for _, n := range summary.Nodes {
 				if n.Phase != mesh.PhaseConverged {
